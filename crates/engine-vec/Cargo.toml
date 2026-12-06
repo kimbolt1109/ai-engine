@@ -1,0 +1,18 @@
+[package]
+name = "engine-vec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vectorized multi-environment stepping with flat observation/action buffers"
+
+[dependencies]
+engine-core.workspace = true
+blake3.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+engine-envs.workspace = true
+
+[lints]
+workspace = true
