@@ -1,0 +1,19 @@
+[package]
+name = "engine-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C ABI over the vectorized engine for Python/RL consumers (the only unsafe crate)"
+
+[lib]
+name = "engine_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+engine-core.workspace = true
+engine-envs.workspace = true
+engine-vec.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
