@@ -1,0 +1,103 @@
+//! Shared deterministic helpers for the reference environments.
+
+use engine_core::{
+    CanonicalHasher, CanonicalWriter, CoreError, DeterministicRng, SimClock, World, WorldHash,
+};
+use engine_physics::PhysicsWorld;
+use engine_snapshot::envelope::WorldSnapshot;
+
+/// Payload layout version shared by all environments.
+pub(crate) const PAYLOAD_VERSION: u8 = 1;
+/// Environment tag inside the payload.
+pub(crate) const ARENA_TAG: u8 = 1;
+/// Environment tag inside the payload.
+pub(crate) const FORAGE_TAG: u8 = 2;
+
+/// Rotation of the body's local +Z axis around the Y axis.
+pub(crate) fn yaw_from_rotation(rotation: [f32; 4]) -> f32 {
+    let [x, y, z, w] = rotation;
+    let forward_x = 2.0 * (x * z + w * y);
+    let forward_z = 1.0 - 2.0 * (x * x + y * y);
+    forward_x.atan2(forward_z)
+}
+
+pub(crate) fn forward_from_yaw(yaw: f32) -> [f32; 3] {
+    [yaw.sin(), 0.0, yaw.cos()]
+}
+
+pub(crate) fn right_from_yaw(yaw: f32) -> [f32; 3] {
+    [yaw.cos(), 0.0, -yaw.sin()]
+}
+
+pub(crate) fn horizontal_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dz = a[2] - b[2];
+    (dx * dx + dz * dz).sqrt()
+}
+
+pub(crate) fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Canonical hash of one environment state.
+pub(crate) fn hash_state(
+    tag: u8,
+    clock: &SimClock,
+    rng: &DeterministicRng,
+    world: &World,
+    physics: &PhysicsWorld,
+) -> WorldHash {
+    let mut hasher = CanonicalHasher::new();
+    hasher.write_u8(tag);
+    let mut writer = CanonicalWriter::new();
+    clock.encode(&mut writer);
+    rng.state().encode(&mut writer);
+    world.encode(&mut writer);
+    hasher.write_writer(&writer);
+    physics.hash_into(&mut hasher);
+    hasher.finish()
+}
+
+/// Builds the inner payload shared by every environment snapshot.
+pub(crate) fn build_payload(
+    tag: u8,
+    header: impl FnOnce(&mut CanonicalWriter),
+    clock: &SimClock,
+    rng: &DeterministicRng,
+    world: &World,
+    physics: &PhysicsWorld,
+    extra: impl FnOnce(&mut CanonicalWriter),
+) -> Result<Vec<u8>, CoreError> {
+    let physics_bytes = physics
+        .snapshot()
+        .map_err(|error| CoreError::Snapshot(error.to_string()))?;
+    let mut writer = CanonicalWriter::with_capacity(256 + physics_bytes.len());
+    writer.write_u8(PAYLOAD_VERSION);
+    writer.write_u8(tag);
+    header(&mut writer);
+    clock.encode(&mut writer);
+    rng.state().encode(&mut writer);
+    writer.write_bytes(&world.encode_to_vec());
+    writer.write_bytes(&physics_bytes);
+    extra(&mut writer);
+    Ok(writer.into_bytes())
+}
+
+/// Seals a payload into a checksummed envelope.
+pub(crate) fn seal(
+    tick: u64,
+    world_hash: WorldHash,
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, CoreError> {
+    WorldSnapshot::new(tick, world_hash, payload)
+        .encode()
+        .map_err(|error| CoreError::Snapshot(error.to_string()))
+}
+
+/// Decodes an envelope and verifies its checksum.
+pub(crate) fn open(bytes: &[u8]) -> Result<WorldSnapshot, CoreError> {
+    WorldSnapshot::decode(bytes).map_err(|error| CoreError::Snapshot(error.to_string()))
+}
