@@ -1,0 +1,15 @@
+[package]
+name = "engine-physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic Rapier 3D rigid-body integration with canonical entity mapping"
+
+[dependencies]
+engine-core.workspace = true
+rapier3d.workspace = true
+bincode.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
