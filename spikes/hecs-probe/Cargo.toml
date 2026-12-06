@@ -1,0 +1,10 @@
+[package]
+name = "hecs-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+hecs = "0.11"

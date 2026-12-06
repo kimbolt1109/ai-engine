@@ -1,0 +1,10 @@
+/target
+.agent_logs/
+*.profraw
+*.profdata
+/spikes/*/target
+/spikes/target
+__pycache__/
+*.pyc
+/spikes/*.exe
+/spikes/*.pdb

@@ -1,0 +1,52 @@
+# Invariants
+
+Each invariant names the test (or command) that enforces it. A task may only be
+marked `[x]` while every row below is green.
+
+## Determinism
+
+| # | Invariant | Enforced by |
+|---|-----------|-------------|
+| D1 | No `HashMap`/`HashSet` in simulation paths; all iteration is canonical (`BTreeMap`/`BTreeSet`/sorted `Vec`) | `engine-envs/tests/hygiene.rs::no_nondeterministic_collections_in_sim_paths` |
+| D2 | No ambient time or OS entropy during ticks (`SystemTime::now`, `Instant::now`, `thread_rng`) | `engine-envs/tests/hygiene.rs::no_ambient_nondeterminism` |
+| D3 | Float hashing is canonical: NaN/infinity rejected, `-0.0` normalised to `+0.0`, little-endian bytes | `hash::tests::hash_rejects_nan`, `hash::tests::hash_rejects_infinity`, `hash::tests::hash_normalizes_negative_zero`, `binio::tests::negative_zero_is_normalised` |
+| D4 | Fixed timestep only; never scaled by wall clock | `clock::tests::sim_clock_is_fixed_step`, `clock::tests::invalid_steps_are_rejected` |
+| D5 | Twin worlds produce identical `WorldHash` for 1,000 ticks | `twin_world_1000_ticks_hash_identity`, `multi_agent_twin_world_is_identical` |
+| D6 | Snapshot rollback/replay is bit-exact | `physics::tests::snapshot_rollback_replays_bit_exactly`, `rollback_replay_identity`, `arena::tests::rollback_replay_is_bit_exact`, `forage::tests::rollback_replay_is_bit_exact` |
+| D7 | 8-way fork isolation: each fork matches an independent replay | `eight_way_fork_isolation` |
+| D8 | `VecWorld` 1 thread vs multi-thread byte-identical `WorldHash` arrays | `engine-vec/tests/parity.rs::one_thread_matches_multi_thread` |
+| D9 | Child seeds derive from `(master_seed, env_index, episode_count)` via BLAKE3 | `vec_world::tests::child_seed_is_stable_and_distinct` |
+| D10 | ECS encode/decode round-trips are hash-identical and decode is transactional | `ecs::tests::encode_decode_roundtrip_is_hash_identical`, `ecs::tests::decode_is_transactional_on_unknown_component`, `ecs::tests::decode_rejects_orphan_components` |
+
+## Error handling & safety
+
+| # | Invariant | Enforced by |
+|---|-----------|-------------|
+| S1 | Zero `unwrap`/`expect`/`todo!`/`unimplemented!`/`dbg!` in non-test code | `cargo clippy --workspace --all-targets -- -D warnings` with the workspace lint table |
+| S2 | All library errors are typed `thiserror` enums | review of `CoreError`, `EnvError`, `PhysicsError`, `SnapshotError`, `VecError`, `VisionError`, `RpcError` |
+| S3 | `unsafe` appears only in `engine-ffi` | `engine-envs/tests/hygiene.rs::unsafe_is_confined_to_engine_ffi`, root `tests/hygiene.rs::unsafe_code_is_confined_to_engine_ffi` |
+| S4 | Every FFI entry validates pointers/lengths, catches panics and returns `0`/negative codes | `tests::invalid_arguments_return_negative_codes`, `tests::unknown_env_type_returns_null_with_error`, Python `scripts/test_ffi.py` |
+| S5 | Frozen builds reject corrupt, truncated or wrong-version snapshots | `envelope::tests::*`, `physics::tests::snapshot_rejects_corruption_and_version_mismatch` |
+
+## Dependencies
+
+| # | Invariant | Enforced by |
+|---|-----------|-------------|
+| P1 | Default headless tree contains zero GUI/windowing/audio/render crates | `python scripts/check_headless_deps.py`, root `tests/hygiene.rs::cargo_lock_has_no_banned_gui_windowing_audio_or_render_crates` |
+| P2 | The vision camera is compiled out unless requested | `cargo build` (default) plus `cargo test --workspace --features vision-cpu` |
+
+## Memory
+
+| # | Invariant | Enforced by |
+|---|-----------|-------------|
+| M1 | Scratch buffers are allocated in constructors, not in the hot tick loop | review of `engine-envs` (`lidar_dirs`, `lidar_dist`, `obs`, `action_buf`), `engine-vec` flat buffers |
+| M2 | Single headless 100-body world under 32 MB process RSS in `--release` (target <20 MB) | `cargo run --release -p engine-bench` (measured 5.14 MB) |
+| M3 | 10,000-tick steady state shows bounded RSS after warmup | `cargo run --release -p engine-bench` stability section (measured +0 bytes) |
+
+## Interface
+
+| # | Invariant | Enforced by |
+|---|-----------|-------------|
+| I1 | JSON-RPC methods and MCP tool calls work through the real subprocess | `engine-protocol/tests/stdio.rs::stdio_server_speaks_json_rpc_and_mcp` |
+| I2 | FFI observations/actions match the Rust environment dimensions and are finite | `tests::vec_world_round_trip`, `tests::both_environment_types_are_supported` |
+| I3 | Vision feature returns deterministic depth/normal/semantic buffers | `camera::tests::capture_is_byte_exact_across_runs`, `camera::tests::downward_center_ray_hits_the_floor` |
