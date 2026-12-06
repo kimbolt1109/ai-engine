@@ -29,4 +29,4 @@ Status legend: `[ ]` Todo, `[~]` In Progress (max ONE at a time), `[x]` Verified
 - [x] P8.1 engine-bench (RSS, throughput, snapshot latency, stability, vision) | Verify: `cargo run --release -p engine-bench`
 - [x] P8.2 Headless dependency audit script + hygiene test | Verify: `python scripts/check_headless_deps.py && cargo test --test hygiene`
 - [x] P8.3 Architecture, README, research ADRs and persistent state files | Verify: `test -f README.md && test -f docs/ARCHITECTURE.md`
-- [~] P8.4 Final 12-gate verification suite on the committed tree | Verify: all gates in `AGENT_PROMPT.md` §8 exit 0
+- [x] P8.4 Final 12-gate verification suite on the committed tree | Verify: all gates in `AGENT_PROMPT.md` §8 exit 0
