@@ -91,11 +91,11 @@ Measured on windows (Intel64 Family 6 Model 158 Stepping 13, GenuineIntel) with 
 
 | Metric | Value |
 |---|---|
-| Single world, 100 bodies RSS | 5.13 MB |
-| 128 -> 256 env marginal RSS | 68.8 KB/env |
-| Single-thread ticks/sec | 52031 |
-| Snapshot create p50 | 43.8 µs |
-| Snapshot restore p50 | 63.7 µs |
+| Single world, 100 bodies RSS | 5.15 MB |
+| 128 -> 256 env marginal RSS | 68.1 KB/env |
+| Single-thread ticks/sec | 40160 |
+| Snapshot create p50 | 41.1 µs |
+| Snapshot restore p50 | 59.6 µs |
 
 Full details and raw numbers: [BENCHMARKS.md](BENCHMARKS.md).
 <!-- BENCHMARKS:END -->
