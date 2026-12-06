@@ -1,0 +1,24 @@
+[package]
+name = "engine-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Release benchmark and verifier: RSS, throughput, snapshot latency, memory stability"
+
+[features]
+default = []
+vision-cpu = ["engine-vision/vision-cpu"]
+
+[dependencies]
+engine-core.workspace = true
+engine-envs.workspace = true
+engine-physics.workspace = true
+engine-snapshot.workspace = true
+engine-vec.workspace = true
+engine-vision.workspace = true
+engine-protocol.workspace = true
+memory-stats.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
