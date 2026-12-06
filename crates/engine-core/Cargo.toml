@@ -1,0 +1,16 @@
+[package]
+name = "engine-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Canonical deterministic simulation core: entities, ECS, clock, RNG, hashing, env traits"
+
+[dependencies]
+blake3.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
