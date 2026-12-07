@@ -107,7 +107,8 @@ impl CanonicalHasher {
         self.inner.update(&normalised.to_le_bytes());
     }
 
-    /// Hashes a canonical writer's buffer as one length-prefixed field.
+    /// Hashes a canonical writer's buffer as raw bytes. Field framing is the
+    /// caller's responsibility.
     pub fn write_writer(&mut self, writer: &CanonicalWriter) {
         self.write_bytes(writer.as_bytes());
     }

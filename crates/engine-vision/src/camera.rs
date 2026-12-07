@@ -97,7 +97,7 @@ impl SensorFrame {
         self.width * self.height
     }
 
-    /// Minimum depth over all rays, or `max_distance` for an empty frame.
+    /// Minimum depth over all rays, or infinity when the frame has no rays.
     pub fn min_depth(&self) -> f32 {
         self.depth.iter().copied().fold(f32::INFINITY, f32::min)
     }

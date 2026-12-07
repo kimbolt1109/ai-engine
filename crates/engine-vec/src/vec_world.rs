@@ -31,6 +31,12 @@ pub enum VecError {
         expected: usize,
         actual: usize,
     },
+    #[error("environment {index} returned an observation of length {actual}, expected {expected}")]
+    ObservationLen {
+        index: usize,
+        expected: usize,
+        actual: usize,
+    },
     #[error(
         "environment {index} reports action dim {actual}, but environment 0 reports {expected}"
     )]
@@ -251,9 +257,16 @@ impl<E: SimEnv> VecWorld<E> {
             let seed = child_seed(master_seed, index, self.episode_counts[index]);
             self.episode_counts[index] = self.episode_counts[index].saturating_add(1);
             let _ = self.envs[index].reset(seed)?;
+            let observation = self.envs[index].observation();
+            if observation.len() != obs_dim {
+                return Err(VecError::ObservationLen {
+                    index,
+                    expected: obs_dim,
+                    actual: observation.len(),
+                });
+            }
             let start = index * obs_dim;
-            self.observations[start..start + obs_dim]
-                .copy_from_slice(self.envs[index].observation());
+            self.observations[start..start + obs_dim].copy_from_slice(observation);
             self.rewards[index] = 0.0;
             self.terminated[index] = 0;
             self.truncated[index] = 0;
@@ -272,6 +285,13 @@ impl<E: SimEnv> VecWorld<E> {
         let seed = child_seed(self.master_seed, index, self.episode_counts[index]);
         self.episode_counts[index] = self.episode_counts[index].saturating_add(1);
         let _ = env.reset(seed)?;
+        if env.observation().len() != self.obs_dim {
+            return Err(VecError::ObservationLen {
+                index,
+                expected: self.obs_dim,
+                actual: env.observation().len(),
+            });
+        }
         let start = index * self.obs_dim;
         self.observations[start..start + self.obs_dim].copy_from_slice(env.observation());
         self.rewards[index] = 0.0;
@@ -413,19 +433,31 @@ fn step_one<E: SimEnv>(
     index: usize,
 ) -> Result<(), VecError> {
     let outcome = env.step(action)?;
-    observation.copy_from_slice(env.observation());
+    copy_observation(env.observation(), observation, index)?;
     *reward = outcome.reward;
     *terminated = u8::from(outcome.terminated);
     *truncated = u8::from(outcome.truncated);
     *hash = outcome.world_hash;
     if outcome.terminated || outcome.truncated {
-        final_observation.copy_from_slice(env.observation());
+        copy_observation(env.observation(), final_observation, index)?;
         let seed = child_seed(master_seed, index, *episode_count);
         *episode_count = episode_count.saturating_add(1);
         let _ = env.reset(seed)?;
-        observation.copy_from_slice(env.observation());
+        copy_observation(env.observation(), observation, index)?;
         *hash = env.world_hash();
     }
+    Ok(())
+}
+
+fn copy_observation(source: &[f32], target: &mut [f32], index: usize) -> Result<(), VecError> {
+    if source.len() != target.len() {
+        return Err(VecError::ObservationLen {
+            index,
+            expected: target.len(),
+            actual: source.len(),
+        });
+    }
+    target.copy_from_slice(source);
     Ok(())
 }
 
@@ -456,6 +488,7 @@ mod tests {
         action_spec: ActionSpec,
         obs: Vec<f32>,
         events: Vec<SimEvent>,
+        observation_len: Option<usize>,
     }
 
     impl CountingEnv {
@@ -468,6 +501,7 @@ mod tests {
                 action_spec: ActionSpec::symmetric(1, 1.0),
                 obs: vec![0.0],
                 events: Vec::new(),
+                observation_len: None,
             }
         }
     }
@@ -529,7 +563,10 @@ mod tests {
             })
         }
         fn observation(&self) -> &[f32] {
-            &self.obs
+            match self.observation_len {
+                Some(len) => &self.obs[..len.min(self.obs.len())],
+                None => &self.obs,
+            }
         }
         fn events(&self) -> &[SimEvent] {
             &self.events
@@ -581,5 +618,27 @@ mod tests {
         let restored = CountingEnv::from_snapshot(&bytes).unwrap();
         assert_eq!(restored.tick(), 1);
         assert_eq!(bytes, 1u64.to_le_bytes().to_vec());
+    }
+
+    #[test]
+    fn observation_length_mismatch_is_an_error_not_a_panic() {
+        let mut world = VecWorld::new(1, 5, 1, || Ok(CountingEnv::new())).unwrap();
+        world.env_mut(0).unwrap().observation_len = Some(0);
+        assert!(matches!(
+            world.step(&[0.0]),
+            Err(VecError::ObservationLen {
+                index: 0,
+                expected: 1,
+                actual: 0
+            })
+        ));
+        assert!(matches!(
+            world.reset_all(),
+            Err(VecError::ObservationLen {
+                index: 0,
+                expected: 1,
+                actual: 0
+            })
+        ));
     }
 }

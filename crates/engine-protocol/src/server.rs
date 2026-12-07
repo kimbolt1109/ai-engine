@@ -359,22 +359,29 @@ impl EngineServer {
 
     fn step_env(&mut self, env_id: u64, action: &[f32], ticks: u64) -> Result<Value, RpcError> {
         let started = Instant::now();
-        let (response, elapsed) = {
+        let (response, elapsed, executed) = {
             let slot = self.slot_mut(env_id)?;
             let mut reward = 0.0f32;
             let mut outcome = None;
+            let mut executed = 0u64;
             for _ in 0..ticks {
                 let step = slot.env.step(action)?;
                 reward += step.reward;
+                executed += 1;
+                let terminal = step.terminated || step.truncated;
                 outcome = Some(step);
+                if terminal {
+                    break;
+                }
             }
             let elapsed = started.elapsed().as_micros();
-            slot.steps = slot.steps.saturating_add(ticks);
+            slot.steps = slot.steps.saturating_add(executed);
             slot.micros += elapsed;
             let outcome = outcome.ok_or_else(|| RpcError::internal("step produced no outcome"))?;
             let response = json!({
                 "env_id": env_id,
                 "tick": outcome.tick,
+                "ticks_executed": executed,
                 "observation": slot.env.observation(),
                 "reward": reward,
                 "terminated": outcome.terminated,
@@ -382,9 +389,9 @@ impl EngineServer {
                 "world_hash": outcome.world_hash.to_hex(),
                 "events": slot.env.events(),
             });
-            (response, elapsed)
+            (response, elapsed, executed)
         };
-        self.total_steps = self.total_steps.saturating_add(ticks);
+        self.total_steps = self.total_steps.saturating_add(executed);
         self.total_micros += elapsed;
         Ok(response)
     }
@@ -498,6 +505,13 @@ impl EngineServer {
         self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
         self.snapshots
             .insert(snapshot_id, SnapshotRef { env_id, local_id });
+        // The per-env store is a bounded FIFO; drop references to snapshots
+        // that were just evicted so the registry cannot grow without bound.
+        let envs = &self.envs;
+        self.snapshots.retain(|_, reference| {
+            envs.get(&reference.env_id)
+                .is_some_and(|slot| slot.store.get(reference.local_id).is_some())
+        });
         Ok(json!({
             "snapshot_id": snapshot_id,
             "env_id": env_id,
@@ -1026,6 +1040,72 @@ mod tests {
         );
         assert_eq!(restored["tick"], 5);
         assert_eq!(restored["world_hash"], hash["world_hash"]);
+    }
+
+    #[test]
+    fn multi_tick_step_stops_at_episode_end() {
+        let mut server = EngineServer::new();
+        let created = ok(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "env/create",
+                "params": {
+                    "env_type": "physics_arena_3d",
+                    "seed": 5,
+                    "config": {"max_episode_ticks": 2}
+                }
+            }),
+        );
+        let env_id = created["env_id"].as_u64().unwrap();
+        let stepped = ok(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "env/step",
+                "params": {"env_id": env_id, "action": [0.0, 0.0, 0.0], "ticks": 50}
+            }),
+        );
+        assert_eq!(stepped["ticks_executed"], 2);
+        assert_eq!(stepped["tick"], 2);
+        assert!(stepped["terminated"] == true || stepped["truncated"] == true);
+    }
+
+    #[test]
+    fn snapshot_registry_is_bounded_by_store_capacity() {
+        let mut server = EngineServer::new();
+        let created = ok(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "env/create",
+                "params": {"env_type": "physics_arena_3d", "seed": 1}
+            }),
+        );
+        let env_id = created["env_id"].as_u64().unwrap();
+        for id in 0..65 {
+            let _ = ok(
+                &mut server,
+                json!({
+                    "jsonrpc": "2.0", "id": id, "method": "snapshot/create",
+                    "params": {"env_id": env_id}
+                }),
+            );
+        }
+        assert_eq!(server.snapshots.len(), 64);
+        let evicted = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0", "id": 100, "method": "snapshot/restore",
+                "params": {"snapshot_id": 1}
+            }),
+        );
+        assert_eq!(evicted["error"]["code"], -32003);
+        let newest = ok(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0", "id": 101, "method": "snapshot/restore",
+                "params": {"snapshot_id": 65}
+            }),
+        );
+        assert!(newest["tick"].is_u64());
     }
 
     #[test]

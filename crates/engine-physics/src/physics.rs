@@ -281,6 +281,20 @@ impl PhysicsWorld {
         self.records.keys().copied()
     }
 
+    /// True when both the body and its collider are enabled, so spatial
+    /// queries and overlap tests should see this record.
+    fn record_queryable(&self, record: &BodyRecord) -> bool {
+        self.inner
+            .bodies
+            .get(record.body)
+            .is_some_and(|body| body.is_enabled())
+            && self
+                .inner
+                .colliders
+                .get(record.collider)
+                .is_some_and(|collider| collider.is_enabled())
+    }
+
     pub fn body_info(&self, entity: EntityId) -> Option<BodyInfo> {
         self.records.get(&entity).map(BodyRecord::info)
     }
@@ -476,8 +490,18 @@ impl PhysicsWorld {
             dir,
         };
         let hit = if self.queries_ready {
+            let predicate = |_handle: ColliderHandle, collider: &Collider| {
+                collider.is_enabled()
+                    && collider.parent().is_none_or(|parent| {
+                        self.inner
+                            .bodies
+                            .get(parent)
+                            .is_some_and(|body| body.is_enabled())
+                    })
+            };
+            let filter = QueryFilter::default().predicate(&predicate);
             self.inner
-                .cast_ray_and_get_normal(&ray, max_distance, solid, QueryFilter::default())
+                .cast_ray_and_get_normal(&ray, max_distance, solid, filter)
         } else {
             self.direct_raycast(&ray, max_distance, solid)
         };
@@ -540,6 +564,9 @@ impl PhysicsWorld {
         let pose = Pose::from_translation(Vector::new(center[0], center[1], center[2]));
         out.clear();
         for (entity, record) in &self.records {
+            if !self.record_queryable(record) {
+                continue;
+            }
             let Some(collider) = self.inner.colliders.get(record.collider) else {
                 continue;
             };
@@ -572,6 +599,9 @@ impl PhysicsWorld {
         let pose = Pose::from_translation(Vector::new(center[0], center[1], center[2]));
         out.clear();
         for (entity, record) in &self.records {
+            if !self.record_queryable(record) {
+                continue;
+            }
             let Some(collider) = self.inner.colliders.get(record.collider) else {
                 continue;
             };
@@ -856,12 +886,12 @@ impl PhysicsWorld {
     ) -> Option<(ColliderHandle, RayIntersection)> {
         let mut best: Option<(ColliderHandle, RayIntersection, EntityId)> = None;
         for (entity, record) in &self.records {
+            if !self.record_queryable(record) {
+                continue;
+            }
             let Some(collider) = self.inner.colliders.get(record.collider) else {
                 continue;
             };
-            if !collider.is_enabled() {
-                continue;
-            }
             let Some(hit) = cast_ray_on_collider(collider, ray, max_distance, solid) else {
                 continue;
             };
@@ -1288,8 +1318,8 @@ mod tests {
     }
 
     #[test]
-    fn disabling_a_body_removes_it_from_simulation() {
-        let (mut world, ball, _) = demo_world();
+    fn disabling_a_body_removes_it_from_simulation_and_queries() {
+        let (mut world, ball, floor) = demo_world();
         world.set_enabled(ball, false).unwrap();
         assert_eq!(world.is_enabled(ball), Some(false));
         let before = world.translation(ball).unwrap();
@@ -1297,7 +1327,42 @@ mod tests {
             world.step().unwrap();
         }
         assert_eq!(world.translation(ball).unwrap(), before);
-        assert!(world.overlap_sphere(before, 0.6, &mut Vec::new()).is_ok());
+
+        let mut found = Vec::new();
+        world.overlap_sphere(before, 0.6, &mut found).unwrap();
+        assert!(
+            !found.contains(&ball),
+            "disabled body appeared in sphere overlap: {found:?}"
+        );
+        let mut found = Vec::new();
+        world
+            .overlap_capsule_y(before, 0.5, 0.6, &mut found)
+            .unwrap();
+        assert!(
+            !found.contains(&ball),
+            "disabled body appeared in capsule overlap: {found:?}"
+        );
+
+        let hit = world
+            .raycast(
+                [before[0], before[1] + 1.0, before[2]],
+                [0.0, -1.0, 0.0],
+                10.0,
+                true,
+            )
+            .unwrap()
+            .expect("the floor is still queryable");
+        assert_eq!(
+            hit.entity, floor,
+            "ray should pass through the disabled body"
+        );
+
+        let mut all = Vec::new();
+        world
+            .overlap_sphere([0.0, 0.0, 0.0], 50.0, &mut all)
+            .unwrap();
+        assert!(all.contains(&floor));
+        assert!(!all.contains(&ball));
     }
 
     #[test]

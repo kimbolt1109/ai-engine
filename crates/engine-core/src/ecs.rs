@@ -373,10 +373,28 @@ impl World {
     }
 
     /// Decodes a world from canonical bytes, rejecting trailing garbage.
+    /// Transactional: on any error, including trailing bytes, `self` is
+    /// unchanged.
     pub fn decode_from_slice(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
         let mut reader = CanonicalReader::new(bytes);
-        self.decode(&mut reader)?;
-        reader.ensure_end()
+        let mut decoded = self.empty_like();
+        decoded.decode(&mut reader)?;
+        reader.ensure_end()?;
+        *self = decoded;
+        Ok(())
+    }
+
+    /// A world with the same registered component types but no entities.
+    fn empty_like(&self) -> Self {
+        Self {
+            allocator: EntityAllocator::new(),
+            alive: BTreeSet::new(),
+            columns: self
+                .columns
+                .iter()
+                .map(|(name, column)| (*name, column.empty_clone()))
+                .collect(),
+        }
     }
 
     /// Canonical BLAKE3 digest of this world.
@@ -563,6 +581,22 @@ mod tests {
         assert!(matches!(
             target.decode_from_slice(&bytes),
             Err(CoreError::UnknownComponent(_))
+        ));
+        assert_eq!(target.hash(), before);
+    }
+
+    #[test]
+    fn decode_with_trailing_bytes_is_transactional() {
+        let (world, _, _) = demo_world();
+        let mut bytes = world.encode_to_vec();
+        bytes.push(0);
+        let mut target = World::new();
+        target.register::<Position>();
+        target.register::<Label>();
+        let before = target.hash();
+        assert!(matches!(
+            target.decode_from_slice(&bytes),
+            Err(CoreError::TrailingBytes(1))
         ));
         assert_eq!(target.hash(), before);
     }

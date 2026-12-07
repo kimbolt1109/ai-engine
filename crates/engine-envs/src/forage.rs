@@ -918,7 +918,8 @@ impl SimEnv for MultiAgentForage {
         self.action_spec
             .sanitize_into(action, &mut self.action_buf)?;
         self.events.clear();
-        self.agent_rewards = vec![0.0; agent_count];
+        self.agent_rewards.resize(agent_count, 0.0);
+        self.agent_rewards.fill(0.0);
 
         for index in 0..agent_count {
             let agent = self.agents[index];

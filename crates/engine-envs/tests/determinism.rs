@@ -25,10 +25,15 @@ fn fork_actions(fork: usize, tick: u64) -> [f32; 3] {
 
 #[test]
 fn twin_world_1000_ticks_hash_identity() {
-    let mut first = PhysicsArena::new(ArenaConfig::default()).unwrap();
-    let mut second = PhysicsArena::new(ArenaConfig::default()).unwrap();
-    first.reset(2026).unwrap();
-    second.reset(2026).unwrap();
+    let config = ArenaConfig {
+        max_episode_ticks: 100_000,
+        ..ArenaConfig::default()
+    };
+    let mut first = PhysicsArena::new(config).unwrap();
+    let mut second = PhysicsArena::new(config).unwrap();
+    let mut seed = 2026u64;
+    first.reset(seed).unwrap();
+    second.reset(seed).unwrap();
     assert_eq!(first.world_hash(), second.world_hash());
     for tick in 0..1_000 {
         let action = arena_actions(tick);
@@ -39,7 +44,10 @@ fn twin_world_1000_ticks_hash_identity() {
         assert_eq!(a.terminated, b.terminated);
         assert_eq!(a.truncated, b.truncated);
         if a.terminated || a.truncated {
-            break;
+            seed = seed.wrapping_add(1);
+            first.reset(seed).unwrap();
+            second.reset(seed).unwrap();
+            assert_eq!(first.world_hash(), second.world_hash());
         }
     }
 }

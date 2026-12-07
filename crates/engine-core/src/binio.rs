@@ -77,10 +77,14 @@ impl CanonicalWriter {
         self.write_bytes(value.as_bytes());
     }
 
-    /// Length-prefixed byte slice.
+    /// Length-prefixed byte slice. Panics if the slice is larger than
+    /// `u32::MAX` bytes, because the length prefix is a `u32`.
     pub fn write_bytes(&mut self, value: &[u8]) {
-        let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
-        self.write_u32(len);
+        assert!(
+            value.len() <= u32::MAX as usize,
+            "canonical field exceeds the u32 length limit"
+        );
+        self.write_u32(value.len() as u32);
         self.buffer.extend_from_slice(value);
     }
 

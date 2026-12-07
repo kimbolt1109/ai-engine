@@ -942,10 +942,15 @@ mod tests {
 
     #[test]
     fn thousand_tick_soak_has_no_nan_and_deterministic_twin() {
-        let mut first = PhysicsArena::new(ArenaConfig::default()).unwrap();
-        let mut second = PhysicsArena::new(ArenaConfig::default()).unwrap();
-        first.reset(11).unwrap();
-        second.reset(11).unwrap();
+        let config = ArenaConfig {
+            max_episode_ticks: 100_000,
+            ..ArenaConfig::default()
+        };
+        let mut first = PhysicsArena::new(config).unwrap();
+        let mut second = PhysicsArena::new(config).unwrap();
+        let mut seed = 11u64;
+        first.reset(seed).unwrap();
+        second.reset(seed).unwrap();
         for tick in 0..1_000 {
             let action = scripted_action(tick);
             let a = first.step(&action).unwrap();
@@ -954,7 +959,10 @@ mod tests {
             assert!(a.reward.is_finite());
             assert!(first.observation().iter().all(|value| value.is_finite()));
             if a.terminated || a.truncated {
-                break;
+                seed = seed.wrapping_add(1);
+                first.reset(seed).unwrap();
+                second.reset(seed).unwrap();
+                assert_eq!(first.world_hash(), second.world_hash());
             }
         }
     }
