@@ -220,3 +220,49 @@ prints its input numbers.
   suites, verifies RSS (<32 MB for 100 bodies) and 10k-tick stability in every
   rep, and reports interpolated p10/median/p90 plus CPU contention. The Python
   gate distinguishes pass, failure and inconclusive measurements.
+
+## P1-M2 amendments (2026-12-08)
+
+These details supersede the corresponding tick, snapshot and determinism
+descriptions above. This milestone deliberately changes trajectories, hashes
+and snapshot formats once; there is no legacy mode.
+
+After `step_with_events`, `PhysicsWorld::step` resets user forces and torques
+on every dynamic body in canonical entity order. An action therefore acts for
+one fixed tick. Gameplay updates termination and the `done` flag before the
+environment computes the returned `world_hash`.
+
+Environment payload version 2 retains the config, clock, RNG, ECS, physics and
+environment extras in the sealed envelope. Its physics section has version 2:
+`version u8 | queries_ready bool | bincode_len u32 | bincode Rapier bytes`.
+The readiness flag preserves the direct query path before the first physics
+step, including tick-0 restore and fork; a populated broad phase uses the BVH
+path. Version 1 payloads and physics snapshots are rejected. Environment loaders
+build a fresh environment from the decoded config, fill and verify its state,
+then write observations. `restore` swaps that fresh environment into place only
+after the whole load succeeds. Physics restore validates every floating-point
+value used by canonical physics hashing before committing decoded state, so a
+non-finite value returns a typed physics error mapped to `CoreError::Snapshot`.
+
+The physics hash starts with a fixed layout version and writes bodies in entity
+order. In addition to pose, velocity, shape and enabled state, it covers pending
+user force and torque, damping, locked axes, gravity scale, dominance, mass and
+CCD settings; collider friction, restitution, combine rules and density; gravity
+and all accessible scalar integration settings, including contact softness,
+solver iterations, contact recycling and soft-body settings. Environment hashes
+also include canonical config identity cached when the config is applied and
+the `done` flag. Hashing does not re-encode config or allocate new per-tick sensor
+or action buffers.
+
+Physics hashing batches that same canonical byte stream in a fixed 1 KiB stack
+buffer before raw BLAKE3 updates, preserving field order, float encoding and the
+digest without allocating. A shared generic emitter also supports the per-field
+reference path used by equivalence tests.
+
+Raycasts, lidar, sphere/capsule overlaps and raycast camera capture accept an
+optional observer entity. Direct queries and overlaps skip that entity's record;
+BVH queries use Rapier's rigid-body exclusion alongside the enabled-body filter.
+An entity without a physics record excludes nothing. Arena lidar supplies its
+agent entity, and protocol camera capture supplies the entity at `agent_index`
+(only index 0 is valid in the arena). The arena lidar and camera benchmarks use
+the same observer exclusion.

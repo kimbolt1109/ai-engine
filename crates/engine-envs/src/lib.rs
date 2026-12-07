@@ -17,7 +17,7 @@ pub use describe::EntityDesc;
 pub use forage::{ForageConfig, MultiAgentForage};
 
 use engine_core::{
-    ActionSpec, EnvError, ObservationSpec, SimEnv, Snapshotable, StepOutcome, WorldHash,
+    ActionSpec, EntityId, EnvError, ObservationSpec, SimEnv, Snapshotable, StepOutcome, WorldHash,
 };
 
 /// Environment selector used by the protocol, FFI and benchmarks.
@@ -102,10 +102,20 @@ impl AnyEnv {
         }
     }
 
+    /// Entity observed by sensors at an agent index.
+    pub fn agent_entity(&self, agent_index: usize) -> Option<EntityId> {
+        match self {
+            Self::Arena(env) => env.agent_entity(agent_index),
+            Self::Forage(env) => env.agent_entity(agent_index),
+        }
+    }
+
     /// Camera origin and yaw for an agent (the arena has a single agent).
     pub fn camera_pose(&self, agent_index: usize) -> Option<([f32; 3], f32)> {
         match self {
-            Self::Arena(env) => env.camera_pose(),
+            Self::Arena(env) => env
+                .agent_entity(agent_index)
+                .and_then(|_| env.camera_pose()),
             Self::Forage(env) => env.camera_pose(agent_index),
         }
     }

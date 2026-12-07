@@ -269,6 +269,7 @@ impl Component for HeldBy {
 /// The `multi_agent_forage` environment.
 pub struct MultiAgentForage {
     config: ForageConfig,
+    config_hash: WorldHash,
     world: World,
     physics: PhysicsWorld,
     clock: SimClock,
@@ -291,6 +292,7 @@ impl MultiAgentForage {
         config.validate()?;
         let mut env = Self {
             config,
+            config_hash: WorldHash::of_bytes(&[]),
             world: Self::fresh_world(),
             physics: PhysicsWorld::new(FIXED_DT, GRAVITY)
                 .map_err(|error| EnvError::Physics(error.to_string()))?,
@@ -392,6 +394,11 @@ impl MultiAgentForage {
         out
     }
 
+    /// Entity observed by sensors at an agent index.
+    pub fn agent_entity(&self, agent_index: usize) -> Option<EntityId> {
+        self.agents.get(agent_index).copied()
+    }
+
     /// Camera origin and yaw for one agent, if the environment is reset.
     pub fn camera_pose(&self, agent_index: usize) -> Option<([f32; 3], f32)> {
         let entity = *self.agents.get(agent_index)?;
@@ -420,6 +427,9 @@ impl MultiAgentForage {
     fn apply_config(&mut self, config: ForageConfig) -> Result<(), EnvError> {
         config.validate()?;
         self.config = config;
+        let mut writer = CanonicalWriter::new();
+        config.encode(&mut writer);
+        self.config_hash = WorldHash::of_bytes(writer.as_bytes());
         self.obs_spec = ObservationSpec::new(&[("agents_flat", config.num_agents * OBS_PER_AGENT)]);
         self.action_spec = ActionSpec::symmetric(config.num_agents * 3, 1.0);
         self.obs = vec![0.0; self.obs_spec.dim];
@@ -431,6 +441,8 @@ impl MultiAgentForage {
     fn compute_hash(&self) -> WorldHash {
         util::hash_state(
             FORAGE_TAG,
+            self.config_hash,
+            self.done,
             &self.clock,
             &self.rng,
             &self.world,
@@ -752,6 +764,84 @@ impl MultiAgentForage {
     pub fn num_agents(&self) -> usize {
         self.agents.len()
     }
+
+    fn load_snapshot(bytes: &[u8]) -> Result<Self, CoreError> {
+        let snapshot = util::open(bytes)?;
+        let mut reader = CanonicalReader::new(&snapshot.payload);
+        let version = reader.read_u8()?;
+        if version != util::PAYLOAD_VERSION {
+            return Err(CoreError::Snapshot(format!(
+                "unsupported forage payload version {version}"
+            )));
+        }
+        let tag = reader.read_u8()?;
+        if tag != FORAGE_TAG {
+            return Err(CoreError::Snapshot(format!(
+                "snapshot tag {tag} is not a forage environment"
+            )));
+        }
+        let config = ForageConfig::decode(&mut reader)?;
+        let clock = SimClock::decode(&mut reader)?;
+        let rng_state = RngState::decode(&mut reader)?;
+        let world_bytes = reader.read_bytes()?;
+        let physics_bytes = reader.read_bytes()?;
+        let done = reader.read_bool()?;
+        reader.ensure_end()?;
+
+        if (clock.dt_seconds() - FIXED_DT).abs() > 1e-6 {
+            return Err(CoreError::Snapshot(
+                "snapshot clock is not the fixed timestep".to_string(),
+            ));
+        }
+        let mut env = Self::new(config).map_err(|error| CoreError::Snapshot(error.to_string()))?;
+        env.clock = clock;
+        env.rng = DeterministicRng::from_state(rng_state)?;
+        env.world.decode_from_slice(world_bytes)?;
+        env.physics
+            .restore(physics_bytes)
+            .map_err(|error| CoreError::Snapshot(error.to_string()))?;
+        env.done = done;
+        env.events.clear();
+        env.agent_rewards = vec![0.0; env.config.num_agents];
+
+        let mut agents: Vec<(u8, EntityId)> = env
+            .world
+            .query::<ForageAgent>()
+            .map(|(entity, tag)| (tag.index, entity))
+            .collect();
+        agents.sort_unstable();
+        env.agents = agents.into_iter().map(|(_, entity)| entity).collect();
+
+        let mut resources: Vec<(u8, EntityId)> = env
+            .world
+            .query::<ResourceTag>()
+            .map(|(entity, tag)| (tag.index, entity))
+            .collect();
+        resources.sort_unstable();
+        env.resources = resources.into_iter().map(|(_, entity)| entity).collect();
+
+        env.dropoff = env
+            .world
+            .query::<DropSite>()
+            .next()
+            .map(|(entity, _)| entity);
+        env.score = env
+            .world
+            .query::<TeamScore>()
+            .next()
+            .map(|(entity, _)| entity);
+
+        let computed = env.compute_hash();
+        if computed != snapshot.world_hash {
+            return Err(CoreError::Snapshot(format!(
+                "forage hash mismatch after restore: expected {}, computed {}",
+                snapshot.world_hash, computed
+            )));
+        }
+        env.write_observation()
+            .map_err(|error| CoreError::Snapshot(error.to_string()))?;
+        Ok(env)
+    }
 }
 
 impl Snapshotable for MultiAgentForage {
@@ -770,104 +860,13 @@ impl Snapshotable for MultiAgentForage {
     }
 
     fn restore(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
-        let snapshot = util::open(bytes)?;
-        let mut reader = CanonicalReader::new(&snapshot.payload);
-        let version = reader.read_u8()?;
-        if version != util::PAYLOAD_VERSION {
-            return Err(CoreError::Snapshot(format!(
-                "unsupported forage payload version {version}"
-            )));
-        }
-        let tag = reader.read_u8()?;
-        if tag != FORAGE_TAG {
-            return Err(CoreError::Snapshot(format!(
-                "snapshot tag {tag} is not a forage environment"
-            )));
-        }
-        let config = ForageConfig::decode(&mut reader)?;
-        let clock = SimClock::decode(&mut reader)?;
-        let rng_state = RngState::decode(&mut reader)?;
-        let world_bytes = reader.read_bytes()?.to_vec();
-        let physics_bytes = reader.read_bytes()?.to_vec();
-        let done = reader.read_bool()?;
-        reader.ensure_end()?;
-
-        if (clock.dt_seconds() - FIXED_DT).abs() > 1e-6 {
-            return Err(CoreError::Snapshot(
-                "snapshot clock is not the fixed timestep".to_string(),
-            ));
-        }
-        self.apply_config(config)
-            .map_err(|error| CoreError::Snapshot(error.to_string()))?;
-        self.clock = clock;
-        self.rng = DeterministicRng::from_state(rng_state)?;
-        self.world.decode_from_slice(&world_bytes)?;
-        self.physics
-            .restore(&physics_bytes)
-            .map_err(|error| CoreError::Snapshot(error.to_string()))?;
-        self.done = done;
-        self.events.clear();
-        self.agent_rewards = vec![0.0; self.config.num_agents];
-
-        let mut agents: Vec<(u8, EntityId)> = self
-            .world
-            .query::<ForageAgent>()
-            .map(|(entity, tag)| (tag.index, entity))
-            .collect();
-        agents.sort_unstable();
-        self.agents = agents.into_iter().map(|(_, entity)| entity).collect();
-
-        let mut resources: Vec<(u8, EntityId)> = self
-            .world
-            .query::<ResourceTag>()
-            .map(|(entity, tag)| (tag.index, entity))
-            .collect();
-        resources.sort_unstable();
-        self.resources = resources.into_iter().map(|(_, entity)| entity).collect();
-
-        self.dropoff = self
-            .world
-            .query::<DropSite>()
-            .next()
-            .map(|(entity, _)| entity);
-        self.score = self
-            .world
-            .query::<TeamScore>()
-            .next()
-            .map(|(entity, _)| entity);
-
-        let computed = self.compute_hash();
-        if computed != snapshot.world_hash {
-            return Err(CoreError::Snapshot(format!(
-                "forage hash mismatch after restore: expected {}, computed {}",
-                snapshot.world_hash, computed
-            )));
-        }
-        self.write_observation()
-            .map_err(|error| CoreError::Snapshot(error.to_string()))?;
+        let fresh = Self::load_snapshot(bytes)?;
+        *self = fresh;
         Ok(())
     }
 
     fn from_snapshot(bytes: &[u8]) -> Result<Self, CoreError> {
-        let snapshot = util::open(bytes)?;
-        let mut reader = CanonicalReader::new(&snapshot.payload);
-        let version = reader.read_u8()?;
-        if version != util::PAYLOAD_VERSION {
-            return Err(CoreError::Snapshot(format!(
-                "unsupported forage payload version {version}"
-            )));
-        }
-        let tag = reader.read_u8()?;
-        if tag != FORAGE_TAG {
-            return Err(CoreError::Snapshot(format!(
-                "snapshot tag {tag} is not a forage environment"
-            )));
-        }
-        let config = ForageConfig::decode(&mut reader)?;
-        let mut env =
-            Self::new(config).map_err(|error| CoreError::InvalidData(error.to_string()))?;
-        env.restore(bytes)?;
-        Ok(env)
+        Self::load_snapshot(bytes)
     }
 }
 

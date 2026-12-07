@@ -603,6 +603,10 @@ impl EngineServer {
         let env_id = required_u64(map, "env_id")?;
         let slot = self.slot(env_id)?;
         let agent_index = optional_u64(map, "agent_index")?.unwrap_or(0) as usize;
+        let observer = slot
+            .env
+            .agent_entity(agent_index)
+            .ok_or_else(|| RpcError::invalid_params("environment has no such agent"))?;
         let (origin, yaw) = slot
             .env
             .camera_pose(agent_index)
@@ -624,7 +628,7 @@ impl EngineServer {
         let mut camera = engine_vision::RaycastCamera::new(config)
             .map_err(|error| RpcError::invalid_params(error.to_string()))?;
         let frame = camera
-            .capture(slot.env.physics(), origin, yaw, pitch)
+            .capture(slot.env.physics(), origin, yaw, pitch, Some(observer))
             .map_err(|error| RpcError::internal(error.to_string()))?;
         let mut depth_bytes = Vec::with_capacity(frame.pixels() * 4);
         for depth in &frame.depth {
@@ -1228,6 +1232,82 @@ mod tests {
         );
         let text = response["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("env_id"));
+    }
+
+    #[cfg(feature = "vision-cpu")]
+    #[test]
+    fn sensor_capture_excludes_observer() {
+        const AGENT_SEMANTIC: u16 = 4;
+        const FLOOR_SEMANTIC: u16 = 1;
+        const WALL_SEMANTIC: u16 = 1;
+
+        let mut server = EngineServer::new();
+        let created = ok(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "env/create",
+                "params": {"env_type": "physics_arena_3d", "seed": 9}
+            }),
+        );
+        let env_id = created["env_id"].as_u64().unwrap();
+        let captured = ok(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "sensor/capture",
+                "params": {"env_id": env_id, "width": 32, "height": 24}
+            }),
+        );
+        let config = engine_vision::CameraConfig {
+            width: 32,
+            height: 24,
+            ..engine_vision::CameraConfig::default()
+        };
+        assert_eq!(config.width * config.height, 768);
+        assert_eq!(captured["width"], config.width);
+        assert_eq!(captured["height"], config.height);
+        assert_eq!(captured["semantic_format"], "u16le");
+        let bytes = BASE64
+            .decode(captured["semantic_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(bytes.len(), 768 * 2);
+        let semantic: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+            .collect();
+        assert_eq!(semantic.len(), 768);
+        let observer_pixels = semantic
+            .iter()
+            .filter(|&&value| value == AGENT_SEMANTIC)
+            .count();
+        assert_eq!(observer_pixels, 0);
+        assert!(semantic.contains(&FLOOR_SEMANTIC));
+        assert!(semantic.contains(&WALL_SEMANTIC));
+
+        // Arena floor and walls share semantic 1; normals distinguish the surfaces.
+        let env = &server.slot(env_id).unwrap().env;
+        let (origin, yaw) = env.camera_pose(0).unwrap();
+        let mut camera = engine_vision::RaycastCamera::new(config).unwrap();
+        let frame = camera
+            .capture(env.physics(), origin, yaw, 0.0, env.agent_entity(0))
+            .unwrap();
+        assert_eq!(semantic, frame.semantic);
+        let floor_pixels = frame
+            .semantic
+            .iter()
+            .zip(&frame.normals)
+            .filter(|(semantic, normal)| **semantic == FLOOR_SEMANTIC && normal[1] > 0.9)
+            .count();
+        let wall_pixels = frame
+            .semantic
+            .iter()
+            .zip(&frame.normals)
+            .filter(|(semantic, normal)| **semantic == WALL_SEMANTIC && normal[1].abs() < 0.1)
+            .count();
+        assert!(floor_pixels >= 1);
+        assert!(wall_pixels >= 1);
+        println!(
+            "sensor pixels=768 observer={observer_pixels} floor={floor_pixels} wall={wall_pixels}"
+        );
     }
 
     #[cfg(feature = "vision-cpu")]

@@ -34,7 +34,7 @@ Status legend: `[ ]` Todo, `[~]` In Progress (max ONE at a time), `[x]` Verified
 ## Roadmap: beyond Unreal for agents (see docs/ROADMAP.md)
 
 - [x] P1-M1 Bench harness v2: no writes to the repo, spread reporting, contention-aware gate | Verify: acceptance checks in docs/ROADMAP.md#p1-m1; Windows verified, back-to-back gate 0, burner gates 2/2 (expected inconclusive); gate self-tests: python scripts/test_bench_gate.py
-- [ ] P1-M2 Truthful sensors, actions and state identity | Verify: acceptance checks in docs/ROADMAP.md#p1-m2
+- [x] P1-M2 Truthful sensors, actions and state identity | Verify: acceptance checks in docs/ROADMAP.md#p1-m2; Windows verified, all 9 acceptance tests and 7 CI gates pass, bench gate st.arena.scripted 0.928x >= 0.90x (prior dispatcher session; not rerun in Round 3); Linux pending CI; open: ECS-section NaN panic, narrow-phase caches not hashed, S5 private-field gap (see WORKLOG)
 - [ ] P1-M3 Protocol session safety and lossless multi-tick stepping | Verify: acceptance checks in docs/ROADMAP.md#p1-m3
 - [ ] P1-M4 Cross-OS determinism lock: libm, hygiene rule, exact rapier pin, golden fixtures | Verify: acceptance checks in docs/ROADMAP.md#p1-m4
 - [ ] P2-M1 Cut tick overhead with identical digests: buffered hashing and distance-only lidar | Verify: acceptance checks in docs/ROADMAP.md#p2-m1

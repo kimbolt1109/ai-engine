@@ -4,6 +4,7 @@
 //! no GPU, no windowing and no shader stage: the same `(origin, yaw, pitch)`
 //! always produces byte-identical depth, normal and semantic buffers.
 
+use engine_core::EntityId;
 use engine_physics::{PhysicsError, PhysicsWorld};
 
 /// Camera failures.
@@ -157,13 +158,15 @@ impl RaycastCamera {
     }
 
     /// Renders one frame from `origin` with `yaw` around Y and `pitch` around
-    /// the camera's local X axis (positive pitch looks down).
+    /// the camera's local X axis (positive pitch looks down), excluding the
+    /// observer entity when supplied.
     pub fn capture(
         &mut self,
         physics: &PhysicsWorld,
         origin: [f32; 3],
         yaw: f32,
         pitch: f32,
+        exclude: Option<EntityId>,
     ) -> Result<&SensorFrame, VisionError> {
         if !origin.iter().all(|value| value.is_finite()) {
             return Err(VisionError::Config(
@@ -188,7 +191,7 @@ impl RaycastCamera {
                 pitched_y,
                 -local[0] * sin_yaw + pitched_z * cos_yaw,
             ];
-            match physics.raycast(origin, direction, max_distance, true)? {
+            match physics.raycast(origin, direction, max_distance, true, exclude)? {
                 Some(hit) => {
                     self.frame.depth[index] = hit.distance;
                     self.frame.normals[index] = hit.normal;
@@ -262,7 +265,13 @@ mod tests {
         })
         .unwrap();
         let frame = camera
-            .capture(&physics, [0.0, 1.0, 0.0], 0.0, std::f32::consts::FRAC_PI_2)
+            .capture(
+                &physics,
+                [0.0, 1.0, 0.0],
+                0.0,
+                std::f32::consts::FRAC_PI_2,
+                None,
+            )
             .unwrap();
         let center = (frame.height / 2) * frame.width + frame.width / 2;
         assert!((frame.depth[center] - 1.0).abs() < 0.05);
@@ -284,11 +293,11 @@ mod tests {
         let mut first = RaycastCamera::new(config).unwrap();
         let mut second = RaycastCamera::new(config).unwrap();
         let a = first
-            .capture(&physics, [0.5, 1.5, 0.5], 0.3, 0.2)
+            .capture(&physics, [0.5, 1.5, 0.5], 0.3, 0.2, None)
             .unwrap()
             .clone();
         let b = second
-            .capture(&physics, [0.5, 1.5, 0.5], 0.3, 0.2)
+            .capture(&physics, [0.5, 1.5, 0.5], 0.3, 0.2, None)
             .unwrap()
             .clone();
         assert_eq!(a, b);
@@ -305,7 +314,9 @@ mod tests {
             max_distance: 50.0,
         })
         .unwrap();
-        let frame = camera.capture(&physics, [0.0, 1.0, 0.0], 0.0, 0.0).unwrap();
+        let frame = camera
+            .capture(&physics, [0.0, 1.0, 0.0], 0.0, 0.0, None)
+            .unwrap();
         let center = (frame.height / 2) * frame.width + frame.width / 2;
         assert_eq!(frame.semantic[center], 2);
         assert!((frame.depth[center] - 4.5).abs() < 0.2);

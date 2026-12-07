@@ -7,7 +7,7 @@ use engine_physics::PhysicsWorld;
 use engine_snapshot::envelope::WorldSnapshot;
 
 /// Payload layout version shared by all environments.
-pub(crate) const PAYLOAD_VERSION: u8 = 1;
+pub(crate) const PAYLOAD_VERSION: u8 = 2;
 /// Environment tag inside the payload.
 pub(crate) const ARENA_TAG: u8 = 1;
 /// Environment tag inside the payload.
@@ -45,13 +45,18 @@ pub(crate) fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// Canonical hash of one environment state.
 pub(crate) fn hash_state(
     tag: u8,
+    config_hash: WorldHash,
+    done: bool,
     clock: &SimClock,
     rng: &DeterministicRng,
     world: &World,
     physics: &PhysicsWorld,
 ) -> WorldHash {
     let mut hasher = CanonicalHasher::new();
+    hasher.write_u8(PAYLOAD_VERSION);
     hasher.write_u8(tag);
+    hasher.write_bytes(config_hash.as_bytes());
+    hasher.write_bool(done);
     let mut writer = CanonicalWriter::new();
     clock.encode(&mut writer);
     rng.state().encode(&mut writer);

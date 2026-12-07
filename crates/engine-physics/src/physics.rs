@@ -24,7 +24,112 @@ use rapier3d::prelude::PhysicsWorld as RapierWorld;
 use rapier3d::prelude::*;
 
 /// Binary layout version of a physics snapshot payload.
-pub const SNAPSHOT_VERSION: u8 = 1;
+pub const SNAPSHOT_VERSION: u8 = 2;
+
+/// Canonical physics hash layout, independent of the snapshot encoding.
+const HASH_LAYOUT_VERSION: u8 = 2;
+
+trait HashSink {
+    fn write_u8(&mut self, value: u8);
+    fn write_bool(&mut self, value: bool);
+    fn write_u16(&mut self, value: u16);
+    fn write_u32(&mut self, value: u32);
+    fn write_u64(&mut self, value: u64);
+    fn write_f32(&mut self, value: f32);
+}
+
+impl HashSink for CanonicalHasher {
+    fn write_u8(&mut self, value: u8) {
+        CanonicalHasher::write_u8(self, value);
+    }
+
+    fn write_bool(&mut self, value: bool) {
+        CanonicalHasher::write_bool(self, value);
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        CanonicalHasher::write_u16(self, value);
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        CanonicalHasher::write_u32(self, value);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        CanonicalHasher::write_u64(self, value);
+    }
+
+    fn write_f32(&mut self, value: f32) {
+        CanonicalHasher::write_f32(self, value);
+    }
+}
+
+struct BatchedHashSink<'a> {
+    hasher: &'a mut CanonicalHasher,
+    buffer: [u8; 1024],
+    len: usize,
+}
+
+impl<'a> BatchedHashSink<'a> {
+    fn new(hasher: &'a mut CanonicalHasher) -> Self {
+        Self {
+            hasher,
+            buffer: [0; 1024],
+            len: 0,
+        }
+    }
+
+    fn write<const N: usize>(&mut self, bytes: [u8; N]) {
+        if self.len + N > self.buffer.len() {
+            self.flush();
+        }
+        let end = self.len + N;
+        self.buffer[self.len..end].copy_from_slice(&bytes);
+        self.len = end;
+    }
+
+    fn flush(&mut self) {
+        if self.len != 0 {
+            self.hasher.write_bytes(&self.buffer[..self.len]);
+            self.len = 0;
+        }
+    }
+
+    fn finish(mut self) {
+        self.flush();
+    }
+}
+
+impl HashSink for BatchedHashSink<'_> {
+    fn write_u8(&mut self, value: u8) {
+        self.write([value]);
+    }
+
+    fn write_bool(&mut self, value: bool) {
+        self.write_u8(u8::from(value));
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        self.write(value.to_le_bytes());
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write(value.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.write(value.to_le_bytes());
+    }
+
+    fn write_f32(&mut self, value: f32) {
+        assert!(
+            value.is_finite(),
+            "canonical hashing rejects non-finite f32 values"
+        );
+        let normalised = if value == 0.0 { 0.0 } else { value };
+        self.write(normalised.to_le_bytes());
+    }
+}
 
 /// One rigid-body description used to build the scene.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -423,6 +528,14 @@ impl PhysicsWorld {
     pub fn step(&mut self) -> Result<(), PhysicsError> {
         let collector = CollisionCollector::default();
         self.inner.step_with_events(&(), &collector);
+        for record in self.records.values() {
+            if let Some(body) = self.inner.bodies.get_mut(record.body) {
+                if body.is_dynamic() {
+                    body.reset_forces(false);
+                    body.reset_torques(false);
+                }
+            }
+        }
         let mut events = Vec::new();
         for (first, second) in collector.take_started() {
             let Some(a) = self.entity_for_collider(first) else {
@@ -459,13 +572,15 @@ impl PhysicsWorld {
         &self.events
     }
 
-    /// First hit along a normalised ray.
+    /// First hit along a normalised ray, excluding the observer if present.
+    /// An excluded entity without a body excludes nothing.
     pub fn raycast(
         &self,
         origin: [f32; 3],
         direction: [f32; 3],
         max_distance: f32,
         solid: bool,
+        exclude: Option<EntityId>,
     ) -> Result<Option<RayHit>, PhysicsError> {
         if !origin.iter().all(|value| value.is_finite()) {
             return Err(PhysicsError::InvalidData(
@@ -499,11 +614,14 @@ impl PhysicsWorld {
                             .is_some_and(|body| body.is_enabled())
                     })
             };
-            let filter = QueryFilter::default().predicate(&predicate);
+            let mut filter = QueryFilter::default().predicate(&predicate);
+            if let Some(record) = exclude.and_then(|entity| self.records.get(&entity)) {
+                filter = filter.exclude_rigid_body(record.body);
+            }
             self.inner
                 .cast_ray_and_get_normal(&ray, max_distance, solid, filter)
         } else {
-            self.direct_raycast(&ray, max_distance, solid)
+            self.direct_raycast(&ray, max_distance, solid, exclude)
         };
         let Some((handle, hit)) = hit else {
             return Ok(None);
@@ -533,6 +651,7 @@ impl PhysicsWorld {
         directions: &[[f32; 3]],
         max_distance: f32,
         out: &mut [f32],
+        exclude: Option<EntityId>,
     ) -> Result<(), PhysicsError> {
         if out.len() < directions.len() {
             return Err(PhysicsError::InvalidData(format!(
@@ -542,7 +661,7 @@ impl PhysicsWorld {
             )));
         }
         for (index, direction) in directions.iter().enumerate() {
-            out[index] = match self.raycast(origin, *direction, max_distance, true)? {
+            out[index] = match self.raycast(origin, *direction, max_distance, true, exclude)? {
                 Some(hit) => hit.distance,
                 None => max_distance,
             };
@@ -556,6 +675,7 @@ impl PhysicsWorld {
         center: [f32; 3],
         radius: f32,
         out: &mut Vec<EntityId>,
+        exclude: Option<EntityId>,
     ) -> Result<(), PhysicsError> {
         if !center.iter().all(|value| value.is_finite()) || !radius.is_finite() || radius <= 0.0 {
             return Err(PhysicsError::InvalidShape);
@@ -564,7 +684,7 @@ impl PhysicsWorld {
         let pose = Pose::from_translation(Vector::new(center[0], center[1], center[2]));
         out.clear();
         for (entity, record) in &self.records {
-            if !self.record_queryable(record) {
+            if Some(*entity) == exclude || !self.record_queryable(record) {
                 continue;
             }
             let Some(collider) = self.inner.colliders.get(record.collider) else {
@@ -586,6 +706,7 @@ impl PhysicsWorld {
         half_height: f32,
         radius: f32,
         out: &mut Vec<EntityId>,
+        exclude: Option<EntityId>,
     ) -> Result<(), PhysicsError> {
         if !center.iter().all(|value| value.is_finite())
             || !half_height.is_finite()
@@ -599,7 +720,7 @@ impl PhysicsWorld {
         let pose = Pose::from_translation(Vector::new(center[0], center[1], center[2]));
         out.clear();
         for (entity, record) in &self.records {
-            if !self.record_queryable(record) {
+            if Some(*entity) == exclude || !self.record_queryable(record) {
                 continue;
             }
             let Some(collider) = self.inner.colliders.get(record.collider) else {
@@ -788,8 +909,61 @@ impl PhysicsWorld {
 
     /// Canonical description of the physics state, in entity order.
     pub fn hash_into(&self, hasher: &mut CanonicalHasher) {
-        hasher.write_u8(SNAPSHOT_VERSION);
+        let mut sink = BatchedHashSink::new(hasher);
+        self.emit_hash(&mut sink);
+        sink.finish();
+    }
+
+    fn emit_hash<S: HashSink>(&self, hasher: &mut S) {
+        hasher.write_u8(HASH_LAYOUT_VERSION);
         hasher.write_f32(self.dt);
+        hasher.write_bool(self.queries_ready);
+        let parameters = &self.inner.integration_parameters;
+        for value in integration_floats(parameters) {
+            hasher.write_f32(value);
+        }
+        for value in [
+            parameters.num_solver_iterations,
+            parameters.num_internal_pgs_iterations,
+            parameters.num_internal_stabilization_iterations,
+            parameters.max_ccd_substeps,
+            parameters.soft_bodies.max_extra_substeps,
+        ] {
+            hasher.write_u64(value as u64);
+        }
+        let recovery = &parameters.soft_bodies.recovery;
+        for value in [
+            parameters.contact_clustering,
+            parameters.contact_recycling,
+            parameters.friction_in_bias_pass,
+            parameters.warmstart_joints,
+            recovery.authored_velocity_margin,
+            recovery.edge_speculation,
+            recovery.inverted_cell_detection,
+            recovery.self_crossing_detection,
+            recovery.detection_motion_gating,
+            recovery.cross_body_detection,
+            recovery.self_stand_down,
+            recovery.cross_body_expel_gate,
+            recovery.edge_stand_down,
+            recovery.crossing_repulsion,
+            recovery.crossing_repulsion_guide,
+            recovery.crossing_repulsion_self_guide,
+            recovery.overlap_constraints,
+            recovery.overlap_rigid,
+            recovery.overlap_skip_self_tangled,
+            recovery.overlap_edge_stand_down,
+            recovery.overlap_skin_volume,
+            recovery.overlap_self_regions,
+            recovery.overlap_normal_push,
+            recovery.overlap_multi_volume,
+        ] {
+            hasher.write_bool(value);
+        }
+        hasher.write_u8(parameters.friction_model as u8);
+        hasher.write_u8(recovery.overlap_patch_constraints as u8);
+        hasher.write_u32(recovery.overlap_split);
+        hasher.write_u32(recovery.overlap_patience);
         let gravity = self.gravity();
         hasher.write_f32(gravity[0]);
         hasher.write_f32(gravity[1]);
@@ -824,23 +998,49 @@ impl PhysicsWorld {
                 Some(body) => {
                     hasher.write_bool(true);
                     hasher.write_bool(body.is_enabled());
-                    let translation = body.translation();
-                    hasher.write_f32(translation.x);
-                    hasher.write_f32(translation.y);
-                    hasher.write_f32(translation.z);
-                    let rotation = *body.rotation();
-                    hasher.write_f32(rotation.x);
-                    hasher.write_f32(rotation.y);
-                    hasher.write_f32(rotation.z);
-                    hasher.write_f32(rotation.w);
-                    let linvel = body.linvel();
-                    hasher.write_f32(linvel.x);
-                    hasher.write_f32(linvel.y);
-                    hasher.write_f32(linvel.z);
-                    let angvel = body.angvel();
-                    hasher.write_f32(angvel.x);
-                    hasher.write_f32(angvel.y);
-                    hasher.write_f32(angvel.z);
+                    for value in body_floats(body) {
+                        hasher.write_f32(value);
+                    }
+                    hasher.write_u8(body.locked_axes().bits());
+                    hasher.write_u8(body.dominance_group() as u8);
+                    hasher.write_bool(body.is_ccd_enabled());
+                    hasher.write_u64(body.additional_solver_iterations() as u64);
+                    hasher.write_u64(body.additional_pgs_iterations() as u64);
+                    match body.mass_properties().additional_local_mprops.as_deref() {
+                        None => hasher.write_u8(0),
+                        Some(RigidBodyAdditionalMassProps::Mass(mass)) => {
+                            hasher.write_u8(1);
+                            hasher.write_f32(*mass);
+                        }
+                        Some(RigidBodyAdditionalMassProps::MassProps(properties)) => {
+                            hasher.write_u8(2);
+                            for value in mass_properties_floats(*properties) {
+                                hasher.write_f32(value);
+                            }
+                        }
+                    }
+                }
+                None => hasher.write_bool(false),
+            }
+            match self.inner.colliders.get(record.collider) {
+                Some(collider) => {
+                    hasher.write_bool(true);
+                    hasher.write_bool(collider.is_enabled());
+                    for value in collider_floats(collider) {
+                        hasher.write_f32(value);
+                    }
+                    hasher.write_u8(collider.friction_combine_rule() as u8);
+                    hasher.write_u8(collider.restitution_combine_rule() as u8);
+                    hasher.write_bool(collider.is_sensor());
+                    hasher.write_bool(collider.position_wrt_parent().is_some());
+                    hasher.write_u32(collider.active_hooks().bits());
+                    hasher.write_u32(collider.active_events().bits());
+                    hasher.write_u16(collider.active_collision_types().bits());
+                    for groups in [collider.collision_groups(), collider.solver_groups()] {
+                        hasher.write_u32(groups.memberships.bits());
+                        hasher.write_u32(groups.filter.bits());
+                        hasher.write_u8(groups.test_mode as u8);
+                    }
                 }
                 None => hasher.write_bool(false),
             }
@@ -853,6 +1053,7 @@ impl PhysicsWorld {
             .map_err(|error| PhysicsError::SnapshotEncode(error.to_string()))?;
         let mut writer = CanonicalWriter::with_capacity(encoded.len() + 16);
         writer.write_u8(SNAPSHOT_VERSION);
+        writer.write_bool(self.queries_ready);
         writer.write_bytes(&encoded);
         Ok(writer.into_bytes())
     }
@@ -864,6 +1065,7 @@ impl PhysicsWorld {
         if version != SNAPSHOT_VERSION {
             return Err(PhysicsError::SnapshotVersion(version));
         }
+        let queries_ready = reader.read_bool()?;
         let encoded = reader.read_bytes()?;
         reader.ensure_end()?;
         let inner: RapierWorld = bincode::deserialize(encoded)
@@ -873,8 +1075,7 @@ impl PhysicsWorld {
         self.inner = inner;
         self.records = records;
         self.events.clear();
-        // The restored broad phase is part of the snapshot and is valid.
-        self.queries_ready = true;
+        self.queries_ready = queries_ready;
         Ok(())
     }
 
@@ -883,10 +1084,11 @@ impl PhysicsWorld {
         ray: &Ray,
         max_distance: f32,
         solid: bool,
+        exclude: Option<EntityId>,
     ) -> Option<(ColliderHandle, RayIntersection)> {
         let mut best: Option<(ColliderHandle, RayIntersection, EntityId)> = None;
         for (entity, record) in &self.records {
-            if !self.record_queryable(record) {
+            if Some(*entity) == exclude || !self.record_queryable(record) {
                 continue;
             }
             let Some(collider) = self.inner.colliders.get(record.collider) else {
@@ -907,6 +1109,118 @@ impl PhysicsWorld {
             }
         }
         best.map(|(handle, hit, _)| (handle, hit))
+    }
+}
+
+// These iterators cover the hash layout; restore validates additional readable
+// floating-point state in rebuild_records.
+fn mass_properties_floats(properties: MassProperties) -> impl Iterator<Item = f32> {
+    properties
+        .local_com
+        .to_array()
+        .into_iter()
+        .chain([properties.inv_mass])
+        .chain(properties.inv_principal_inertia.to_array())
+        .chain(properties.principal_inertia_local_frame.to_array())
+}
+
+fn body_floats(body: &RigidBody) -> impl Iterator<Item = f32> {
+    let properties = body.mass_properties();
+    let inertia = properties.effective_world_inv_inertia;
+    body.translation()
+        .to_array()
+        .into_iter()
+        .chain(body.rotation().to_array())
+        .chain(body.linvel().to_array())
+        .chain(body.angvel().to_array())
+        .chain(body.user_force().to_array())
+        .chain(body.user_torque().to_array())
+        .chain([
+            body.linear_damping(),
+            body.angular_damping(),
+            body.gravity_scale(),
+            body.mass(),
+            body.soft_ccd_prediction(),
+        ])
+        .chain(mass_properties_floats(properties.local_mprops))
+        .chain(properties.world_com.to_array())
+        .chain(properties.effective_inv_mass.to_array())
+        .chain([
+            inertia.m11,
+            inertia.m12,
+            inertia.m13,
+            inertia.m22,
+            inertia.m23,
+            inertia.m33,
+        ])
+}
+
+fn pose_floats(pose: &Pose) -> [f32; 7] {
+    [
+        pose.translation.x,
+        pose.translation.y,
+        pose.translation.z,
+        pose.rotation.x,
+        pose.rotation.y,
+        pose.rotation.z,
+        pose.rotation.w,
+    ]
+}
+
+fn collider_floats(collider: &Collider) -> impl Iterator<Item = f32> {
+    [
+        collider.friction(),
+        collider.restitution(),
+        collider.density(),
+        collider.mass(),
+        collider.contact_skin(),
+    ]
+    .into_iter()
+    .chain(mass_properties_floats(collider.mass_properties()))
+    .chain(pose_floats(collider.position()))
+    .chain(
+        collider
+            .position_wrt_parent()
+            .map(pose_floats)
+            .into_iter()
+            .flatten(),
+    )
+}
+
+fn integration_floats(parameters: &IntegrationParameters) -> impl Iterator<Item = f32> {
+    let soft = &parameters.soft_bodies;
+    [
+        parameters.dt,
+        parameters.min_ccd_dt,
+        parameters.contact_softness.natural_frequency,
+        parameters.contact_softness.damping_ratio,
+        parameters.static_contact_softness.natural_frequency,
+        parameters.static_contact_softness.damping_ratio,
+        parameters.warmstart_coefficient,
+        parameters.length_unit,
+        parameters.normalized_allowed_linear_error,
+        parameters.normalized_max_corrective_velocity,
+        parameters.normalized_prediction_distance,
+        parameters.normalized_max_linear_velocity,
+        parameters.normalized_contact_recycle_distance,
+        soft.resweep_strain,
+        soft.contact_stiffening,
+        soft.recovery.recovery_pace,
+        soft.recovery.overlap_constraint_pace,
+        soft.recovery.overlap_kept_depth,
+        soft.recovery.overlap_progress_margin,
+    ]
+    .into_iter()
+}
+
+fn require_finite(
+    values: impl IntoIterator<Item = f32>,
+    field: &'static str,
+) -> Result<(), PhysicsError> {
+    if values.into_iter().all(f32::is_finite) {
+        Ok(())
+    } else {
+        Err(PhysicsError::NonFiniteSnapshot(field))
     }
 }
 
@@ -957,6 +1271,8 @@ pub enum PhysicsError {
     SnapshotEncode(String),
     #[error("snapshot decode failed: {0}")]
     SnapshotDecode(String),
+    #[error("snapshot contains non-finite {0}")]
+    NonFiniteSnapshot(&'static str),
     #[error("unsupported physics snapshot version {0}")]
     SnapshotVersion(u8),
     #[error("spatial query failed: {0}")]
@@ -1093,8 +1409,37 @@ fn shape_from_dyn(shape: &dyn Shape) -> Result<ColliderShape, PhysicsError> {
 }
 
 fn rebuild_records(inner: &RapierWorld) -> Result<BTreeMap<EntityId, BodyRecord>, PhysicsError> {
+    require_finite(
+        integration_floats(&inner.integration_parameters),
+        "integration parameters",
+    )?;
+    require_finite(inner.gravity.to_array(), "gravity")?;
     let mut records = BTreeMap::new();
     for (handle, body) in inner.bodies.iter() {
+        require_finite(body_floats(body), "body state")?;
+        require_finite(pose_floats(body.next_position()), "body state")?;
+        let activation = body.activation();
+        require_finite(
+            [
+                activation.normalized_linear_threshold,
+                activation.angular_threshold,
+                activation.time_until_sleep,
+                activation.time_since_can_sleep,
+            ],
+            "body state",
+        )?;
+        match body.mass_properties().additional_local_mprops.as_deref() {
+            Some(RigidBodyAdditionalMassProps::Mass(mass)) => {
+                require_finite([*mass], "additional mass")?;
+            }
+            Some(RigidBodyAdditionalMassProps::MassProps(properties)) => {
+                require_finite(
+                    mass_properties_floats(*properties),
+                    "additional mass properties",
+                )?;
+            }
+            None => {}
+        }
         let (entity, semantic) =
             unpack_user_data(body.user_data).ok_or(PhysicsError::InvalidUserData)?;
         let collider_handle = *body
@@ -1106,6 +1451,10 @@ fn rebuild_records(inner: &RapierWorld) -> Result<BTreeMap<EntityId, BodyRecord>
             .get(collider_handle)
             .ok_or(PhysicsError::MissingCollider)?;
         let shape = shape_from_dyn(collider.shape())?;
+        if !shape.is_valid() {
+            return Err(PhysicsError::InvalidShape);
+        }
+        require_finite(collider_floats(collider), "collider state")?;
         let kind = if body.is_dynamic() {
             BodyKind::Dynamic
         } else {
@@ -1129,6 +1478,12 @@ fn rebuild_records(inner: &RapierWorld) -> Result<BTreeMap<EntityId, BodyRecord>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn world_hash(world: &PhysicsWorld) -> engine_core::WorldHash {
+        let mut hasher = CanonicalHasher::new();
+        world.hash_into(&mut hasher);
+        hasher.finish()
+    }
 
     fn entity(raw: u64) -> EntityId {
         EntityId::from_raw(raw).unwrap()
@@ -1174,6 +1529,52 @@ mod tests {
     }
 
     #[test]
+    fn batched_hash_matches_per_field_hash() {
+        let assert_matches = |world: &PhysicsWorld| {
+            let mut reference = CanonicalHasher::new();
+            world.emit_hash(&mut reference);
+            assert_eq!(world_hash(world), reference.finish());
+        };
+
+        let (mut world, ball, _) = demo_world();
+        assert_matches(&world);
+
+        for _ in 0..100 {
+            world.step().unwrap();
+        }
+        world.add_force(ball, [1.25, -0.5, 0.75]).unwrap();
+        world.add_torque(ball, [0.25, 0.5, -0.75]).unwrap();
+        assert_matches(&world);
+
+        let snapshot = world.snapshot().unwrap();
+        let mut restored = PhysicsWorld::new(world.dt_seconds(), world.gravity()).unwrap();
+        restored.restore(&snapshot).unwrap();
+        assert_matches(&restored);
+        assert_eq!(world_hash(&restored), world_hash(&world));
+
+        let (mut negative_zero, ball, _) = demo_world();
+        negative_zero.set_linvel(ball, [-0.0, 0.0, 0.0]).unwrap();
+        assert_eq!(
+            negative_zero.linvel(ball).unwrap()[0].to_bits(),
+            (-0.0_f32).to_bits()
+        );
+        assert_matches(&negative_zero);
+        let negative_zero_hash = world_hash(&negative_zero);
+        negative_zero.set_linvel(ball, [0.0; 3]).unwrap();
+        assert_matches(&negative_zero);
+        assert_eq!(world_hash(&negative_zero), negative_zero_hash);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite")]
+    fn batched_hash_rejects_nan() {
+        let mut hasher = CanonicalHasher::new();
+        let mut sink = BatchedHashSink::new(&mut hasher);
+        sink.write_f32(f32::NAN);
+        sink.finish();
+    }
+
+    #[test]
     fn twin_worlds_are_bit_identical_for_1000_ticks() {
         let (mut first, _, _) = demo_world();
         let (mut second, _, _) = demo_world();
@@ -1194,7 +1595,7 @@ mod tests {
     fn raycast_finds_nearest_surface() {
         let (world, _, floor) = demo_world();
         let hit = world
-            .raycast([0.0, 2.0, 0.0], [0.0, -1.0, 0.0], 4.0, true)
+            .raycast([0.0, 2.0, 0.0], [0.0, -1.0, 0.0], 4.0, true, None)
             .unwrap()
             .expect("ray should hit the ground");
         assert_eq!(hit.entity, floor);
@@ -1206,11 +1607,11 @@ mod tests {
     fn raycast_validates_inputs() {
         let (world, _, _) = demo_world();
         assert!(matches!(
-            world.raycast([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.0, true),
+            world.raycast([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.0, true, None),
             Err(PhysicsError::InvalidDirection(_))
         ));
         assert!(matches!(
-            world.raycast([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.0, true),
+            world.raycast([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.0, true, None),
             Err(PhysicsError::InvalidDistance(_))
         ));
     }
@@ -1221,12 +1622,12 @@ mod tests {
         let directions = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
         let mut out = [0.0f32; 3];
         assert!(matches!(
-            world.lidar_distances([0.0, 1.0, 0.0], &directions, 5.0, &mut out),
+            world.lidar_distances([0.0, 1.0, 0.0], &directions, 5.0, &mut out, None),
             Err(PhysicsError::InvalidDirection(_))
         ));
         let directions = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         world
-            .lidar_distances([0.0, 1.0, 0.0], &directions, 5.0, &mut out)
+            .lidar_distances([0.0, 1.0, 0.0], &directions, 5.0, &mut out, None)
             .unwrap();
         assert!((out[0] - 1.0).abs() < 1e-3);
         // The +X ray runs into the obstacle at x = 1.5.
@@ -1240,12 +1641,12 @@ mod tests {
         let (world, ball, floor) = demo_world();
         let mut found = Vec::new();
         world
-            .overlap_sphere([0.0, 3.0, 0.0], 0.6, &mut found)
+            .overlap_sphere([0.0, 3.0, 0.0], 0.6, &mut found, None)
             .unwrap();
         assert!(found.contains(&ball));
         found.clear();
         world
-            .overlap_sphere([2.0, 0.5, 0.0], 0.4, &mut found)
+            .overlap_sphere([2.0, 0.5, 0.0], 0.4, &mut found, None)
             .unwrap();
         assert!(found.contains(&entity(3)));
         assert!(!found.contains(&floor));
@@ -1301,6 +1702,40 @@ mod tests {
     }
 
     #[test]
+    fn nan_in_any_pose_copy_is_rejected() {
+        let (mut world, ball, _) = demo_world();
+        for _ in 0..10 {
+            world.step().unwrap();
+        }
+        let pose = world.translation(ball).unwrap();
+        let pattern: Vec<_> = pose.into_iter().flat_map(f32::to_le_bytes).collect();
+        let snapshot = world.snapshot().unwrap();
+        let offsets: Vec<_> = snapshot
+            .windows(pattern.len())
+            .enumerate()
+            .filter_map(|(offset, bytes)| (bytes == pattern).then_some(offset))
+            .collect();
+        println!("dynamic body tick=10: pose offsets={offsets:?}");
+        assert!(offsets.len() >= 2);
+        let (mut target, _, _) = demo_world();
+        let before = world_hash(&target);
+        for (copy, offset) in offsets.into_iter().enumerate() {
+            let mut patched = snapshot.clone();
+            patched[offset..offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+            let result = target.restore(&patched);
+            assert!(
+                matches!(result, Err(PhysicsError::NonFiniteSnapshot(_))),
+                "tick=10 copy={copy} byte_offset={offset}: {result:?}"
+            );
+            assert_eq!(
+                world_hash(&target),
+                before,
+                "copy={copy} byte_offset={offset}"
+            );
+        }
+    }
+
+    #[test]
     fn snapshot_rejects_corruption_and_version_mismatch() {
         let (mut world, _, _) = demo_world();
         let mut bytes = world.snapshot().unwrap();
@@ -1329,14 +1764,14 @@ mod tests {
         assert_eq!(world.translation(ball).unwrap(), before);
 
         let mut found = Vec::new();
-        world.overlap_sphere(before, 0.6, &mut found).unwrap();
+        world.overlap_sphere(before, 0.6, &mut found, None).unwrap();
         assert!(
             !found.contains(&ball),
             "disabled body appeared in sphere overlap: {found:?}"
         );
         let mut found = Vec::new();
         world
-            .overlap_capsule_y(before, 0.5, 0.6, &mut found)
+            .overlap_capsule_y(before, 0.5, 0.6, &mut found, None)
             .unwrap();
         assert!(
             !found.contains(&ball),
@@ -1349,6 +1784,7 @@ mod tests {
                 [0.0, -1.0, 0.0],
                 10.0,
                 true,
+                None,
             )
             .unwrap()
             .expect("the floor is still queryable");
@@ -1359,7 +1795,7 @@ mod tests {
 
         let mut all = Vec::new();
         world
-            .overlap_sphere([0.0, 0.0, 0.0], 50.0, &mut all)
+            .overlap_sphere([0.0, 0.0, 0.0], 50.0, &mut all, None)
             .unwrap();
         assert!(all.contains(&floor));
         assert!(!all.contains(&ball));
@@ -1374,5 +1810,145 @@ mod tests {
             ColliderShape::ball(0.5),
         ));
         assert!(matches!(result, Err(PhysicsError::DuplicateBody(_))));
+    }
+
+    #[test]
+    fn hash_covers_material_and_forces() {
+        let mut base = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+        let agent = entity(1);
+        let mut desc = BodyDesc::new(agent, BodyKind::Dynamic, ColliderShape::ball(0.5));
+        desc.friction = 0.6;
+        desc.restitution = 0.25;
+        desc.density = 1.25;
+        desc.linear_damping = 0.4;
+        desc.angular_damping = 0.6;
+        base.insert_body(desc).unwrap();
+        let pending_force = 1.25;
+        base.add_force(agent, [pending_force, 0.0, 0.0]).unwrap();
+        let baseline_hash = world_hash(&base);
+        let bytes = base.snapshot().unwrap();
+        let next_ulp = |value: f32| f32::from_bits(value.to_bits() + 1);
+        let mut changed = 0;
+        for parameter in 0..7 {
+            let mut variant = PhysicsWorld::new(base.dt_seconds(), base.gravity()).unwrap();
+            variant.restore(&bytes).unwrap();
+            let record = &variant.records[&agent];
+            match parameter {
+                0 => {
+                    let collider = variant.inner.colliders.get_mut(record.collider).unwrap();
+                    collider.set_friction(next_ulp(collider.friction()));
+                }
+                1 => {
+                    let collider = variant.inner.colliders.get_mut(record.collider).unwrap();
+                    collider.set_restitution(next_ulp(collider.restitution()));
+                }
+                2 => {
+                    let collider = variant.inner.colliders.get_mut(record.collider).unwrap();
+                    collider.set_density(next_ulp(collider.density()));
+                }
+                3 => {
+                    let body = variant.inner.bodies.get_mut(record.body).unwrap();
+                    body.set_linear_damping(next_ulp(body.linear_damping()));
+                }
+                4 => {
+                    let body = variant.inner.bodies.get_mut(record.body).unwrap();
+                    body.set_angular_damping(next_ulp(body.angular_damping()));
+                }
+                5 => {
+                    let body = variant.inner.bodies.get_mut(record.body).unwrap();
+                    body.reset_forces(false);
+                    variant
+                        .add_force(agent, [next_ulp(pending_force), 0.0, 0.0])
+                        .unwrap();
+                }
+                6 => variant.inner.integration_parameters.num_solver_iterations += 1,
+                _ => unreachable!(),
+            }
+            assert_ne!(world_hash(&variant), baseline_hash, "parameter {parameter}");
+            changed += 1;
+        }
+        assert_eq!(changed, 7);
+        println!("WorldHash material/force/integration sensitivity: {changed}/7");
+    }
+
+    #[test]
+    fn equal_hash_implies_equal_next_hash() {
+        let (mut first, ball, _) = demo_world();
+        let (mut different_force, _, _) = demo_world();
+        different_force.add_force(ball, [1.25, 0.0, 0.0]).unwrap();
+        assert_ne!(world_hash(&first), world_hash(&different_force));
+
+        first.add_force(ball, [1.25, 0.0, 0.0]).unwrap();
+        assert_eq!(world_hash(&first), world_hash(&different_force));
+        first.step().unwrap();
+        different_force.step().unwrap();
+        assert_eq!(world_hash(&first), world_hash(&different_force));
+        assert_eq!(
+            first.inner.bodies[first.records[&ball].body].user_force(),
+            Vector::ZERO
+        );
+        assert_eq!(
+            first.inner.bodies[first.records[&ball].body].user_torque(),
+            Vector::ZERO
+        );
+        println!("Pending force distinguishes hashes; equal hashes remain equal after one step");
+    }
+
+    #[test]
+    fn queries_exclude_observer_before_and_after_bvh() {
+        let (mut world, ball, floor) = demo_world();
+        for ready in [false, true] {
+            if ready {
+                world.step().unwrap();
+            }
+            assert_eq!(world.queries_ready, ready);
+            let origin = world.translation(ball).unwrap();
+            for exclude in [None, Some(entity(999)), Some(ball)] {
+                let expected = if exclude == Some(ball) { floor } else { ball };
+                let hit = world
+                    .raycast(origin, [0.0, -1.0, 0.0], 10.0, true, exclude)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(hit.entity, expected);
+            }
+            let mut distances = [0.0];
+            world
+                .lidar_distances(
+                    origin,
+                    &[[0.0, -1.0, 0.0]],
+                    10.0,
+                    &mut distances,
+                    Some(ball),
+                )
+                .unwrap();
+            assert!(distances[0] > 0.0);
+            let mut found = Vec::new();
+            world
+                .overlap_sphere(origin, 0.6, &mut found, Some(ball))
+                .unwrap();
+            assert!(!found.contains(&ball));
+            world
+                .overlap_capsule_y(origin, 0.5, 0.6, &mut found, Some(ball))
+                .unwrap();
+            assert!(!found.contains(&ball));
+        }
+    }
+
+    #[test]
+    fn snapshot_rejects_nonfinite_integration_parameters_transactionally() {
+        let (mut original, _, _) = demo_world();
+        let before = world_hash(&original);
+        let (mut invalid, _, _) = demo_world();
+        invalid
+            .inner
+            .integration_parameters
+            .contact_softness
+            .natural_frequency = f32::NAN;
+        let bytes = invalid.snapshot().unwrap();
+        assert!(matches!(
+            original.restore(&bytes),
+            Err(PhysicsError::NonFiniteSnapshot("integration parameters"))
+        ));
+        assert_eq!(world_hash(&original), before);
     }
 }

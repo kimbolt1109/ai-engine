@@ -54,3 +54,16 @@ marked `[x]` while every row below is green.
 | I5 | `VecWorld` returns a typed error instead of panicking on an observation-length mismatch | `vec_world::tests::observation_length_mismatch_is_an_error_not_a_panic` |
 | I6 | Multi-tick protocol steps stop at episode end and report the terminal outcome | `server::tests::multi_tick_step_stops_at_episode_end` |
 | I7 | The protocol snapshot registry stays bounded by the per-env store capacity | `server::tests::snapshot_registry_is_bounded_by_store_capacity` |
+
+## P1-M2 amendments (2026-12-08)
+
+The following extensions supersede the earlier descriptions of D6 and S5.
+
+| # | Invariant | Enforced by |
+|---|-----------|-------------|
+| D3 | Float hashing stays canonical in the batched physics hash path (same NaN/infinity rejection, `-0.0` folding and little-endian bytes; digest equal to per-field hashing) | `physics::tests::batched_hash_matches_per_field_hash`, `physics::tests::batched_hash_rejects_nan` |
+| D6 | Snapshot rollback/replay is bit-exact, including tick-0 observations; environment restore is transactional and leaves the original state untouched on failure | Existing D6 tests above; `tick0_fork_observation_identical`, `failed_restore_leaves_state_untouched` |
+| D11 | `WorldHash` covers every piece of state that affects future ticks, including pending forces, material and solver settings, configuration and episode completion. Known gap: Rapier's private narrow-phase contact and warm-start caches are not hashed, so equal hashes are proven equal-next-hash only for the covered fields (WORKLOG P1-M2) | `physics::tests::hash_covers_material_and_forces`, `physics::tests::equal_hash_implies_equal_next_hash`, `config_and_done_are_hashed` |
+| S5 | Frozen builds reject corrupt, truncated and wrong-version physics snapshot payloads, and snapshots whose publicly readable float state (gravity, integration parameters, body pose and next pose, velocities, user forces, damping, mass properties, activation thresholds and timers, collider material and poses) is non-finite, with typed errors before hashing. Known gap: `RigidBodyActivation::sleep_prev_pose`, `RigidBody::ccd_vels`, `RigidBodyCcd::ccd_thickness`, `RigidBody::soft_motion_margin`, `RigidBodyForces::force`/`torque`, and narrow-phase/broad-phase data have no public body accessor and remain unchecked (see WORKLOG P1-M2) | Existing S5 tests above; `crafted_nan_snapshot_is_rejected`, `physics::tests::nan_in_any_pose_copy_is_rejected` |
+| I8 | Sensors exclude their observer in both direct and BVH query paths | `lidar_sees_walls_not_self`, `server::tests::sensor_capture_excludes_observer` (`vision-cpu`) |
+| I9 | Actions apply forces and torques for exactly one physics tick | `single_tick_action_decays` |

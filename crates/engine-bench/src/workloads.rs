@@ -171,10 +171,11 @@ fn microbenchmarks(metrics: &mut BTreeMap<String, f64>) -> BenchResult<()> {
         ]);
     }
     let mut out = vec![0.0; 16];
+    let observer = env.agent_entity(0).ok_or("arena has no agent")?;
     let started = Instant::now();
     for _ in 0..2_000 {
         env.physics()
-            .lidar_distances(origin, &dirs, 20.0, &mut out)?;
+            .lidar_distances(origin, &dirs, 20.0, &mut out, Some(observer))?;
         black_box(&out);
     }
     let elapsed = started.elapsed();
@@ -317,6 +318,7 @@ fn vision() -> BenchResult<Value> {
         env.step(&[0.0; 3])?;
     }
     let (origin, yaw) = env.camera_pose(0).ok_or("environment has no camera")?;
+    let observer = env.agent_entity(0).ok_or("arena has no agent")?;
     let mut camera = engine_vision::RaycastCamera::new(engine_vision::CameraConfig {
         width: 64,
         height: 64,
@@ -324,11 +326,11 @@ fn vision() -> BenchResult<Value> {
         max_distance: 50.0,
     })?;
     for _ in 0..3 {
-        camera.capture(env.physics(), origin, yaw, 0.3)?;
+        camera.capture(env.physics(), origin, yaw, 0.3, Some(observer))?;
     }
     let started = Instant::now();
     for _ in 0..20 {
-        black_box(camera.capture(env.physics(), origin, yaw, 0.3)?);
+        black_box(camera.capture(env.physics(), origin, yaw, 0.3, Some(observer))?);
     }
     let elapsed = started.elapsed();
     Ok(response(BTreeMap::from([(
