@@ -30,3 +30,20 @@ Status legend: `[ ]` Todo, `[~]` In Progress (max ONE at a time), `[x]` Verified
 - [x] P8.2 Headless dependency audit script + hygiene test | Verify: `python scripts/check_headless_deps.py && cargo test --test hygiene`
 - [x] P8.3 Architecture, README, research ADRs and persistent state files | Verify: `test -f README.md && test -f docs/ARCHITECTURE.md`
 - [x] P8.4 Final 12-gate verification suite on the committed tree | Verify: all gates in `AGENT_PROMPT.md` §8 exit 0
+
+## Roadmap: beyond Unreal for agents (see docs/ROADMAP.md)
+
+- [ ] P1-M1 Bench harness v2: no writes to the repo, spread reporting, contention-aware gate | Verify: acceptance checks in docs/ROADMAP.md#p1-m1
+- [ ] P1-M2 Truthful sensors, actions and state identity | Verify: acceptance checks in docs/ROADMAP.md#p1-m2
+- [ ] P1-M3 Protocol session safety and lossless multi-tick stepping | Verify: acceptance checks in docs/ROADMAP.md#p1-m3
+- [ ] P1-M4 Cross-OS determinism lock: libm, hygiene rule, exact rapier pin, golden fixtures | Verify: acceptance checks in docs/ROADMAP.md#p1-m4
+- [ ] P2-M1 Cut tick overhead with identical digests: buffered hashing and distance-only lidar | Verify: acceptance checks in docs/ROADMAP.md#p2-m1
+- [ ] P2-M2 Cheap branches: in-memory clone fork, envelope-path fixes, on-demand hashing | Verify: acceptance checks in docs/ROADMAP.md#p2-m2
+- [ ] P2-M3 search/rollout: one-call deterministic parallel branch search, step-until, entity-level diff | Verify: acceptance checks in docs/ROADMAP.md#p2-m3
+- [ ] P2-M4 MCP conformance: typed schemas, structured results, isError, version negotiation | Verify: acceptance checks in docs/ROADMAP.md#p2-m4
+- [ ] P3-M1 FFI v2 and a Python Gymnasium/PettingZoo package | Verify: acceptance checks in docs/ROADMAP.md#p3-m1
+- [ ] P3-M2 Semantic world surface for LLM planners: describe, spatial queries, self-describing specs | Verify: acceptance checks in docs/ROADMAP.md#p3-m2
+- [ ] P3-M3 Verifiable traces, a pollable event log and a replay-gated agent scorecard | Verify: acceptance checks in docs/ROADMAP.md#p3-m3
+- [ ] P4-M1 Open env registry, shared SimCore and serde configs | Verify: acceptance checks in docs/ROADMAP.md#p4-m1
+- [ ] P4-M2 SceneSpec v1 and a generic SceneEnv, proven by bit-exact parity with the hand-written arena | Verify: acceptance checks in docs/ROADMAP.md#p4-m2
+- [ ] P4-M3 Physics breadth for game-like agent tasks, plus runtime world-edit tools (three PRs) | Verify: acceptance checks in docs/ROADMAP.md#p4-m3
