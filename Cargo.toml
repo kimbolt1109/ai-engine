@@ -17,6 +17,9 @@ default = []
 # activates the camera for every crate that links engine-vision.
 vision-cpu = ["engine-vision/vision-cpu"]
 
+[lints]
+workspace = true
+
 [workspace]
 members = [".", "crates/*"]
 exclude = ["spikes"]
@@ -34,8 +37,6 @@ engine-snapshot = { path = "crates/engine-snapshot", version = "0.1.0" }
 engine-vec = { path = "crates/engine-vec", version = "0.1.0" }
 engine-envs = { path = "crates/engine-envs", version = "0.1.0" }
 engine-vision = { path = "crates/engine-vision", version = "0.1.0" }
-engine-protocol = { path = "crates/engine-protocol", version = "0.1.0" }
-engine-ffi = { path = "crates/engine-ffi", version = "0.1.0" }
 
 blake3 = "1.8"
 rand = "0.8"
