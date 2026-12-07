@@ -28,9 +28,10 @@ and is compiled only with `vision-cpu`.
 `EntityId(u64)` is a monotonic, never-zero identifier. The ECS is deliberately
 small: each registered component type owns a `BTreeMap<EntityId, T>`, so
 iteration is deterministic and snapshots are exact. There is no reflection, no
-GC and no pointer identity. `World::encode` writes components in entity and
-registration order through `CanonicalWriter`; `World::decode` is transactional
-and rejects orphan or unknown components.
+GC and no pointer identity. `World::encode` writes each component column in
+entity order, with the columns themselves ordered by component name, through
+`CanonicalWriter`; `World::decode` is transactional and rejects orphan or
+unknown components.
 
 `PhysicsWorld` mirrors each entity's single body and collider. Rapier
 `user_data` packs `entity_raw | (semantic << 64)`, so query results map back to
@@ -59,8 +60,8 @@ these live in the environment and are filled in place.
 `WorldSnapshot` is a sealed envelope:
 
 ```text
-magic "AIENGSNP" | version u16 | flags | tick u64 | world_hash[32] |
-payload_len u64 | payload | blake3 checksum[32]
+magic "AIENGSNP" | version u16 | tick u64 | world_hash[32] |
+payload_len u32 | payload | blake3 checksum[32]
 ```
 
 The payload is the environment tag, config, clock, RNG state, canonical ECS

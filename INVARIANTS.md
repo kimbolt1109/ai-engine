@@ -16,14 +16,14 @@ marked `[x]` while every row below is green.
 | D7 | 8-way fork isolation: each fork matches an independent replay | `eight_way_fork_isolation` |
 | D8 | `VecWorld` 1 thread vs multi-thread byte-identical `WorldHash` arrays | `engine-vec/tests/parity.rs::one_thread_matches_multi_thread` |
 | D9 | Child seeds derive from `(master_seed, env_index, episode_count)` via BLAKE3 | `vec_world::tests::child_seed_is_stable_and_distinct` |
-| D10 | ECS encode/decode round-trips are hash-identical and decode is transactional | `ecs::tests::encode_decode_roundtrip_is_hash_identical`, `ecs::tests::decode_is_transactional_on_unknown_component`, `ecs::tests::decode_rejects_orphan_components` |
+| D10 | ECS encode/decode round-trips are hash-identical and decode is transactional | `ecs::tests::encode_decode_roundtrip_is_hash_identical`, `ecs::tests::decode_is_transactional_on_unknown_component`, `ecs::tests::decode_with_trailing_bytes_is_transactional`, `ecs::tests::decode_rejects_orphan_components` |
 
 ## Error handling & safety
 
 | # | Invariant | Enforced by |
 |---|-----------|-------------|
 | S1 | Zero `unwrap`/`expect`/`todo!`/`unimplemented!`/`dbg!` in non-test code | `cargo clippy --workspace --all-targets -- -D warnings` with the workspace lint table |
-| S2 | All library errors are typed `thiserror` enums | review of `CoreError`, `EnvError`, `PhysicsError`, `SnapshotError`, `VecError`, `VisionError`, `RpcError` |
+| S2 | All library errors are typed enums (`CoreError`, `EnvError`, `PhysicsError`, `SnapshotError`, `VecError`, `VisionError`); the protocol exposes structured `RpcError` values | review of the error definitions in each crate |
 | S3 | `unsafe` appears only in `engine-ffi` | `engine-envs/tests/hygiene.rs::unsafe_is_confined_to_engine_ffi`, root `tests/hygiene.rs::unsafe_code_is_confined_to_engine_ffi` |
 | S4 | Every FFI entry validates pointers/lengths, catches panics and returns `0`/negative codes | `tests::invalid_arguments_return_negative_codes`, `tests::unknown_env_type_returns_null_with_error`, Python `scripts/test_ffi.py` |
 | S5 | Frozen builds reject corrupt, truncated or wrong-version snapshots | `envelope::tests::*`, `physics::tests::snapshot_rejects_corruption_and_version_mismatch` |
@@ -39,7 +39,7 @@ marked `[x]` while every row below is green.
 
 | # | Invariant | Enforced by |
 |---|-----------|-------------|
-| M1 | Scratch buffers are allocated in constructors, not in the hot tick loop | review of `engine-envs` (`lidar_dirs`, `lidar_dist`, `obs`, `action_buf`), `engine-vec` flat buffers |
+| M1 | Observation/action/raycast scratch buffers are allocated in constructors, not in the hot tick loop | review of `engine-envs` (`lidar_dirs`, `lidar_dist`, `obs`, `action_buf`, `agent_rewards`), `engine-vec` flat buffers |
 | M2 | Single headless 100-body world under 32 MB process RSS in `--release` (target <20 MB) | `cargo run --release -p engine-bench` (measured 5.14 MB) |
 | M3 | 10,000-tick steady state shows bounded RSS after warmup | `cargo run --release -p engine-bench` stability section (measured +0 bytes) |
 
@@ -50,3 +50,7 @@ marked `[x]` while every row below is green.
 | I1 | JSON-RPC methods and MCP tool calls work through the real subprocess | `engine-protocol/tests/stdio.rs::stdio_server_speaks_json_rpc_and_mcp` |
 | I2 | FFI observations/actions match the Rust environment dimensions and are finite | `tests::vec_world_round_trip`, `tests::both_environment_types_are_supported` |
 | I3 | Vision feature returns deterministic depth/normal/semantic buffers | `camera::tests::capture_is_byte_exact_across_runs`, `camera::tests::downward_center_ray_hits_the_floor` |
+| I4 | Disabled bodies are excluded from raycast and overlap queries | `physics::tests::disabling_a_body_removes_it_from_simulation_and_queries` |
+| I5 | `VecWorld` returns a typed error instead of panicking on an observation-length mismatch | `vec_world::tests::observation_length_mismatch_is_an_error_not_a_panic` |
+| I6 | Multi-tick protocol steps stop at episode end and report the terminal outcome | `server::tests::multi_tick_step_stops_at_episode_end` |
+| I7 | The protocol snapshot registry stays bounded by the per-env store capacity | `server::tests::snapshot_registry_is_bounded_by_store_capacity` |
