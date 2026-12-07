@@ -176,7 +176,6 @@ dependencies = [
  "engine-core",
  "engine-envs",
  "engine-physics",
- "engine-protocol",
  "engine-snapshot",
  "engine-vec",
  "engine-vision",
@@ -202,7 +201,6 @@ dependencies = [
  "engine-core",
  "engine-physics",
  "engine-snapshot",
- "thiserror",
 ]
 
 [[package]]
@@ -212,7 +210,6 @@ dependencies = [
  "engine-core",
  "engine-envs",
  "engine-vec",
- "thiserror",
 ]
 
 [[package]]
@@ -235,9 +232,7 @@ dependencies = [
  "engine-snapshot",
  "engine-vision",
  "memory-stats",
- "serde",
  "serde_json",
- "thiserror",
 ]
 
 [[package]]

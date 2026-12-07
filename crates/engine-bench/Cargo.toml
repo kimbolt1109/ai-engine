@@ -16,7 +16,6 @@ engine-physics.workspace = true
 engine-snapshot.workspace = true
 engine-vec.workspace = true
 engine-vision.workspace = true
-engine-protocol.workspace = true
 memory-stats.workspace = true
 serde_json.workspace = true
 

@@ -9,7 +9,6 @@ description = "Reference environments: physics_arena_3d and multi_agent_forage"
 engine-core.workspace = true
 engine-physics.workspace = true
 engine-snapshot.workspace = true
-thiserror.workspace = true
 
 [lints]
 workspace = true

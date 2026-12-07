@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: python3
+          - os: windows-latest
+            python: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy (default)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (vision-cpu)
+        run: cargo clippy --workspace --all-targets --features vision-cpu -- -D warnings
+      - name: Tests (default)
+        run: cargo test --workspace
+      - name: Tests (vision-cpu)
+        run: cargo test --workspace --features vision-cpu
+      - name: Headless dependency audit
+        run: ${{ matrix.python }} scripts/check_headless_deps.py
+      - name: FFI build
+        run: cargo build -p engine-ffi
+      - name: FFI smoke test
+        run: ${{ matrix.python }} scripts/test_ffi.py
