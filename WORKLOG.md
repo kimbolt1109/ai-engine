@@ -111,3 +111,10 @@ Append-only. Newest entry at the bottom.
   - `cargo run --release -p engine-bench` -> all checks pass; 5.17 MB (100 bodies), 9.55 MB (1,000 bodies), 13.69/22.15 MB at 128/256 envs, 67.7 KB marginal/env; 51,730 ticks/s single-thread, 137,592 env-steps/s on 8 threads; snapshot p50 42.6/63.3/86.2 µs.
 - **Key metrics / decisions:** disabled bodies are excluded from raycast and overlap queries; `VecWorld` returns `VecError::ObservationLen` instead of panicking; `env/step` stops at the terminal tick and reports `ticks_executed`; the snapshot registry is pruned to the 64-slot per-env store; the arena twin/soak tests now execute a full 1,000 steps by raising the episode cap and resetting on termination; `decode_from_slice` commits only after `ensure_end`; `write_bytes` fails fast above `u32::MAX`; unused dependencies removed; CI runs on Ubuntu and Windows.
 - **Commit:** `739c8bb`, `0362ca7`, `c7c38ea`, `5662612`
+
+## [2026-12-07 10:49] CI follow-up
+
+- **Files changed:** `Cargo.toml`, `crates/engine-core/src/hash.rs`.
+- **Commands run & exact results:** GitHub Actions run `47731165004` -> success on `ubuntu-latest` and `windows-latest` (the first two runs failed on newer Cargo/Clippy lints that the local 1.95 toolchain does not emit).
+- **Key metrics / decisions:** the newest Cargo flags unused workspace dependencies and missing `[lints]` inheritance; the newest Clippy flags `chunks_exact` with a constant chunk size. Removed the unused workspace deps, inherited workspace lints in the root manifest, and switched hex decoding to `as_chunks::<2>()`.
+- **Commit:** `7fb03a8`, `6f48ff0`
