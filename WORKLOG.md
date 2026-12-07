@@ -96,3 +96,18 @@ Append-only. Newest entry at the bottom.
 - **Commands run & exact results:** the twelve §8 gates are executed in order on this committed tree and recorded in the final response; `cargo fmt --all -- --check`, clippy (default + vision-cpu), tests (default + vision-cpu), dependency audit, determinism tests, JSON-RPC subprocess test, FFI + Python ctypes, and the release benchmark all pass. `vision-gpu` is not implemented, so gate 6 is skipped as allowed.
 - **Key metrics / decisions:** measured 100-body RSS 5.13 MB, 1,000-body 9.67 MB, 68.8 KB marginal per vectorized env, 0-byte RSS delta over 10,000 ticks, snapshot create p50 43.8 µs.
 - **Commit:** this commit
+
+## [2026-12-07 10:41] Post-completion review fixes
+
+- **Files changed:** `crates/engine-physics/src/physics.rs`, `crates/engine-vec/src/vec_world.rs`, `crates/engine-protocol/src/server.rs`, `crates/engine-envs/src/{arena,forage}.rs`, `crates/engine-envs/tests/determinism.rs`, `crates/engine-core/src/{ecs,binio,hash}.rs`, `crates/engine-vision/src/camera.rs`, `INVARIANTS.md`, `docs/ARCHITECTURE.md`, four crate manifests, `Cargo.lock`, `BENCHMARKS.md`, `README.md`, `.github/workflows/ci.yml`, `LICENSE-MIT`, `LICENSE-APACHE`.
+- **Commands run & exact results:**
+  - `cargo fmt --all -- --check` -> exit 0.
+  - `cargo clippy --workspace --all-targets -- -D warnings` -> exit 0; with `--features vision-cpu` -> exit 0.
+  - `cargo test --workspace` -> exit 0; with `--features vision-cpu` -> exit 0.
+  - `python scripts/check_headless_deps.py` -> 83 unique crates, no banned GUI/windowing/audio/render crates.
+  - `cargo test -p engine-protocol --test stdio` -> 1 passed.
+  - `cargo build -p engine-ffi` + `python scripts/test_ffi.py` -> `ffi smoke test passed`.
+  - `cargo test -p engine-envs --test determinism` -> 4 passed; `cargo test -p engine-vec --test parity` -> 2 passed.
+  - `cargo run --release -p engine-bench` -> all checks pass; 5.17 MB (100 bodies), 9.55 MB (1,000 bodies), 13.69/22.15 MB at 128/256 envs, 67.7 KB marginal/env; 51,730 ticks/s single-thread, 137,592 env-steps/s on 8 threads; snapshot p50 42.6/63.3/86.2 µs.
+- **Key metrics / decisions:** disabled bodies are excluded from raycast and overlap queries; `VecWorld` returns `VecError::ObservationLen` instead of panicking; `env/step` stops at the terminal tick and reports `ticks_executed`; the snapshot registry is pruned to the 64-slot per-env store; the arena twin/soak tests now execute a full 1,000 steps by raising the episode cap and resetting on termination; `decode_from_slice` commits only after `ensure_end`; `write_bytes` fails fast above `u32::MAX`; unused dependencies removed; CI runs on Ubuntu and Windows.
+- **Commit:** `739c8bb`, `0362ca7`, `c7c38ea`, `5662612`
