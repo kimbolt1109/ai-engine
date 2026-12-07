@@ -59,15 +59,15 @@ impl Default for ArenaConfig {
 
 impl ArenaConfig {
     fn validate(&self) -> Result<(), EnvError> {
-        let positive = |value: f32| value.is_finite() && value > 0.0;
-        if !self.arena_half_extent.is_finite() || self.arena_half_extent < 4.0 {
+        let positive = |value: f32| value.is_normal() && value > 0.0 && value <= 1e4;
+        if !self.arena_half_extent.is_finite() || !(4.0..=1e4).contains(&self.arena_half_extent) {
             return Err(EnvError::Config(
-                "arena_half_extent must be finite and >= 4".to_string(),
+                "arena_half_extent must be in [4, 10000]".to_string(),
             ));
         }
         if !positive(self.wall_height) || !positive(self.wall_thickness) {
             return Err(EnvError::Config(
-                "wall_height and wall_thickness must be positive".to_string(),
+                "wall_height and wall_thickness must be normal and in (0, 10000]".to_string(),
             ));
         }
         if self.num_static_obstacles > 4_000 || self.num_dynamic_obstacles > 64 {
@@ -87,16 +87,18 @@ impl ArenaConfig {
         }
         if !positive(self.lidar_max_distance) {
             return Err(EnvError::Config(
-                "lidar_max_distance must be positive".to_string(),
+                "lidar_max_distance must be normal and in (0, 10000]".to_string(),
             ));
         }
-        if !positive(self.agent_radius) || !self.agent_half_height.is_finite() {
+        if !positive(self.agent_radius) || !positive(self.agent_half_height) {
             return Err(EnvError::Config(
-                "agent dimensions must be positive".to_string(),
+                "agent dimensions must be normal and in (0, 10000]".to_string(),
             ));
         }
         if !positive(self.goal_radius) {
-            return Err(EnvError::Config("goal_radius must be positive".to_string()));
+            return Err(EnvError::Config(
+                "goal_radius must be normal and in (0, 10000]".to_string(),
+            ));
         }
         if self.arena_half_extent <= self.wall_thickness + self.agent_radius {
             return Err(EnvError::Config(
@@ -268,6 +270,10 @@ impl PhysicsArena {
 
     pub fn config(&self) -> &ArenaConfig {
         &self.config
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
     }
 
     /// The physics world, for sensors and diagnostics.

@@ -86,6 +86,20 @@ impl AnyEnv {
         }
     }
 
+    pub fn is_done(&self) -> bool {
+        match self {
+            Self::Arena(env) => env.is_done(),
+            Self::Forage(env) => env.is_done(),
+        }
+    }
+
+    pub fn agent_rewards(&self) -> Option<&[f32]> {
+        match self {
+            Self::Arena(_) => None,
+            Self::Forage(env) => Some(env.agent_rewards()),
+        }
+    }
+
     /// The environment's physics world, for sensors and diagnostics.
     pub fn physics(&self) -> &engine_physics::PhysicsWorld {
         match self {

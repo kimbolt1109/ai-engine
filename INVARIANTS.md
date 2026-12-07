@@ -67,3 +67,16 @@ The following extensions supersede the earlier descriptions of D6 and S5.
 | S5 | Frozen builds reject corrupt, truncated and wrong-version physics snapshot payloads, and snapshots whose publicly readable float state (gravity, integration parameters, body pose and next pose, velocities, user forces, damping, mass properties, activation thresholds and timers, collider material and poses) is non-finite, with typed errors before hashing. Known gap: `RigidBodyActivation::sleep_prev_pose`, `RigidBody::ccd_vels`, `RigidBodyCcd::ccd_thickness`, `RigidBody::soft_motion_margin`, `RigidBodyForces::force`/`torque`, and narrow-phase/broad-phase data have no public body accessor and remain unchecked (see WORKLOG P1-M2) | Existing S5 tests above; `crafted_nan_snapshot_is_rejected`, `physics::tests::nan_in_any_pose_copy_is_rejected` |
 | I8 | Sensors exclude their observer in both direct and BVH query paths | `lidar_sees_walls_not_self`, `server::tests::sensor_capture_excludes_observer` (`vision-cpu`) |
 | I9 | Actions apply forces and torques for exactly one physics tick | `single_tick_action_decays` |
+
+## P1-M3 amendments (2026-12-08)
+
+The following extensions supersede the earlier descriptions of I6, I7 and S2;
+S3 remains unchanged.
+
+| # | Invariant | Enforced by |
+|---|-----------|-------------|
+| I6 | Multi-tick protocol steps stop at episode end and retain every executed tick's events, stamped with the outcome tick in canonical tick then environment order; `max_events` bounds the returned list and sets `events_truncated` when events are omitted | Existing I6 test above; `server::tests::multi_tick_step_keeps_every_event`, `server::tests::max_events_cap_sets_events_truncated` |
+| I7 | The per-env snapshot capacity, global environment cap and global snapshot payload-byte budget bound session state; closing an environment releases its slot and snapshots | Existing I7 test above; `engine-protocol/tests/stdio.rs::fork_close_churn_is_bounded`, `server::tests::limits_return_32004_and_metrics_report_them`, `server::tests::close_list_and_snapshot_delete_round_trip` |
+| I10 | No request can terminate the server: validation rejects invalid inputs, `catch_unwind` drops only the touched environment after a panic, and bounded stdin lines are discarded without ending the session. Scope: Rust panics under `panic = "unwind"`; process aborts (out-of-memory, stack overflow) are not catchable and are not claimed | `engine-protocol/tests/stdio.rs::invalid_config_does_not_kill_server`, `server::tests::fuzz_requests_never_panic`, `server::tests::panic_in_request_drops_only_that_env`, `server::tests::oversized_and_invalid_utf8_lines_do_not_stop_serve` |
+| S2 | Typed protocol errors distinguish invalid parameters, invalid JSON-RPC requests, resource limits, finished episodes and internal failures, with structured error data | `server::tests::typed_config_and_action_errors`, `server::tests::jsonrpc_version_and_ids_are_enforced`, `server::tests::limits_return_32004_and_metrics_report_them` |
+| S3 | `catch_unwind` uses safe Rust; `unsafe` remains confined to `engine-ffi` | Existing S3 hygiene tests above |

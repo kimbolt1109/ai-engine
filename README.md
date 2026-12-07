@@ -58,9 +58,27 @@ printf '%s\n' \
 ```
 
 Methods: `engine/info`, `env/create`, `env/reset`, `env/step`, `env/step_batch`,
-`world/query`, `world/hash`, `snapshot/create`, `snapshot/restore`,
-`snapshot/fork`, `sensor/capture` (with `--features vision-cpu`), `env/metrics`.
+`env/close`, `env/list`, `world/query`, `world/hash`, `snapshot/create`,
+`snapshot/restore`, `snapshot/fork`, `snapshot/list`, `snapshot/delete`,
+`sensor/capture` (with `--features vision-cpu`), `env/metrics`.
 MCP clients use `initialize`, `tools/list`, `tools/call`, and `ping`.
+
+### Protocol changes in P1-M3 (breaking)
+
+- Parameter, limit and finished-episode errors move from `-32603` to
+  `-32602`, `-32004` and `-32005`, with structured error data.
+- Unknown configuration keys are rejected. Lengths and extents have tighter
+  bounds (at most 10,000 m), subnormal dimensions are rejected, and
+  `agent_half_height` must be positive in both environments.
+- `ticks=0` and `ticks>100000` are rejected instead of clamped. Batches reject
+  duplicate environment ids and validate all entries before stepping any.
+- `jsonrpc` must be `"2.0"`. Id-less methods outside `notifications/` are
+  rejected without side effects.
+- Event objects now carry `tick` and cover every executed tick, with
+  `events_truncated` indicating omissions at the configured event cap.
+
+See [Protocol architecture](docs/ARCHITECTURE.md#protocol) for limits,
+configuration bounds and the full error-code table.
 
 ## C ABI / Python
 

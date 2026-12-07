@@ -96,9 +96,109 @@ observation for training. A one-thread configuration bypasses Rayon entirely.
 `engine-server` reads one JSON object per line and writes one response per line
 (no batch framing beyond `env/step_batch`). Requests are handled synchronously
 on one thread; environments are independent, so parallelism is available
-through `VecWorld` or multiple server processes. Errors use JSON-RPC codes plus
-engine-specific codes (`-32001` feature disabled, `-32002` unknown env, `-32003`
-unknown snapshot). MCP `tools/list` exposes the same surface as tool calls.
+through `VecWorld` or multiple server processes. Each request must contain
+`"jsonrpc": "2.0"`. An id-less request is a notification only when its method
+starts with `notifications/`; it receives no response. Other id-less requests
+return `-32600` with a null id and `data.method`, without dispatch or side
+effects. `notifications/initialized` remains a no-op. MCP clients use
+`initialize`, `ping`, `tools/list` and `tools/call`; tool names use underscores
+in place of the methods' slashes.
+
+The simulation methods are `engine/info`, `env/create`, `env/reset`, `env/step`,
+`env/step_batch`, `env/close`, `env/list`, `env/metrics`, `world/query`,
+`world/hash`, `snapshot/create`, `snapshot/restore`, `snapshot/fork`,
+`snapshot/list`, `snapshot/delete` and `sensor/capture` (requires `vision-cpu`).
+The four lifecycle and listing additions are also available as MCP tools
+`env_close`, `env_list`, `snapshot_list` and `snapshot_delete`.
+
+| Method | Parameters | Result |
+|---|---|---|
+| `env/close` | `{env_id}` | `{env_id, closed: true, snapshots_released, env_count}`; releases the slot and its snapshot registry entries |
+| `env/list` | none (`params` may be omitted or `{}`) | `{count, envs: [{env_id, env_type, tick, done, snapshots, snapshot_bytes}]}`, ordered by `env_id` |
+| `snapshot/list` | `{env_id?}` (`params` may be omitted) | `{count, total_bytes, snapshots: [{snapshot_id, env_id, tick, bytes, world_hash}]}`, ordered by `snapshot_id`; a supplied unknown environment is an error |
+| `snapshot/delete` | `{snapshot_id}` | `{snapshot_id, env_id, deleted: true, bytes_released}`; evicts the stored snapshot and its registry entry |
+
+Listing and accounting use snapshot payload bytes from `StoredSnapshot.bytes`
+and `SnapshotStore::total_bytes`. The existing `snapshot/create` result's
+`bytes` field continues to report the sealed snapshot length.
+
+| Code | Meaning and error data |
+|---|---|
+| `-32700` | Parse error, including a non-UTF-8 input line |
+| `-32600` | Invalid JSON-RPC request or version, id-less non-notification, or oversized line (`data: {limit}`) |
+| `-32601` | Unknown method |
+| `-32602` | Invalid parameters, configuration, action or zero ticks; typed failures carry `expected` and `got`, config field failures also carry `key`, non-finite action failures also carry `index`; unknown config keys carry sorted `unknown` and `allowed` arrays |
+| `-32603` | Internal error; a contained panic includes its string payload when available and `data: {env_dropped}` identifying the dropped environment or null when constructing a new environment |
+| `-32001` | Feature disabled |
+| `-32002` | Unknown environment |
+| `-32003` | Unknown snapshot |
+| `-32004` | Resource limit exceeded; `data: {limit, current}` |
+| `-32005` | Episode finished; call `env/reset`; `data: {env_id, tick}` |
+
+`EngineServer::new()` uses `ServerLimits::default()`; embedders may supply
+`EngineServer::with_limits(ServerLimits)`. Defaults are:
+
+| Limit | Default |
+|---|---:|
+| `max_envs` | 1,024 |
+| `snapshot_byte_budget` | 268,435,456 bytes (256 MiB) |
+| `max_ticks_per_request` | 100,000 |
+| `max_batch_len` | 1,024 |
+| `max_events` | 4,096 |
+| `max_line_bytes` | 16,777,216 bytes (16 MiB) |
+
+Environment creation and snapshot forks check the environment cap before
+construction. Snapshot creation checks the global payload-byte total plus the
+new payload before storing anything. `env/metrics` retains its existing fields
+and adds all six configured `limits`, global `snapshot_bytes` and global
+`snapshot_count`. Each environment's snapshot store still holds at most 64
+snapshots. The generic `serve` loop buffers at most `max_line_bytes` of one line,
+discards an oversized line through its newline, replies with `-32600`, and
+continues. Invalid UTF-8 produces `-32700` and also leaves the loop running;
+EOF exits with 0 and an I/O error exits with 1.
+
+Dispatch runs inside `catch_unwind`. A panic removes the environment whose
+state was being accessed and all of its snapshot registry entries. A panic
+while constructing an environment for `env/create` or `snapshot/fork` reports
+`env_dropped: null`; fork construction never drops the source environment.
+
+`env/step` defaults to one tick, rejects zero ticks and requests above the tick
+budget, and rejects an already finished episode with `-32005`. Actions must
+match the environment's dimension and contain numbers finite after conversion
+to `f32`. `env/step_batch` accepts a bare array, `{batch: [...]}` or
+`{requests: [...]}`. It validates every entry before stepping any environment:
+an invalid entry, duplicate `env_id`, oversized batch or excessive summed tick
+budget rejects the whole batch without advancing any environment. Empty
+batches return `{results: []}`. This validation atomicity does not roll back
+steps if an internal error or panic occurs during execution.
+
+Each step result's `events` includes events from every executed tick, stamped
+with that step's outcome `tick`, in tick order and the environment's canonical
+event order. Execution stops at episode end. The first `max_events` events are
+retained; `events_truncated` is always present and is true if any event was
+omitted. This applies to `env/step` and each batch result; `env/reset` is
+unchanged. Forage step results also include `per_agent: {rewards: [...]}`,
+accumulated as `f32` sums in executed tick order alongside the aggregate
+`reward`; arena results omit `per_agent`.
+
+Configuration rejects unknown keys, listing allowed names in the error message
+and sorted `data.allowed` and `data.unknown` arrays. Lengths are measured in
+metres and must remain normal after conversion to `f32` (subnormals and values
+that underflow to zero are rejected where positivity is required):
+
+| Environment | Field | Bound |
+|---|---|---|
+| Arena | `arena_half_extent` | `[4, 10000]` |
+| Arena | `wall_height`, `wall_thickness`, `lidar_max_distance`, `agent_radius`, `agent_half_height`, `goal_radius` | `(0, 10000]` |
+| Forage | `arena_half_extent` | `[5, 10000]` |
+| Forage | `agent_radius`, `agent_half_height`, `resource_radius` | `(0, 10000]` |
+| Forage | `pickup_margin` | `[0, 10000]`, zero or normal |
+| Forage | `dropoff_radius` | `(agent_radius, 10000]` |
+
+Existing scene constraints also apply: arena obstacle and lidar bounds, forage
+agent/resource counts, positive episode lengths and deposit targets, and enough
+arena space for the agent or drop-off zone. `target_deposits` must fit `u32`;
+out-of-range integers return `-32602` instead of wrapping.
 
 ## FFI
 
@@ -216,6 +316,10 @@ prints its input numbers.
 - 8-way fork isolation and 1-thread vs 4-thread `VecWorld` parity.
 - Source hygiene scans for hash collections, ambient time/entropy and unsafe.
 - End-to-end subprocess tests for JSON-RPC/MCP and ctypes for the C ABI.
+- Protocol safety: a seeded fuzz of 10,000 random requests plus 2,000
+  extreme-float config creates (each stepped 120 ticks) must let no panic escape
+  `handle_line`; a 500-cycle fork/close subprocess test bounds env count and RSS;
+  batch atomicity, budget and event-equivalence tests live in `server::tests`.
 - Release benchmark repeats throughput, snapshot, memory and optional vision
   suites, verifies RSS (<32 MB for 100 bodies) and 10k-tick stability in every
   rep, and reports interpolated p10/median/p90 plus CPU contention. The Python

@@ -60,6 +60,7 @@ impl Default for ForageConfig {
 
 impl ForageConfig {
     fn validate(&self) -> Result<(), EnvError> {
+        let positive = |value: f32| value.is_normal() && value > 0.0 && value <= 1e4;
         if !(2..=8).contains(&self.num_agents) {
             return Err(EnvError::Config("num_agents must be in [2, 8]".to_string()));
         }
@@ -68,9 +69,9 @@ impl ForageConfig {
                 "num_resources must be in [2, 64]".to_string(),
             ));
         }
-        if !self.arena_half_extent.is_finite() || self.arena_half_extent < 5.0 {
+        if !self.arena_half_extent.is_finite() || !(5.0..=1e4).contains(&self.arena_half_extent) {
             return Err(EnvError::Config(
-                "arena_half_extent must be finite and >= 5".to_string(),
+                "arena_half_extent must be in [5, 10000]".to_string(),
             ));
         }
         if self.max_episode_ticks == 0 {
@@ -81,29 +82,29 @@ impl ForageConfig {
         if self.target_deposits == 0 {
             return Err(EnvError::Config("target_deposits must be >= 1".to_string()));
         }
-        if !self.agent_radius.is_finite() || self.agent_radius <= 0.0 {
+        if !positive(self.agent_radius) {
             return Err(EnvError::Config(
-                "agent_radius must be positive".to_string(),
+                "agent_radius must be normal and in (0, 10000]".to_string(),
             ));
         }
-        if !self.agent_half_height.is_finite() || self.agent_half_height < 0.0 {
+        if !positive(self.agent_half_height) {
             return Err(EnvError::Config(
-                "agent_half_height must be finite and non-negative".to_string(),
+                "agent_half_height must be normal and in (0, 10000]".to_string(),
             ));
         }
-        if !self.resource_radius.is_finite() || self.resource_radius <= 0.0 {
+        if !positive(self.resource_radius) {
             return Err(EnvError::Config(
-                "resource_radius must be positive".to_string(),
+                "resource_radius must be normal and in (0, 10000]".to_string(),
             ));
         }
-        if !self.pickup_margin.is_finite() || self.pickup_margin < 0.0 {
+        if self.pickup_margin != 0.0 && !positive(self.pickup_margin) {
             return Err(EnvError::Config(
-                "pickup_margin must be finite and non-negative".to_string(),
+                "pickup_margin must be zero or normal and in [0, 10000]".to_string(),
             ));
         }
-        if !self.dropoff_radius.is_finite() || self.dropoff_radius <= self.agent_radius {
+        if !positive(self.dropoff_radius) || self.dropoff_radius <= self.agent_radius {
             return Err(EnvError::Config(
-                "dropoff_radius must be larger than the agent".to_string(),
+                "dropoff_radius must be normal and in (agent_radius, 10000]".to_string(),
             ));
         }
         if self.arena_half_extent <= self.dropoff_radius + 1.0 {
@@ -752,6 +753,10 @@ impl MultiAgentForage {
     /// Individual rewards from the last step, by agent index.
     pub fn agent_rewards(&self) -> &[f32] {
         &self.agent_rewards
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
     }
 
     pub fn team_deposits(&self) -> u32 {
