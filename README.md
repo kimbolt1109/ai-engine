@@ -87,17 +87,18 @@ the default build must stay GPU- and window-free.
 <!-- BENCHMARKS:START -->
 ## Benchmarks
 
-Measured on windows (Intel64 Family 6 Model 158 Stepping 13, GenuineIntel) with `cargo run --release -p engine-bench`.
+Measured on windows (Intel64 Family 6 Model 158 Stepping 13, GenuineIntel, 8 logical CPUs), 7 reps; contended: false.
 
-| Metric | Value |
-|---|---|
-| Single world, 100 bodies RSS | 5.17 MB |
-| 128 -> 256 env marginal RSS | 67.7 KB/env |
-| Single-thread ticks/sec | 51730 |
-| Snapshot create p50 | 42.6 µs |
-| Snapshot restore p50 | 63.3 µs |
+| Metric | Median |
+|---|---:|
+| Single world, 100 bodies RSS | 5.31 MB |
+| 128 -> 256 env marginal RSS | 66.9 KB/env |
+| `st.arena.zero` ticks/s | 53944 (p10-p90: 53387-54122) |
+| `vec.arena.zero.e64.t8` env-steps/s | 189646 |
+| Snapshot create | 39.6 us |
+| Snapshot restore | 61.3 us |
 
-Full details and raw numbers: [BENCHMARKS.md](BENCHMARKS.md).
+Full details, reproduction commands and result JSON: [BENCHMARKS.md](BENCHMARKS.md).
 <!-- BENCHMARKS:END -->
 
 ## Documentation

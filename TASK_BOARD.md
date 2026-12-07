@@ -33,7 +33,7 @@ Status legend: `[ ]` Todo, `[~]` In Progress (max ONE at a time), `[x]` Verified
 
 ## Roadmap: beyond Unreal for agents (see docs/ROADMAP.md)
 
-- [ ] P1-M1 Bench harness v2: no writes to the repo, spread reporting, contention-aware gate | Verify: acceptance checks in docs/ROADMAP.md#p1-m1
+- [x] P1-M1 Bench harness v2: no writes to the repo, spread reporting, contention-aware gate | Verify: acceptance checks in docs/ROADMAP.md#p1-m1; Windows verified, back-to-back gate 0, burner gates 2/2 (expected inconclusive); gate self-tests: python scripts/test_bench_gate.py
 - [ ] P1-M2 Truthful sensors, actions and state identity | Verify: acceptance checks in docs/ROADMAP.md#p1-m2
 - [ ] P1-M3 Protocol session safety and lossless multi-tick stepping | Verify: acceptance checks in docs/ROADMAP.md#p1-m3
 - [ ] P1-M4 Cross-OS determinism lock: libm, hygiene rule, exact rapier pin, golden fixtures | Verify: acceptance checks in docs/ROADMAP.md#p1-m4
