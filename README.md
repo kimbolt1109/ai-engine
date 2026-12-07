@@ -91,11 +91,11 @@ Measured on windows (Intel64 Family 6 Model 158 Stepping 13, GenuineIntel) with 
 
 | Metric | Value |
 |---|---|
-| Single world, 100 bodies RSS | 5.15 MB |
-| 128 -> 256 env marginal RSS | 68.1 KB/env |
-| Single-thread ticks/sec | 40160 |
-| Snapshot create p50 | 41.1 µs |
-| Snapshot restore p50 | 59.6 µs |
+| Single world, 100 bodies RSS | 5.17 MB |
+| 128 -> 256 env marginal RSS | 67.7 KB/env |
+| Single-thread ticks/sec | 51730 |
+| Snapshot create p50 | 42.6 µs |
+| Snapshot restore p50 | 63.3 µs |
 
 Full details and raw numbers: [BENCHMARKS.md](BENCHMARKS.md).
 <!-- BENCHMARKS:END -->
@@ -111,4 +111,4 @@ Full details and raw numbers: [BENCHMARKS.md](BENCHMARKS.md).
 
 ## License
 
-MIT OR Apache-2.0.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
