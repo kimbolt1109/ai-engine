@@ -552,9 +552,9 @@ impl MultiAgentForage {
                 ColliderShape::capsule_y(self.config.agent_half_height, self.config.agent_radius),
             )
             .at([
-                angle.cos() * spawn_radius,
+                libm::cosf(angle) * spawn_radius,
                 agent_height,
-                angle.sin() * spawn_radius,
+                libm::sinf(angle) * spawn_radius,
             ])
             .with_damping(0.5, 2.0)
             .with_friction(0.6)
@@ -616,9 +616,9 @@ impl MultiAgentForage {
         let angle = salt as f32 * 2.399_963_2;
         let radius = half * 0.6;
         [
-            angle.cos() * radius,
+            libm::cosf(angle) * radius,
             self.config.resource_radius + 0.3,
-            angle.sin() * radius,
+            libm::sinf(angle) * radius,
         ]
     }
 
@@ -722,8 +722,8 @@ impl MultiAgentForage {
                 state.linvel[0],
                 state.linvel[1],
                 state.linvel[2],
-                yaw.sin(),
-                yaw.cos(),
+                libm::sinf(yaw),
+                libm::cosf(yaw),
             ];
             self.obs[cursor..cursor + 8].copy_from_slice(&ego);
             cursor += 8;
@@ -1121,9 +1121,9 @@ mod tests {
         let mut actions = vec![0.0; agent_count * 3];
         for index in 0..agent_count {
             let t = tick as f32 + index as f32 * 1.7;
-            actions[index * 3] = 0.7 * (t * 0.04).sin();
-            actions[index * 3 + 1] = 0.3 * (t * 0.03).cos();
-            actions[index * 3 + 2] = 0.4 * (t * 0.02).sin();
+            actions[index * 3] = 0.7 * libm::sinf(t * 0.04);
+            actions[index * 3 + 1] = 0.3 * libm::cosf(t * 0.03);
+            actions[index * 3 + 2] = 0.4 * libm::sinf(t * 0.02);
         }
         actions
     }

@@ -44,6 +44,11 @@ and snapshots cheap enough for tree search.
   `+0.0`, little-endian bytes.
 - Twin worlds, snapshot rollback/replay, 8-way forks and 1-vs-N Rayon threads
   must produce identical BLAKE3 world hashes. The test suite enforces all four.
+- Simulation code uses the pure-Rust `libm` crate for trigonometry (never the
+  platform C runtime), and `rapier3d`, `bincode` and `libm` are pinned to exact
+  versions. Golden world-hash and observation fixtures are asserted on every CI
+  operating system (`crates/engine-envs/tests/golden.rs`, ADR-006); the
+  Windows run is verified locally, the Ubuntu run is pending its first CI pass.
 
 ## JSON-RPC / MCP server
 

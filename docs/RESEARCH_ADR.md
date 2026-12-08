@@ -109,3 +109,77 @@ human-facing subsystem from the default dependency graph.
 **Verification:** `cargo run --release -p engine-bench` writes these numbers
 from fresh OS processes; the 10,000-tick stability check measured a **0-byte**
 RSS delta after warmup.
+
+## ADR-006 — Cross-OS determinism lock: libm, exact pins, golden fixtures
+
+**Status:** accepted (P1-M4, 2026-12-08). Extends ADR-002; invariants D12, D13
+and P3 in `INVARIANTS.md`.
+
+**Context.** ADR-002 made Rapier's `enhanced-determinism` mandatory, and Rapier
+then computes its own trigonometry with the pure-Rust `libm` crate. The
+environments and the camera still called `std` `sin`/`cos`/`atan2`/`tan`, which
+resolve to the platform C runtime (MSVC CRT, glibc, ...) and are not guaranteed
+to agree in the last bit across operating systems. A correctness audit measured
+`std` and `libm` disagreeing on 16.13% of `atan2` inputs, and a 1-ULP change to
+one action alters the world hash at tick 1. Rapier was a caret requirement
+(`"0.36"`) although its bincode image is the physics snapshot format, and the
+repository held zero golden constants, so cross-OS equality was an unchecked
+assumption.
+
+**Decision.**
+
+1. **libm only.** `engine-core`, `engine-physics`, `engine-envs` and
+   `engine-vision` call no `std` transcendental. They use `libm::sinf`,
+   `cosf`, `atan2f` and `tanf`. The `hygiene.rs` source scan
+   (`no_std_transcendentals_in_sim_paths`) and the workspace `clippy.toml`
+   (`disallowed-methods` for every `f32::`/`f64::` transcendental) enforce it.
+   Square roots are exempt because IEEE 754 requires them to be correctly
+   rounded.
+2. **Exact pins.** The workspace pins `rapier3d = "=0.36.1"`, `bincode =
+   "=1.3.3"` and `libm = "=0.2.16"` (all already in `Cargo.lock`; no new crate).
+   A `libm` point release may change a rounding, a `bincode` release may change
+   the layout, so none of the three floats. The physics snapshot header
+   (version 3) records the Rapier version; restoring a payload recorded under
+   another version returns `PhysicsError::RapierVersionMismatch` before any
+   state is touched. A Rapier upgrade needs a migration ADR, a snapshot version
+   bump and a deliberate golden regeneration.
+3. **Golden fixtures.** `crates/engine-envs/tests/golden.rs` pins the
+   `WorldHash` and a BLAKE3 digest of the observation bytes (f32 little-endian)
+   at ticks 0, 1, 100 and 1000 for seeds 1, 2 and 3 of both environments. The
+   action table is integer-only (a splitmix64 mix mapped to multiples of 1/8,
+   held for 20 ticks), so no floating-point library function can leak into the
+   fixtures. One sealed snapshot per environment (seed 1, tick 100) is
+   committed; the test decodes it, replays 900 ticks and must land on the
+   committed tick-1000 values, and a freshly captured snapshot must equal the
+   committed bytes. The same files run in the existing `ubuntu-latest` and
+   `windows-latest` CI jobs with no `cfg(target_os)` branch
+   (`hygiene.rs::golden_test_has_no_os_branches`).
+4. **Regeneration policy.** Fixtures are never created or updated implicitly: a
+   missing or stale fixture fails the test. They are rewritten only by
+   `GOLDEN_REGEN=1 cargo test -p engine-envs --test golden`, and only when a
+   change to the hash definition, observation layout, snapshot format, Rapier
+   or `libm` is intended. The same commit must carry a WORKLOG entry naming the
+   reason, a version bump where a format changed (`SNAPSHOT_VERSION`, env
+   `PAYLOAD_VERSION` or the hash layout version) and a reviewer note. CI
+   re-checks with `git diff --exit-code` that the tests left the fixture
+   directory untouched, so a stray `GOLDEN_REGEN=1` cannot pass vacuously.
+   Never regenerate to make a single OS green: a Windows/Ubuntu disagreement is
+   a finding about the engine, not about the fixture (deeper reasoning, a
+   `/deep-dive` candidate), and neither OS may be skipped.
+
+**Evidence (Windows host).** The std-to-libm swap changes the arena trajectory
+at tick 1, and reverting `util.rs` to `std` math makes
+`golden_trajectories_match_fixtures` fail at `physics_arena_3d seed 1 tick 1`.
+Fixtures generated twice are byte-identical, and a release build reproduces the
+fixtures written by a debug build. Cross-OS equality is **unverified** until the
+Ubuntu and Windows CI jobs both pass the same committed files.
+
+**Consequences.** Rapier, `bincode` and `libm` upgrades are blocked until a
+migration ADR exists. Later hash-definition changes (entity roles, collider
+breadth, scene specs) must regenerate the fixtures deliberately. The `libm`
+calls cost throughput; the milestone gates `st.arena.scripted.ticks_per_sec`
+at 0.95x of the same-session pre-change run. The fixtures do not cover other
+CPU architectures, and `-C target-cpu=native` stays out of scope because fused
+multiply-add contraction could change trajectories. Rapier's private narrow-phase
+caches remain unhashed (D11 gap); the committed-snapshot replay exercises them
+indirectly.

@@ -133,6 +133,9 @@ fn throughput() -> BenchResult<Value> {
 
 /// The public entity descriptions provide the agent's body position. Camera
 /// pose supplies the same yaw used by arena observations; its origin is unused.
+// The lidar ray directions are built once outside the timed loop and never feed simulation
+// state, so std math is acceptable here (D12 covers the simulation crates).
+#[allow(clippy::disallowed_methods)]
 fn microbenchmarks(metrics: &mut BTreeMap<String, f64>) -> BenchResult<()> {
     let mut env = AnyEnv::new(EnvKind::PhysicsArena3d)?;
     env.reset(7)?;

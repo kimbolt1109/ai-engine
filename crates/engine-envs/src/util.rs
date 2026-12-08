@@ -18,15 +18,15 @@ pub(crate) fn yaw_from_rotation(rotation: [f32; 4]) -> f32 {
     let [x, y, z, w] = rotation;
     let forward_x = 2.0 * (x * z + w * y);
     let forward_z = 1.0 - 2.0 * (x * x + y * y);
-    forward_x.atan2(forward_z)
+    libm::atan2f(forward_x, forward_z)
 }
 
 pub(crate) fn forward_from_yaw(yaw: f32) -> [f32; 3] {
-    [yaw.sin(), 0.0, yaw.cos()]
+    [libm::sinf(yaw), 0.0, libm::cosf(yaw)]
 }
 
 pub(crate) fn right_from_yaw(yaw: f32) -> [f32; 3] {
-    [yaw.cos(), 0.0, -yaw.sin()]
+    [libm::cosf(yaw), 0.0, -libm::sinf(yaw)]
 }
 
 pub(crate) fn horizontal_distance(a: [f32; 3], b: [f32; 3]) -> f32 {

@@ -516,7 +516,7 @@ impl PhysicsArena {
             } else {
                 let angle = index as f32 * 2.399_963_2;
                 let radius = half - 1.5;
-                [angle.cos() * radius, angle.sin() * radius]
+                [libm::cosf(angle) * radius, libm::sinf(angle) * radius]
             };
             occupied.push(placement);
             let hx = self.rng.range_f32(0.4, 1.0);
@@ -542,7 +542,7 @@ impl PhysicsArena {
             } else {
                 let angle = index as f32 * 1.7 + 0.4;
                 let radius = half * 0.6;
-                [angle.cos() * radius, angle.sin() * radius]
+                [libm::cosf(angle) * radius, libm::sinf(angle) * radius]
             };
             occupied.push(placement);
             let radius = self.rng.range_f32(0.3, 0.6);
@@ -613,11 +613,11 @@ impl PhysicsArena {
             let slot = index % per_ring;
             let angle = yaw + slot as f32 * (std::f32::consts::TAU / per_ring as f32);
             let elevation = ring as f32 * 0.35;
-            let (sin_elevation, cos_elevation) = elevation.sin_cos();
+            let (sin_elevation, cos_elevation) = (libm::sinf(elevation), libm::cosf(elevation));
             self.lidar_dirs.push([
-                angle.sin() * cos_elevation,
+                libm::sinf(angle) * cos_elevation,
                 sin_elevation,
-                angle.cos() * cos_elevation,
+                libm::cosf(angle) * cos_elevation,
             ]);
         }
         let origin = [
@@ -647,8 +647,8 @@ impl PhysicsArena {
             state.linvel[0],
             state.linvel[1],
             state.linvel[2],
-            yaw.sin(),
-            yaw.cos(),
+            libm::sinf(yaw),
+            libm::cosf(yaw),
             state.angvel[1],
         ];
         self.obs[cursor..cursor + 9].copy_from_slice(&ego);
@@ -924,9 +924,9 @@ mod tests {
     fn scripted_action(tick: u64) -> [f32; 3] {
         let t = tick as f32;
         [
-            0.8 * (t * 0.05).sin(),
-            0.4 * (t * 0.031).cos(),
-            0.5 * (t * 0.017).sin(),
+            0.8 * libm::sinf(t * 0.05),
+            0.4 * libm::cosf(t * 0.031),
+            0.5 * libm::sinf(t * 0.017),
         ]
     }
 

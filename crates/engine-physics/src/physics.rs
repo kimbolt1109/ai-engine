@@ -24,7 +24,13 @@ use rapier3d::prelude::PhysicsWorld as RapierWorld;
 use rapier3d::prelude::*;
 
 /// Binary layout version of a physics snapshot payload.
-pub const SNAPSHOT_VERSION: u8 = 2;
+pub const SNAPSHOT_VERSION: u8 = 3;
+
+/// Exact `rapier3d` version whose internal bincode layout the snapshot payload
+/// carries. The workspace pins `rapier3d = "=0.36.1"`; the test
+/// `rapier_version_matches_workspace_pin` fails if the two ever drift, and
+/// [`PhysicsWorld::restore`] rejects payloads recorded under another version.
+pub const RAPIER_VERSION: &str = "0.36.1";
 
 /// Canonical physics hash layout, independent of the snapshot encoding.
 const HASH_LAYOUT_VERSION: u8 = 2;
@@ -1049,10 +1055,15 @@ impl PhysicsWorld {
 
     /// Full physics snapshot payload.
     pub fn snapshot(&self) -> Result<Vec<u8>, PhysicsError> {
+        self.snapshot_recording(RAPIER_VERSION)
+    }
+
+    fn snapshot_recording(&self, rapier_version: &str) -> Result<Vec<u8>, PhysicsError> {
         let encoded = bincode::serialize(&self.inner)
             .map_err(|error| PhysicsError::SnapshotEncode(error.to_string()))?;
-        let mut writer = CanonicalWriter::with_capacity(encoded.len() + 16);
+        let mut writer = CanonicalWriter::with_capacity(encoded.len() + 32);
         writer.write_u8(SNAPSHOT_VERSION);
+        writer.write_str(rapier_version);
         writer.write_bool(self.queries_ready);
         writer.write_bytes(&encoded);
         Ok(writer.into_bytes())
@@ -1064,6 +1075,13 @@ impl PhysicsWorld {
         let version = reader.read_u8()?;
         if version != SNAPSHOT_VERSION {
             return Err(PhysicsError::SnapshotVersion(version));
+        }
+        let rapier_version = reader.read_str()?;
+        if rapier_version != RAPIER_VERSION {
+            return Err(PhysicsError::RapierVersionMismatch {
+                found: rapier_version.to_string(),
+                expected: RAPIER_VERSION,
+            });
         }
         let queries_ready = reader.read_bool()?;
         let encoded = reader.read_bytes()?;
@@ -1275,6 +1293,11 @@ pub enum PhysicsError {
     NonFiniteSnapshot(&'static str),
     #[error("unsupported physics snapshot version {0}")]
     SnapshotVersion(u8),
+    #[error("physics snapshot was recorded under rapier3d {found}, this build pins {expected}")]
+    RapierVersionMismatch {
+        found: String,
+        expected: &'static str,
+    },
     #[error("spatial query failed: {0}")]
     Query(String),
     #[error(transparent)]
@@ -1750,6 +1773,56 @@ mod tests {
             world.restore(&bytes),
             Err(PhysicsError::SnapshotDecode(_)) | Err(PhysicsError::Core(_))
         ));
+    }
+
+    #[test]
+    fn snapshot_with_other_rapier_version_is_rejected() {
+        let (mut world, _, _) = demo_world();
+        world.step().unwrap();
+        let before = world_hash(&world);
+        let foreign = world.snapshot_recording("0.35.0").unwrap();
+        match world.restore(&foreign) {
+            Err(PhysicsError::RapierVersionMismatch { found, expected }) => {
+                assert_eq!(found, "0.35.0");
+                assert_eq!(expected, RAPIER_VERSION);
+            }
+            other => panic!("expected RapierVersionMismatch, got {other:?}"),
+        }
+        let empty = world.snapshot_recording("").unwrap();
+        assert!(matches!(
+            world.restore(&empty),
+            Err(PhysicsError::RapierVersionMismatch { .. })
+        ));
+        assert_eq!(world_hash(&world), before, "failed restore must not mutate");
+        let own = world.snapshot().unwrap();
+        world.restore(&own).unwrap();
+        assert_eq!(world_hash(&world), before);
+    }
+
+    #[test]
+    fn rapier_version_matches_workspace_pin() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap();
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        let pin = manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("rapier3d"))
+            .unwrap();
+        assert!(
+            pin.contains(&format!("version = \"={RAPIER_VERSION}\"")),
+            "workspace rapier3d requirement must be the exact pin =={RAPIER_VERSION}: {pin}"
+        );
+        let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+        let locked = lock
+            .lines()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .find(|pair| pair[0].trim() == "name = \"rapier3d\"")
+            .map(|pair| pair[1].trim().to_string())
+            .unwrap();
+        assert_eq!(locked, format!("version = \"{RAPIER_VERSION}\""));
     }
 
     #[test]

@@ -198,9 +198,11 @@ dependencies = [
 name = "engine-envs"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "engine-core",
  "engine-physics",
  "engine-snapshot",
+ "libm",
 ]
 
 [[package]]
@@ -261,6 +263,7 @@ version = "0.1.0"
 dependencies = [
  "engine-core",
  "engine-physics",
+ "libm",
  "thiserror",
 ]
 

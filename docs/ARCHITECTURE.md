@@ -370,3 +370,33 @@ An entity without a physics record excludes nothing. Arena lidar supplies its
 agent entity, and protocol camera capture supplies the entity at `agent_index`
 (only index 0 is valid in the arena). The arena lidar and camera benchmarks use
 the same observer exclusion.
+
+## P1-M4 amendments (2026-12-08)
+
+These details supersede the corresponding snapshot and determinism descriptions
+above. Trajectories, hashes and physics snapshot bytes changed once more and are
+now frozen by golden fixtures (ADR-006, invariants D12, D13, P3).
+
+Simulation crates (`engine-core`, `engine-physics`, `engine-envs`,
+`engine-vision`) call `libm::sinf`, `cosf`, `atan2f` and `tanf` instead of the
+`std` methods, so trigonometry no longer depends on the platform C runtime. The
+workspace `clippy.toml` disallows every `f32::`/`f64::` transcendental and
+`hygiene.rs` scans the four crates' sources for them.
+
+`rapier3d`, `bincode` and `libm` are pinned to exact versions (`=0.36.1`,
+`=1.3.3`, `=0.2.16`). The physics section of a snapshot is now version 3:
+`version u8 | rapier_version (u32 length + UTF-8) | queries_ready bool |
+bincode_len u32 | bincode Rapier bytes`. Restore compares the recorded Rapier
+version with `engine_physics::RAPIER_VERSION` and returns
+`PhysicsError::RapierVersionMismatch` on any difference, before decoding the
+bincode image or touching the world. Version 2 physics snapshots are rejected
+(`SnapshotVersion`); there is no legacy reader.
+
+`crates/engine-envs/tests/golden.rs` and `tests/golden/` hold the frozen
+fixtures: `trajectories.txt` (world hash, observation length and BLAKE3
+observation digest at ticks 0, 1, 100 and 1000 for seeds 1-3 of both
+environments, with the recorded Rapier version) and one sealed snapshot per
+environment at seed 1, tick 100 (`*.snap`, marked `-text` in `.gitattributes`
+so no checkout rewrites the bytes). The action table is integer-only. The CI
+matrix runs the test on `ubuntu-latest` and `windows-latest` from the same
+files; `GOLDEN_REGEN=1` is the only way to rewrite them.

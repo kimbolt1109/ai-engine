@@ -32,6 +32,10 @@ jobs:
         run: cargo test --workspace
       - name: Tests (vision-cpu)
         run: cargo test --workspace --features vision-cpu
+      - name: Golden fixtures (cross-OS)
+        run: cargo test -p engine-envs --test golden
+      - name: Golden fixtures unchanged
+        run: git diff --exit-code -- crates/engine-envs/tests/golden
       - name: Headless dependency audit
         run: ${{ matrix.python }} scripts/check_headless_deps.py
       - name: FFI build

@@ -8,5 +8,5 @@ pub mod physics;
 
 pub use physics::{
     BodyDesc, BodyInfo, BodyKind, BodyState, ColliderShape, ContactEvent, PhysicsError,
-    PhysicsWorld, RayHit, SNAPSHOT_VERSION,
+    PhysicsWorld, RayHit, RAPIER_VERSION, SNAPSHOT_VERSION,
 };

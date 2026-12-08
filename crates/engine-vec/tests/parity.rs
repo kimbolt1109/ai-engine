@@ -14,6 +14,8 @@ fn forage() -> Result<AnyEnv, EnvError> {
     AnyEnv::new(EnvKind::MultiAgentForage)
 }
 
+// Both runs being compared receive the same bits, so std math is acceptable in this test.
+#[allow(clippy::disallowed_methods)]
 fn scripted_actions(envs: usize, action_dim: usize, tick: u64) -> Vec<f32> {
     let mut actions = vec![0.0f32; envs * action_dim];
     for env in 0..envs {

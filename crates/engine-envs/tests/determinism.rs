@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// Action streams here are compared between runs inside one process, never against a
+// committed value, so std math is acceptable (cross-OS values live in tests/golden.rs).
+#![allow(clippy::disallowed_methods)]
 //! Invariants D5-D7: twin-world identity, rollback replay identity and 8-way
 //! fork isolation, exercised through the public environment interface.
 

@@ -133,7 +133,7 @@ impl RaycastCamera {
         config.validate()?;
         let mut local_rays = Vec::with_capacity(config.width * config.height);
         let aspect = config.width as f32 / config.height as f32;
-        let half_height = (config.fov_y_degrees.to_radians() * 0.5).tan();
+        let half_height = libm::tanf(config.fov_y_degrees.to_radians() * 0.5);
         let half_width = half_height * aspect;
         for y in 0..config.height {
             for x in 0..config.width {
@@ -178,8 +178,8 @@ impl RaycastCamera {
                 "camera angles must be finite".to_string(),
             ));
         }
-        let (sin_yaw, cos_yaw) = yaw.sin_cos();
-        let (sin_pitch, cos_pitch) = pitch.sin_cos();
+        let (sin_yaw, cos_yaw) = (libm::sinf(yaw), libm::cosf(yaw));
+        let (sin_pitch, cos_pitch) = (libm::sinf(pitch), libm::cosf(pitch));
         let max_distance = self.config.max_distance;
         self.frame.hits = 0;
 
