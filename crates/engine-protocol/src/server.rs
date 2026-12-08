@@ -18,7 +18,14 @@ use engine_core::{SimEnv, Snapshotable};
 use engine_envs::{AnyEnv, ArenaConfig, EnvKind, ForageConfig, MultiAgentForage, PhysicsArena};
 use engine_snapshot::envelope::{SnapshotError, WorldSnapshot};
 use engine_snapshot::store::SnapshotStore;
+use engine_vec::{
+    until_reason, validate_until, Branch, BranchError, BranchInput, BranchRunner, RolloutOptions,
+    Segment, StopReason,
+};
+use rayon::prelude::*;
 use serde_json::{json, Map, Value};
+
+use crate::search;
 
 /// JSON-RPC / server error.
 #[derive(Debug, Clone)]
@@ -29,7 +36,7 @@ pub struct RpcError {
 }
 
 impl RpcError {
-    fn new(code: i64, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: i64, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -49,20 +56,20 @@ impl RpcError {
         Self::new(-32601, format!("method `{method}` not found"))
     }
 
-    fn invalid_params(message: impl Into<String>) -> Self {
+    pub(crate) fn invalid_params(message: impl Into<String>) -> Self {
         Self::new(-32602, message)
     }
 
-    fn internal(message: impl Into<String>) -> Self {
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self::new(-32603, message)
     }
 
-    fn with_data(mut self, data: Value) -> Self {
+    pub(crate) fn with_data(mut self, data: Value) -> Self {
         self.data = Some(data);
         self
     }
 
-    fn limit(limit: impl Into<Value>, current: impl Into<Value>) -> Self {
+    pub(crate) fn limit(limit: impl Into<Value>, current: impl Into<Value>) -> Self {
         Self::new(-32004, "server limit exceeded")
             .with_data(json!({"limit": limit.into(), "current": current.into()}))
     }
@@ -131,6 +138,8 @@ struct EnvSlot {
     resets: u64,
     steps: u64,
     micros: u128,
+    #[cfg(test)]
+    panic_after_advance: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -178,8 +187,9 @@ impl ServerLimits {
 
 struct ValidatedStep {
     env_id: u64,
-    action: Vec<f32>,
+    branch: Branch,
     ticks: u64,
+    scheduled: bool,
 }
 
 /// In-process JSON-RPC engine server.
@@ -193,6 +203,9 @@ pub struct EngineServer {
     started: Instant,
     total_steps: u64,
     total_micros: u128,
+    runner: BranchRunner<AnyEnv>,
+    #[cfg(test)]
+    panic_in_rollout: bool,
 }
 
 impl Default for EngineServer {
@@ -217,7 +230,17 @@ impl EngineServer {
             started: Instant::now(),
             total_steps: 0,
             total_micros: 0,
+            runner: BranchRunner::default(),
+            #[cfg(test)]
+            panic_in_rollout: false,
         }
+    }
+
+    /// Selects parallelism without creating a worker pool until it is used.
+    pub fn with_threads(limits: ServerLimits, threads: usize) -> Result<Self, BranchError> {
+        let mut server = Self::with_limits(limits);
+        server.runner = BranchRunner::new(threads)?;
+        Ok(server)
     }
 
     /// Handles one newline-delimited request. Returns the response line, or
@@ -309,6 +332,7 @@ impl EngineServer {
             "env/reset" => self.env_reset(&params),
             "env/step" => self.env_step(&params),
             "env/step_batch" => self.env_step_batch(&params),
+            "search/rollout" => self.search_rollout(&params),
             "world/query" => self.world_query(&params),
             "world/hash" => self.world_hash(&params),
             "snapshot/create" => self.snapshot_create(&params),
@@ -316,6 +340,7 @@ impl EngineServer {
             "snapshot/fork" => self.snapshot_fork(&params),
             "snapshot/list" => self.snapshot_list(&params),
             "snapshot/delete" => self.snapshot_delete(&params),
+            "snapshot/diff" => self.snapshot_diff(&params),
             "sensor/capture" => self.sensor_capture(&params),
             "env/metrics" => self.env_metrics(&params),
             #[cfg(test)]
@@ -385,7 +410,7 @@ impl EngineServer {
                 "engine/info", "env/create", "env/reset", "env/step", "env/step_batch",
                 "world/query", "world/hash", "snapshot/create", "snapshot/restore",
                 "snapshot/fork", "sensor/capture", "env/metrics", "env/close", "env/list",
-                "snapshot/list", "snapshot/delete"
+                "snapshot/list", "snapshot/delete", "search/rollout", "snapshot/diff"
             ],
             "mcp": {"protocol_version": "2024-11-05", "tools": tools().len()},
         }))
@@ -434,6 +459,8 @@ impl EngineServer {
                 resets: 1,
                 steps: 0,
                 micros: 0,
+                #[cfg(test)]
+                panic_after_advance: false,
             },
         );
         Ok(result)
@@ -510,9 +537,13 @@ impl EngineServer {
     }
 
     fn env_step(&mut self, params: &Value) -> Result<Value, RpcError> {
-        let map = as_object(params)?;
-        let step = self.validate_step(map, true)?;
-        self.step_env(step.env_id, &step.action, step.ticks)
+        let step = self.validate_step(as_object(params)?, true)?;
+        let max_events = self.limits.max_events;
+        let slot = self.slot_mut(step.env_id)?;
+        let (response, elapsed, executed) = execute_step(slot, &step, max_events)?;
+        self.total_steps = self.total_steps.saturating_add(executed);
+        self.total_micros += elapsed;
+        Ok(response)
     }
 
     fn validate_step(
@@ -522,107 +553,48 @@ impl EngineServer {
     ) -> Result<ValidatedStep, RpcError> {
         let env_id = required_u64(map, "env_id")?;
         let slot = self.slot(env_id)?;
-        let action = map
-            .get("action")
-            .and_then(Value::as_array)
-            .ok_or_else(|| RpcError::invalid_params("`action` must be an array"))?;
         if slot.env.is_done() {
             return Err(RpcError::new(-32005, "episode finished; call env/reset")
-                .with_data(json!({"env_id": env_id, "tick": slot.env.tick()})));
+                .with_data(json!({"env_id":env_id,"tick":slot.env.tick()})));
         }
-        let ticks = optional_u64(map, "ticks")?.unwrap_or(1);
-        if ticks == 0 {
-            return Err(RpcError::invalid_params("ticks must be >= 1")
-                .with_data(json!({"expected": ">= 1", "got": ticks})));
-        }
+        let scheduled = map.contains_key("schedule");
+        let segments = if let Some(schedule) = map.get("schedule") {
+            if map.contains_key("action") || map.contains_key("ticks") {
+                return Err(RpcError::invalid_params(
+                    "schedule is mutually exclusive with action/ticks",
+                ));
+            }
+            search::parse_schedule(schedule, slot.env.action_spec().dim)?
+        } else {
+            let action = search::parse_action(
+                map.get("action").unwrap_or(&Value::Null),
+                slot.env.action_spec().dim,
+            )?;
+            let ticks = optional_u64(map, "ticks")?.unwrap_or(1);
+            if ticks == 0 {
+                return Err(RpcError::invalid_params("ticks must be >= 1")
+                    .with_data(json!({"expected":">= 1","got":ticks})));
+            }
+            vec![Segment { action, ticks }]
+        };
+        let ticks = segments
+            .iter()
+            .try_fold(0u64, |total, segment| total.checked_add(segment.ticks))
+            .ok_or_else(|| RpcError::limit(self.limits.max_ticks_per_request, u64::MAX))?;
         if single && ticks > self.limits.max_ticks_per_request {
             return Err(RpcError::limit(self.limits.max_ticks_per_request, ticks));
         }
-        let expected = slot.env.action_spec().dim;
-        if action.len() != expected {
-            return Err(RpcError::invalid_params("action length mismatch")
-                .with_data(json!({"expected": expected, "got": action.len()})));
-        }
+        let until = search::parse_until(map.get("until"))?;
+        validate_until(&slot.env, &until, 0).map_err(search::branch_error)?;
         Ok(ValidatedStep {
             env_id,
-            action: action
-                .iter()
-                .enumerate()
-                .map(|(index, value)| action_number(value, index))
-                .collect::<Result<_, _>>()?,
+            branch: Branch {
+                input: BranchInput::Schedule(segments),
+                until,
+            },
             ticks,
+            scheduled,
         })
-    }
-
-    fn step_env(&mut self, env_id: u64, action: &[f32], ticks: u64) -> Result<Value, RpcError> {
-        let started = Instant::now();
-        let max_events = self.limits.max_events;
-        let (response, elapsed, executed) = {
-            let slot = self.slot_mut(env_id)?;
-            let mut reward = 0.0f32;
-            let mut per_agent = slot
-                .env
-                .agent_rewards()
-                .map(|rewards| vec![0.0f32; rewards.len()]);
-            let mut events = Vec::new();
-            let mut events_truncated = false;
-            let mut outcome = None;
-            let mut executed = 0u64;
-            for _ in 0..ticks {
-                // Intermediate ticks skip the canonical hash; the response carries
-                // the hash of the final state, computed once after the loop.
-                let step = slot.env.advance(action)?;
-                reward += step.reward;
-                if let (Some(sums), Some(rewards)) = (per_agent.as_mut(), slot.env.agent_rewards())
-                {
-                    for (sum, reward) in sums.iter_mut().zip(rewards) {
-                        *sum += *reward;
-                    }
-                }
-                for event in slot.env.events() {
-                    if events.len() >= max_events {
-                        events_truncated = true;
-                        break;
-                    }
-                    let mut event = serde_json::to_value(event)
-                        .map_err(|error| RpcError::internal(error.to_string()))?;
-                    if let Some(event) = event.as_object_mut() {
-                        event.insert("tick".to_string(), json!(step.tick));
-                    }
-                    events.push(event);
-                }
-                executed += 1;
-                let terminal = step.terminated || step.truncated;
-                outcome = Some(step);
-                if terminal {
-                    break;
-                }
-            }
-            let world_hash = slot.env.world_hash();
-            let elapsed = started.elapsed().as_micros();
-            slot.steps = slot.steps.saturating_add(executed);
-            slot.micros += elapsed;
-            let outcome = outcome.ok_or_else(|| RpcError::internal("step produced no outcome"))?;
-            let mut response = json!({
-                "env_id": env_id,
-                "tick": outcome.tick,
-                "ticks_executed": executed,
-                "observation": slot.env.observation(),
-                "reward": reward,
-                "terminated": outcome.terminated,
-                "truncated": outcome.truncated,
-                "world_hash": world_hash.to_hex(),
-                "events": events,
-                "events_truncated": events_truncated,
-            });
-            if let (Some(rewards), Some(response)) = (per_agent, response.as_object_mut()) {
-                response.insert("per_agent".to_string(), json!({"rewards": rewards}));
-            }
-            (response, elapsed, executed)
-        };
-        self.total_steps = self.total_steps.saturating_add(executed);
-        self.total_micros += elapsed;
-        Ok(response)
     }
 
     fn env_step_batch(&mut self, params: &Value) -> Result<Value, RpcError> {
@@ -636,17 +608,17 @@ impl EngineServer {
         if requests.len() > self.limits.max_batch_len {
             return Err(RpcError::limit(self.limits.max_batch_len, requests.len()));
         }
-        let mut validated = Vec::with_capacity(requests.len());
-        let mut seen = BTreeSet::new();
+        let mut validated = BTreeMap::new();
         let mut total_ticks = 0u64;
-        for request in requests {
+        for (index, request) in requests.iter().enumerate() {
             let step = self.validate_step(as_object(request)?, false)?;
-            if !seen.insert(step.env_id) {
+            total_ticks = total_ticks
+                .checked_add(step.ticks)
+                .ok_or_else(|| RpcError::limit(self.limits.max_ticks_per_request, u64::MAX))?;
+            if validated.insert(step.env_id, (index, step)).is_some() {
                 return Err(RpcError::invalid_params("duplicate env_id in batch")
-                    .with_data(json!({"env_id": step.env_id})));
+                    .with_data(json!({"env_id":required_u64(as_object(request)?,"env_id")?})));
             }
-            total_ticks = total_ticks.saturating_add(step.ticks);
-            validated.push(step);
         }
         if total_ticks > self.limits.max_ticks_per_request {
             return Err(RpcError::limit(
@@ -654,11 +626,280 @@ impl EngineServer {
                 total_ticks,
             ));
         }
-        let mut results = Vec::with_capacity(validated.len());
-        for step in validated {
-            results.push(self.step_env(step.env_id, &step.action, step.ticks)?);
+        if validated.is_empty() {
+            return Ok(json!({"results":[]}));
         }
-        Ok(json!({"results": results}))
+        self.touched_env.set(None);
+        let pool = self.runner.pool().map_err(search::branch_error)?;
+        let max_events = self.limits.max_events;
+        let work: Vec<_> = self
+            .envs
+            .iter_mut()
+            .filter_map(|(id, slot)| {
+                validated
+                    .remove(id)
+                    .map(|(index, step)| (index, step, slot))
+            })
+            .collect();
+        let run = |(index, step, slot): (usize, ValidatedStep, &mut EnvSlot)| {
+            let result = catch_unwind(AssertUnwindSafe(|| execute_step(slot, &step, max_events)));
+            (index, step.env_id, result)
+        };
+        let mut completed: Vec<_> = match pool {
+            Some(pool) => pool.install(|| work.into_par_iter().map(run).collect()),
+            None => work.into_iter().map(run).collect(),
+        };
+        completed.sort_by_key(|(index, _, _)| *index);
+        let mut results = Vec::with_capacity(completed.len());
+        let mut failure = None;
+        for (_, env_id, result) in completed {
+            match result {
+                Ok(Ok((response, elapsed, executed))) => {
+                    self.total_steps = self.total_steps.saturating_add(executed);
+                    self.total_micros += elapsed;
+                    results.push(response);
+                }
+                Ok(Err(error)) => {
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
+                Err(_) => {
+                    self.remove_env(env_id);
+                    if failure.is_none() {
+                        failure = Some(
+                            RpcError::internal("batch task panicked")
+                                .with_data(json!({"env_dropped":env_id})),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(json!({"results":results}))
+    }
+
+    fn search_rollout(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let map = as_object(params)?;
+        search::keys(
+            map,
+            &[
+                "snapshot_id",
+                "env_id",
+                "branches",
+                "gamma",
+                "return",
+                "keep",
+            ],
+        )?;
+        if map.contains_key("snapshot_id") == map.contains_key("env_id") {
+            return Err(RpcError::invalid_params(
+                "exactly one of snapshot_id or env_id is required",
+            ));
+        }
+        let raw_branches = map
+            .get("branches")
+            .and_then(Value::as_array)
+            .ok_or_else(|| RpcError::invalid_params("branches must be an array"))?;
+        if raw_branches.len() > 4096 {
+            return Err(RpcError::limit(4096, raw_branches.len()));
+        }
+        let (owner, temporary) = if map.contains_key("snapshot_id") {
+            let id = required_u64(map, "snapshot_id")?;
+            let reference = self
+                .snapshots
+                .get(&id)
+                .ok_or_else(|| RpcError::snapshot_not_found(id))?;
+            let slot = self
+                .envs
+                .get(&reference.env_id)
+                .ok_or_else(|| RpcError::env_not_found(reference.env_id))?;
+            let snapshot = slot
+                .store
+                .get(reference.local_id)
+                .ok_or_else(|| RpcError::snapshot_not_found(id))?;
+            (
+                reference.env_id,
+                Some(AnyEnv::from_snapshot(&snapshot.snapshot.encode()?)?),
+            )
+        } else {
+            (required_u64(map, "env_id")?, None)
+        };
+        let root = match temporary.as_ref() {
+            Some(root) => root,
+            None => {
+                &self
+                    .envs
+                    .get(&owner)
+                    .ok_or_else(|| RpcError::env_not_found(owner))?
+                    .env
+            }
+        };
+        let branches = raw_branches
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                search::parse_branch(value, root.action_spec().dim).map_err(|mut error| {
+                    error.message = format!("branch {index}: {}", error.message);
+                    error.data = Some(json!({"branch":index,"detail":error.data}));
+                    error
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let fields = search::return_fields(map.get("return"))?;
+        let mut keep = Vec::new();
+        if let Some(indices) = map.get("keep") {
+            let indices = indices
+                .as_array()
+                .ok_or_else(|| RpcError::invalid_params("keep must be an array"))?;
+            let mut seen = BTreeSet::new();
+            for index in indices {
+                let index = index
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n < branches.len())
+                    .ok_or_else(|| RpcError::invalid_params("keep index out of range"))?;
+                if !seen.insert(index) {
+                    return Err(RpcError::invalid_params("duplicate keep index"));
+                }
+                keep.push(index);
+            }
+        }
+        let opts = RolloutOptions {
+            gamma: match map.get("gamma") {
+                Some(value) => value
+                    .as_f64()
+                    .filter(|gamma| gamma.is_finite())
+                    .ok_or_else(|| RpcError::invalid_params("gamma must be a finite number"))?,
+                None => 1.0,
+            },
+            max_total_ticks: self.limits.max_ticks_per_request,
+            max_events: self.limits.max_events,
+            return_events: fields.iter().any(|s| s == "events"),
+            return_final_obs: fields.iter().any(|s| s == "final_obs"),
+            return_final_hash: fields.iter().any(|s| s == "final_hash"),
+            keep: keep.clone(),
+        };
+        let store = &self
+            .envs
+            .get(&owner)
+            .ok_or_else(|| RpcError::env_not_found(owner))?
+            .store;
+        if keep.len() > store.capacity().saturating_sub(store.len()) {
+            return Err(RpcError::limit(store.capacity(), store.len() + keep.len()));
+        }
+        self.touched_env.set(None);
+        #[cfg(test)]
+        if std::mem::take(&mut self.panic_in_rollout) {
+            self.runner
+                .install(|| panic!("injected rollout pool panic"))
+                .map_err(search::branch_error)?;
+        }
+        let results = self
+            .runner
+            .rollout(root, &branches, &opts)
+            .map_err(search::branch_error)?;
+        let values = results
+            .iter()
+            .map(|result| search::result_value(result, &fields))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Decode and check the complete set before inserting even the first snapshot.
+        let pending = keep
+            .iter()
+            .map(|index| {
+                let bytes = results[*index]
+                    .final_snapshot
+                    .as_ref()
+                    .ok_or_else(|| RpcError::internal("missing kept state"))?;
+                Ok((*index, WorldSnapshot::decode(bytes)?))
+            })
+            .collect::<Result<Vec<_>, RpcError>>()?;
+        let added = pending
+            .iter()
+            .try_fold(0usize, |sum, (_, snapshot)| {
+                sum.checked_add(snapshot.payload.len())
+            })
+            .ok_or_else(|| RpcError::limit(self.limits.snapshot_byte_budget, usize::MAX))?;
+        let current = self.snapshot_bytes();
+        if added > self.limits.snapshot_byte_budget.saturating_sub(current) {
+            return Err(RpcError::limit(
+                self.limits.snapshot_byte_budget,
+                current.saturating_add(added),
+            ));
+        }
+        let mut kept = Vec::with_capacity(pending.len());
+        for (branch, snapshot) in pending {
+            let tick = snapshot.tick;
+            let hash = snapshot.world_hash;
+            let slot = self
+                .envs
+                .get_mut(&owner)
+                .ok_or_else(|| RpcError::env_not_found(owner))?;
+            let local_id = slot.store.create(snapshot);
+            let snapshot_id = self.next_snapshot_id;
+            self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
+            self.snapshots.insert(
+                snapshot_id,
+                SnapshotRef {
+                    env_id: owner,
+                    local_id,
+                },
+            );
+            kept.push(json!({"branch":branch,"snapshot_id":snapshot_id,"tick":tick,"world_hash":hash.to_hex()}));
+        }
+        Ok(json!({"results":values,"kept":kept}))
+    }
+
+    fn snapshot_diff(&self, params: &Value) -> Result<Value, RpcError> {
+        use engine_snapshot::store::{diff_entities, EntityState};
+        let map = as_object(params)?;
+        search::keys(map, &["snapshot_a", "snapshot_b"])?;
+        let load = |key| -> Result<_, RpcError> {
+            let id = required_u64(map, key)?;
+            let reference = self
+                .snapshots
+                .get(&id)
+                .ok_or_else(|| RpcError::snapshot_not_found(id))?;
+            let slot = self
+                .envs
+                .get(&reference.env_id)
+                .ok_or_else(|| RpcError::snapshot_not_found(id))?;
+            let stored = slot
+                .store
+                .get(reference.local_id)
+                .ok_or_else(|| RpcError::snapshot_not_found(id))?;
+            let env = AnyEnv::from_snapshot(&stored.snapshot.encode()?)?;
+            Ok((stored, env))
+        };
+        let (a, env_a) = load("snapshot_a")?;
+        let (b, env_b) = load("snapshot_b")?;
+        if env_a.kind_enum() != env_b.kind_enum() {
+            return Err(RpcError::invalid_params(
+                "snapshots have different environment kinds",
+            ));
+        }
+        let states = |env: &AnyEnv| -> Vec<EntityState> {
+            env.entity_descriptions()
+                .into_iter()
+                .map(|desc| EntityState {
+                    entity: desc.entity,
+                    position: desc.position,
+                    rotation: desc.rotation,
+                    linvel: desc.linvel,
+                })
+                .collect()
+        };
+        let diff = diff_entities(&states(&env_a), &states(&env_b));
+        let state = |s: &EntityState| json!({"entity_id":s.entity.raw(),"position":s.position,"rotation":s.rotation,"linvel":s.linvel});
+        Ok(json!({
+            "tick_a":a.tick,"tick_b":b.tick,"hash_equal":a.world_hash==b.world_hash,"bytes_a":a.bytes,"bytes_b":b.bytes,
+            "moved":diff.moved.iter().map(|m| json!({"entity_id":m.entity.raw(),"from":state(&m.from),"to":state(&m.to),"delta":m.delta})).collect::<Vec<_>>(),
+            "spawned":diff.spawned.iter().map(state).collect::<Vec<_>>(),
+            "despawned":diff.despawned.iter().map(state).collect::<Vec<_>>(),
+            "velocity_changed":diff.velocity_changed.iter().map(|v| json!({"entity_id":v.entity.raw(),"from":v.from,"to":v.to})).collect::<Vec<_>>(),
+        }))
     }
 
     fn world_query(&self, params: &Value) -> Result<Value, RpcError> {
@@ -901,6 +1142,8 @@ impl EngineServer {
                 resets: 0,
                 steps: 0,
                 micros: 0,
+                #[cfg(test)]
+                panic_after_advance: false,
             },
         );
         Ok(result)
@@ -1044,6 +1287,106 @@ impl EngineServer {
     }
 }
 
+fn execute_step(
+    slot: &mut EnvSlot,
+    request: &ValidatedStep,
+    max_events: usize,
+) -> Result<(Value, u128, u64), RpcError> {
+    let started = Instant::now();
+    let BranchInput::Schedule(segments) = &request.branch.input else {
+        return Err(RpcError::internal("step requires a schedule"));
+    };
+    let mut reward = 0.0f32;
+    let mut per_agent = slot.env.agent_rewards().map(|r| vec![0.0f32; r.len()]);
+    let mut events = Vec::new();
+    let mut events_truncated = false;
+    let mut executed = 0u64;
+    let mut outcome = None;
+    let mut stop_reason = StopReason::TicksExhausted;
+    let mut segment_results = Vec::with_capacity(segments.len());
+    'segments: for segment in segments {
+        let mut segment_reward = 0.0f32;
+        let mut segment_agents = per_agent.as_ref().map(|r| vec![0.0f32; r.len()]);
+        let mut segment_ticks = 0u64;
+        for _ in 0..segment.ticks {
+            let step = slot.env.advance(&segment.action)?;
+            #[cfg(test)]
+            if std::mem::take(&mut slot.panic_after_advance) {
+                panic!("injected batch panic after mutation");
+            }
+            segment_reward += step.reward;
+            if let (Some(sums), Some(rewards)) = (segment_agents.as_mut(), slot.env.agent_rewards())
+            {
+                for (sum, reward) in sums.iter_mut().zip(rewards) {
+                    *sum += *reward;
+                }
+            }
+            for event in slot.env.events() {
+                if events.len() >= max_events {
+                    events_truncated = true;
+                    break;
+                }
+                let mut event = serde_json::to_value(event)
+                    .map_err(|error| RpcError::internal(error.to_string()))?;
+                if let Some(map) = event.as_object_mut() {
+                    map.insert("tick".to_string(), json!(step.tick));
+                }
+                events.push(event);
+            }
+            executed += 1;
+            segment_ticks += 1;
+            let until = until_reason(&slot.env, &request.branch.until, reward + segment_reward);
+            let reason = until.or({
+                if step.terminated {
+                    Some(StopReason::Terminated)
+                } else if step.truncated {
+                    Some(StopReason::Truncated)
+                } else {
+                    None
+                }
+            });
+            outcome = Some(step);
+            if let Some(reason) = reason {
+                stop_reason = reason;
+                break;
+            }
+        }
+        reward += segment_reward;
+        if let (Some(totals), Some(sums)) = (per_agent.as_mut(), segment_agents.as_ref()) {
+            for (total, sum) in totals.iter_mut().zip(sums) {
+                *total += *sum;
+            }
+        }
+        let mut result = json!({"ticks_executed":segment_ticks,"reward":segment_reward});
+        if let (Some(rewards), Some(map)) = (segment_agents, result.as_object_mut()) {
+            map.insert("per_agent".to_string(), json!({"rewards":rewards}));
+        }
+        segment_results.push(result);
+        if stop_reason != StopReason::TicksExhausted {
+            break 'segments;
+        }
+    }
+    let outcome = outcome.ok_or_else(|| RpcError::internal("step produced no outcome"))?;
+    let hash = slot.env.world_hash();
+    let elapsed = started.elapsed().as_micros();
+    slot.steps = slot.steps.saturating_add(executed);
+    slot.micros += elapsed;
+    let mut response = json!({
+        "env_id":request.env_id,"tick":outcome.tick,"ticks_executed":executed,"observation":slot.env.observation(),
+        "reward":reward,"terminated":outcome.terminated,"truncated":outcome.truncated,"stop_reason":stop_reason.as_str(),
+        "world_hash":hash.to_hex(),"events":events,"events_truncated":events_truncated,
+    });
+    if let Some(map) = response.as_object_mut() {
+        if let Some(rewards) = per_agent {
+            map.insert("per_agent".to_string(), json!({"rewards":rewards}));
+        }
+        if request.scheduled {
+            map.insert("segments".to_string(), json!(segment_results));
+        }
+    }
+    Ok((response, elapsed, executed))
+}
+
 /// Runs the stdio server. Returns a process exit code.
 pub fn run_stdio() -> i32 {
     let stdin = std::io::stdin();
@@ -1131,6 +1474,7 @@ fn tools() -> &'static [(&'static str, &'static str)] {
         ("env_reset", "env/reset"),
         ("env_step", "env/step"),
         ("env_step_batch", "env/step_batch"),
+        ("search_rollout", "search/rollout"),
         ("world_query", "world/query"),
         ("world_hash", "world/hash"),
         ("snapshot_create", "snapshot/create"),
@@ -1138,6 +1482,7 @@ fn tools() -> &'static [(&'static str, &'static str)] {
         ("snapshot_fork", "snapshot/fork"),
         ("snapshot_list", "snapshot/list"),
         ("snapshot_delete", "snapshot/delete"),
+        ("snapshot_diff", "snapshot/diff"),
         ("sensor_capture", "sensor/capture"),
         ("env_metrics", "env/metrics"),
     ]
@@ -1161,13 +1506,13 @@ fn tool_definitions() -> Vec<Value> {
     definitions
 }
 
-fn as_object(params: &Value) -> Result<&Map<String, Value>, RpcError> {
+pub(crate) fn as_object(params: &Value) -> Result<&Map<String, Value>, RpcError> {
     params
         .as_object()
         .ok_or_else(|| RpcError::invalid_params("params must be a JSON object"))
 }
 
-fn required_u64(map: &Map<String, Value>, key: &str) -> Result<u64, RpcError> {
+pub(crate) fn required_u64(map: &Map<String, Value>, key: &str) -> Result<u64, RpcError> {
     map.get(key)
         .and_then(Value::as_u64)
         .ok_or_else(|| RpcError::invalid_params(format!("`{key}` must be a non-negative integer")))
@@ -1279,7 +1624,7 @@ fn config_float(
     Ok(Some(number as f32))
 }
 
-fn action_number(value: &Value, index: usize) -> Result<f32, RpcError> {
+pub(crate) fn action_number(value: &Value, index: usize) -> Result<f32, RpcError> {
     value
         .as_f64()
         .map(|number| number as f32)
@@ -2540,6 +2885,8 @@ mod tests {
             ("env_list", "env/list"),
             ("snapshot_list", "snapshot/list"),
             ("snapshot_delete", "snapshot/delete"),
+            ("snapshot_diff", "snapshot/diff"),
+            ("search_rollout", "search/rollout"),
         ] {
             assert!(tools["tools"]
                 .as_array()
@@ -2774,6 +3121,8 @@ mod tests {
             "sensor/capture",
             "env/metrics",
             "unknown/method",
+            "search/rollout",
+            "snapshot/diff",
         ];
         let tick_values = [
             Value::Null,
@@ -3093,5 +3442,1209 @@ mod tests {
         assert_eq!(index, 2_000);
         assert_eq!(counts.escaped, 0);
         assert!(counts.cap_errors > 0, "max_envs=64 must be exercised");
+    }
+}
+
+#[cfg(test)]
+mod p2m3_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    fn rpc_line(server: &mut EngineServer, method: &str, params: Value) -> String {
+        server
+            .handle_line(
+                &json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}).to_string(),
+            )
+            .unwrap()
+    }
+
+    fn rpc(server: &mut EngineServer, method: &str, params: Value) -> Value {
+        serde_json::from_str(&rpc_line(server, method, params)).unwrap()
+    }
+
+    fn ok(server: &mut EngineServer, method: &str, params: Value) -> Value {
+        let response = rpc(server, method, params);
+        assert!(response.get("error").is_none(), "{response}");
+        response["result"].clone()
+    }
+
+    fn create(server: &mut EngineServer, kind: &str, seed: u64, config: Value) -> Value {
+        ok(
+            server,
+            "env/create",
+            json!({"env_type":kind, "seed":seed, "config":config}),
+        )
+    }
+
+    fn scalar_bits(value: &Value) -> u32 {
+        (value.as_f64().unwrap() as f32).to_bits()
+    }
+
+    fn action(dim: usize, index: usize) -> Vec<f32> {
+        (0..dim)
+            .map(|axis| match (axis + index) % 5 {
+                0 => 1.0,
+                1 => -0.5,
+                2 => 0.25,
+                _ => 0.0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rollout_thread_parity() {
+        for kind in ["physics_arena_3d", "multi_agent_forage"] {
+            let mut inline = EngineServer::with_threads(ServerLimits::default(), 1).unwrap();
+            let mut parallel = EngineServer::with_threads(ServerLimits::default(), 8).unwrap();
+            let created = create(&mut inline, kind, 37, json!({}));
+            assert_eq!(created, create(&mut parallel, kind, 37, json!({})));
+            let env_id = created["env_id"].as_u64().unwrap();
+            let dim = created["action_spec"]["dim"].as_u64().unwrap() as usize;
+            let query = ok(
+                &mut inline,
+                "world/query",
+                json!({"env_id":env_id,"component":"agent"}),
+            );
+            let entity = query["entities"][0]["id"].as_u64().unwrap();
+            let branches: Vec<_> = (0..64).map(|index| {
+                let current = action(dim, index);
+                let mut branch = if index % 2 == 0 {
+                    json!({"schedule":[{"action":current,"ticks":20},{"action":action(dim,index+1),"ticks":40}]})
+                } else {
+                    json!({"actions":vec![current;60]})
+                };
+                match index % 8 {
+                    0 => branch["until"] = json!({"any_of":[{"event":"collision"}]}),
+                    1 => branch["until"] = json!({"any_of":[{"distance":{"a":entity,"b":entity,"lte":0}}]}),
+                    2 => branch["until"] = json!({"any_of":[{"reward_sum":{"gte":-1000000}}]}),
+                    3 => branch["until"] = json!({"any_of":[{"tick":32}]}),
+                    _ => {},
+                }
+                branch
+            }).collect();
+            assert_eq!(branches.len(), 64);
+            let params = json!({"env_id":env_id,"branches":branches,"gamma":0.97,
+                "return":["reward_sum","discounted_return","steps","tick","terminated","truncated","stop_reason","final_hash","events","final_obs"]});
+            let first = rpc_line(&mut inline, "search/rollout", params.clone());
+            let second = rpc_line(&mut parallel, "search/rollout", params);
+            assert_eq!(first, second, "thread parity for {kind}");
+            let response: Value = serde_json::from_str(&first).unwrap();
+            assert!(response.get("error").is_none(), "{response}");
+            assert_eq!(response["result"]["results"].as_array().unwrap().len(), 64);
+            assert_eq!(
+                ok(&mut inline, "world/hash", json!({"env_id":env_id})),
+                ok(&mut parallel, "world/hash", json!({"env_id":env_id}))
+            );
+            assert_eq!(ok(&mut inline, "env/list", json!({}))["count"], 1);
+            assert_eq!(ok(&mut parallel, "env/list", json!({}))["count"], 1);
+        }
+    }
+
+    #[test]
+    fn search_rollout_is_atomic() {
+        let mut server = EngineServer::with_threads(ServerLimits::default(), 8).unwrap();
+        let created = create(&mut server, "physics_arena_3d", 11, json!({}));
+        let env_id = created["env_id"].as_u64().unwrap();
+        let _ = ok(&mut server, "snapshot/create", json!({"env_id":env_id}));
+        let hash_before = ok(&mut server, "world/hash", json!({"env_id":env_id}));
+        let envs_before = ok(&mut server, "env/list", json!({}));
+        let snapshots_before = ok(&mut server, "snapshot/list", json!({}));
+        let mut branches = vec![json!({"schedule":[{"action":[1,0,0],"ticks":60}]}); 8];
+        branches[5] = json!({"schedule":[{"action":[1,0],"ticks":60}]});
+        let result = rpc(
+            &mut server,
+            "search/rollout",
+            json!({"env_id":env_id,"branches":branches,"keep":[0]}),
+        );
+        assert_eq!(result["error"]["code"], -32602);
+        assert!(result["error"].to_string().contains('5'), "{result}");
+        assert_eq!(
+            ok(&mut server, "world/hash", json!({"env_id":env_id})),
+            hash_before
+        );
+        assert_eq!(
+            server.envs[&env_id].env.observation(),
+            created["observation"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(ok(&mut server, "env/list", json!({})), envs_before);
+        assert_eq!(
+            ok(&mut server, "snapshot/list", json!({})),
+            snapshots_before
+        );
+    }
+
+    #[test]
+    fn until_collision_stops_at_first_contact() {
+        let mut collisions = 0;
+        for seed in 1..=20 {
+            let mut server = EngineServer::with_threads(ServerLimits::default(), 1).unwrap();
+            let config = json!({"arena_half_extent":4,"num_static_obstacles":0,"num_dynamic_obstacles":0,"max_episode_ticks":1200,"goal_radius":0.001});
+            let a = create(&mut server, "physics_arena_3d", seed, config.clone())["env_id"]
+                .as_u64()
+                .unwrap();
+            let b = create(&mut server, "physics_arena_3d", seed, config)["env_id"]
+                .as_u64()
+                .unwrap();
+            let mut first = None;
+            for _ in 0..1000 {
+                let step = ok(
+                    &mut server,
+                    "env/step",
+                    json!({"env_id":a,"action":[1,0,0],"ticks":1}),
+                );
+                if step["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event["type"] == "collision")
+                {
+                    first = Some(step);
+                    break;
+                }
+                assert_ne!(
+                    step["terminated"], true,
+                    "seed {seed} ended before collision"
+                );
+                assert_ne!(
+                    step["truncated"], true,
+                    "seed {seed} truncated before collision"
+                );
+            }
+            let first = first.unwrap_or_else(|| panic!("seed {seed} produced no collision"));
+            collisions += 1;
+            let stopped = ok(
+                &mut server,
+                "env/step",
+                json!({"env_id":b,"action":[1,0,0],"ticks":1000,"until":{"any_of":[{"event":"collision"}]}}),
+            );
+            assert_eq!(stopped["tick"], first["tick"], "seed {seed}");
+            assert_eq!(stopped["world_hash"], first["world_hash"], "seed {seed}");
+            assert_eq!(stopped["stop_reason"], "until_event");
+            let events = stopped["events"].as_array().unwrap();
+            assert!(events
+                .iter()
+                .any(|event| event["type"] == "collision" && event["tick"] == stopped["tick"]));
+            assert!(events
+                .iter()
+                .filter(|event| event["type"] == "collision")
+                .all(|event| event["tick"] == stopped["tick"]));
+        }
+        assert_eq!(collisions, 20, "every seed must actually collide");
+    }
+
+    #[test]
+    fn schedule_matches_sequential_calls() {
+        for kind in ["physics_arena_3d", "multi_agent_forage"] {
+            let mut server = EngineServer::with_threads(ServerLimits::default(), 8).unwrap();
+            let a = create(&mut server, kind, 53, json!({}));
+            let b = create(&mut server, kind, 53, json!({}));
+            let id_a = a["env_id"].as_u64().unwrap();
+            let id_b = b["env_id"].as_u64().unwrap();
+            let dim = a["action_spec"]["dim"].as_u64().unwrap() as usize;
+            let schedule: Vec<_> = [7u64, 11, 13, 17, 19]
+                .into_iter()
+                .enumerate()
+                .map(|(index, ticks)| json!({"action":action(dim,index),"ticks":ticks}))
+                .collect();
+            let mut sum = 0.0f32;
+            let mut agent_sums: Option<Vec<f32>> = None;
+            let mut events = Vec::new();
+            let mut segment_rewards = Vec::new();
+            let mut last = Value::Null;
+            for segment in &schedule {
+                let mut params = segment.clone();
+                params["env_id"] = json!(id_a);
+                let step = ok(&mut server, "env/step", params);
+                sum += step["reward"].as_f64().unwrap() as f32;
+                if let Some(rewards) = step["per_agent"]["rewards"].as_array() {
+                    let sums = agent_sums.get_or_insert_with(|| vec![0.0; rewards.len()]);
+                    for (sum, reward) in sums.iter_mut().zip(rewards) {
+                        *sum += reward.as_f64().unwrap() as f32;
+                    }
+                }
+                events.extend(step["events"].as_array().unwrap().iter().cloned());
+                segment_rewards.push(scalar_bits(&step["reward"]));
+                last = step;
+            }
+            let scheduled = ok(
+                &mut server,
+                "env/step",
+                json!({"env_id":id_b,"schedule":schedule}),
+            );
+            assert_eq!(scalar_bits(&scheduled["reward"]), sum.to_bits(), "{kind}");
+            assert_eq!(scheduled["events"], json!(events), "{kind}");
+            for key in [
+                "tick",
+                "observation",
+                "world_hash",
+                "terminated",
+                "truncated",
+            ] {
+                assert_eq!(scheduled[key], last[key], "{kind} {key}");
+            }
+            assert_eq!(scheduled["stop_reason"], "ticks_exhausted");
+            let segments = scheduled["segments"].as_array().unwrap();
+            assert_eq!(segments.len(), 5);
+            for ((segment, ticks), bits) in segments
+                .iter()
+                .zip([7u64, 11, 13, 17, 19])
+                .zip(segment_rewards)
+            {
+                assert_eq!(segment["ticks_executed"], ticks);
+                assert_eq!(scalar_bits(&segment["reward"]), bits);
+            }
+            if let Some(expected) = agent_sums {
+                let actual: Vec<_> = scheduled["per_agent"]["rewards"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(scalar_bits)
+                    .collect();
+                assert_eq!(
+                    actual,
+                    expected.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_diff_reports_agent_motion() {
+        let mut server = EngineServer::new();
+        let env_id = create(
+            &mut server,
+            "physics_arena_3d",
+            17,
+            json!({"num_static_obstacles":0,"num_dynamic_obstacles":0}),
+        )["env_id"]
+            .as_u64()
+            .unwrap();
+        let before = ok(&mut server, "world/query", json!({"env_id":env_id}));
+        let entities = before["entities"].as_array().unwrap();
+        let agent = entities
+            .iter()
+            .find(|entity| entity["role"] == "agent")
+            .unwrap();
+        let agent_id = agent["id"].as_u64().unwrap();
+        let static_ids: Vec<_> = entities
+            .iter()
+            .filter(|entity| entity["role"] == "obstacle" && entity["flags"]["dynamic"] == 0.0)
+            .map(|entity| entity["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(static_ids.len(), 5, "floor and four walls");
+        let a = ok(&mut server, "snapshot/create", json!({"env_id":env_id}))["snapshot_id"]
+            .as_u64()
+            .unwrap();
+        let _ = ok(
+            &mut server,
+            "env/step",
+            json!({"env_id":env_id,"action":[1,0.5,0],"ticks":45}),
+        );
+        let after = ok(
+            &mut server,
+            "world/query",
+            json!({"env_id":env_id,"entity_id":agent_id}),
+        );
+        let b = ok(&mut server, "snapshot/create", json!({"env_id":env_id}))["snapshot_id"]
+            .as_u64()
+            .unwrap();
+        let diff = ok(
+            &mut server,
+            "snapshot/diff",
+            json!({"snapshot_a":a,"snapshot_b":b}),
+        );
+        assert_eq!(diff["tick_a"], 0);
+        assert_eq!(diff["tick_b"], 45);
+        assert_eq!(diff["hash_equal"], false);
+        let moved = diff["moved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entity| entity["entity_id"] == agent_id)
+            .unwrap();
+        for axis in 0..3 {
+            let expected = (after["entities"][0]["position"][axis].as_f64().unwrap() as f32)
+                - (agent["position"][axis].as_f64().unwrap() as f32);
+            let actual = moved["delta"][axis].as_f64().unwrap() as f32;
+            assert!(
+                (actual - expected).abs() <= 1e-6,
+                "axis {axis}: {actual} vs {expected}"
+            );
+        }
+        for list in ["moved", "spawned", "despawned", "velocity_changed"] {
+            let entries = diff[list].as_array().unwrap();
+            let ids: Vec<_> = entries
+                .iter()
+                .map(|entry| entry["entity_id"].as_u64().unwrap())
+                .collect();
+            assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(
+                ids.iter().all(|id| !static_ids.contains(id)),
+                "static entity in {list}: {ids:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_diff_reports_entities_without_rigid_bodies() {
+        fn bits(value: &Value) -> Option<Vec<u64>> {
+            value.as_array().map(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_f64().unwrap().to_bits())
+                    .collect()
+            })
+        }
+        fn ids(list: &Value) -> Vec<u64> {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["entity_id"].as_u64().unwrap())
+                .collect()
+        }
+        fn query_ids(query: &Value) -> Vec<u64> {
+            query["entities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entity| entity["id"].as_u64().unwrap())
+                .collect()
+        }
+
+        for kind in ["physics_arena_3d", "multi_agent_forage"] {
+            let mut server = EngineServer::new();
+            let env_id = create(&mut server, kind, 3, json!({}))["env_id"]
+                .as_u64()
+                .unwrap();
+            let before = ok(&mut server, "world/query", json!({"env_id":env_id}));
+            let a = ok(&mut server, "snapshot/create", json!({"env_id":env_id}))["snapshot_id"]
+                .as_u64()
+                .unwrap();
+            let _ = ok(&mut server, "env/reset", json!({"env_id":env_id,"seed":4}));
+            let after = ok(&mut server, "world/query", json!({"env_id":env_id}));
+            let b = ok(&mut server, "snapshot/create", json!({"env_id":env_id}))["snapshot_id"]
+                .as_u64()
+                .unwrap();
+            let diff = ok(
+                &mut server,
+                "snapshot/diff",
+                json!({"snapshot_a":a,"snapshot_b":b}),
+            );
+            let (moved, velocity_changed) = (ids(&diff["moved"]), ids(&diff["velocity_changed"]));
+            let (before_ids, after_ids) = (query_ids(&before), query_ids(&after));
+            assert_eq!(
+                ids(&diff["spawned"]),
+                after_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !before_ids.contains(id))
+                    .collect::<Vec<_>>(),
+                "{kind} spawned"
+            );
+            assert_eq!(
+                ids(&diff["despawned"]),
+                before_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !after_ids.contains(id))
+                    .collect::<Vec<_>>(),
+                "{kind} despawned"
+            );
+            let mut pose_less = 0;
+            for entity in before["entities"].as_array().unwrap() {
+                let id = entity["id"].as_u64().unwrap();
+                let Some(other) = after["entities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|candidate| candidate["id"] == entity["id"])
+                else {
+                    continue;
+                };
+                let pose_changed = bits(&entity["position"]) != bits(&other["position"])
+                    || bits(&entity["rotation"]) != bits(&other["rotation"]);
+                let velocity_differs = bits(&entity["linvel"]) != bits(&other["linvel"]);
+                let context = format!("{kind} entity {id} role {}", entity["role"]);
+                assert_eq!(moved.contains(&id), pose_changed, "{context} moved");
+                assert_eq!(
+                    velocity_changed.contains(&id),
+                    velocity_differs,
+                    "{context} velocity_changed"
+                );
+                if entity["rotation"].is_null() && entity["linvel"].is_null() {
+                    pose_less += 1;
+                    assert!(!velocity_changed.contains(&id), "{context}");
+                }
+                if entity["role"] == "goal" {
+                    assert!(
+                        pose_changed,
+                        "{context}: reset seed 4 must relocate the goal"
+                    );
+                    let entry = diff["moved"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|entry| entry["entity_id"] == entity["id"])
+                        .unwrap();
+                    assert!(entry["from"]["rotation"].is_null(), "{context}");
+                    assert!(entry["from"]["linvel"].is_null(), "{context}");
+                    for axis in 0..3 {
+                        let expected = other["position"][axis].as_f64().unwrap() as f32
+                            - entity["position"][axis].as_f64().unwrap() as f32;
+                        let actual = entry["delta"][axis].as_f64().unwrap() as f32;
+                        assert!(
+                            (actual - expected).abs() <= 1e-6,
+                            "{context} axis {axis}: {actual} vs {expected}"
+                        );
+                    }
+                }
+            }
+            assert!(pose_less > 0, "{kind} must contain entities without a body");
+        }
+    }
+
+    #[test]
+    fn step_batch_thread_parity() {
+        let mut inline = EngineServer::with_threads(ServerLimits::default(), 1).unwrap();
+        let mut parallel = EngineServer::with_threads(ServerLimits::default(), 8).unwrap();
+        let mut batch = Vec::new();
+        for index in 0..16 {
+            let kind = if index % 2 == 0 {
+                "physics_arena_3d"
+            } else {
+                "multi_agent_forage"
+            };
+            let a = create(&mut inline, kind, index + 1, json!({}));
+            assert_eq!(a, create(&mut parallel, kind, index + 1, json!({})));
+            let dim = a["action_spec"]["dim"].as_u64().unwrap() as usize;
+            batch
+                .push(json!({"env_id":a["env_id"],"action":action(dim,index as usize),"ticks":50}));
+        }
+        batch.reverse();
+        let first = rpc_line(&mut inline, "env/step_batch", json!({"batch":batch}));
+        let second = rpc_line(&mut parallel, "env/step_batch", json!({"batch":batch}));
+        assert_eq!(first, second);
+        let response: Value = serde_json::from_str(&first).unwrap();
+        assert!(response.get("error").is_none(), "{response}");
+        let results = response["result"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 16);
+        for (result, request) in results.iter().zip(batch) {
+            assert_eq!(result["env_id"], request["env_id"]);
+        }
+    }
+
+    #[test]
+    fn rollout_keep_budget_and_capacity_are_atomic() {
+        let limits = ServerLimits {
+            snapshot_byte_budget: 0,
+            ..ServerLimits::default()
+        };
+        let mut server = EngineServer::with_threads(limits, 8).unwrap();
+        let env_id = create(&mut server, "physics_arena_3d", 3, json!({}))["env_id"]
+            .as_u64()
+            .unwrap();
+        let before = ok(&mut server, "world/hash", json!({"env_id":env_id}));
+        let branches = vec![json!({"schedule":[{"action":[1,0,0],"ticks":2}]}); 2];
+        let result = rpc(
+            &mut server,
+            "search/rollout",
+            json!({"env_id":env_id,"branches":branches,"return":[],"keep":[0,1]}),
+        );
+        assert_eq!(result["error"]["code"], -32004);
+        assert_eq!(ok(&mut server, "snapshot/list", json!({}))["count"], 0);
+        assert_eq!(
+            ok(&mut server, "world/hash", json!({"env_id":env_id})),
+            before
+        );
+        assert_eq!(ok(&mut server, "env/list", json!({}))["count"], 1);
+
+        let mut server = EngineServer::with_threads(ServerLimits::default(), 8).unwrap();
+        let env_id = create(&mut server, "physics_arena_3d", 3, json!({}))["env_id"]
+            .as_u64()
+            .unwrap();
+        let mut root = 0;
+        for index in 0..63 {
+            let created = ok(&mut server, "snapshot/create", json!({"env_id":env_id}));
+            if index == 0 {
+                root = created["snapshot_id"].as_u64().unwrap();
+            }
+        }
+        let before = ok(&mut server, "snapshot/list", json!({}));
+        let result = rpc(
+            &mut server,
+            "search/rollout",
+            json!({"snapshot_id":root,"branches":branches,"return":[],"keep":[0,1]}),
+        );
+        assert_eq!(result["error"]["code"], -32004);
+        assert_eq!(
+            ok(&mut server, "snapshot/list", json!({})),
+            before,
+            "neither insertion nor eviction is allowed"
+        );
+        let kept = ok(
+            &mut server,
+            "search/rollout",
+            json!({"snapshot_id":root,"branches":branches,"return":[],"keep":[1]}),
+        );
+        assert_eq!(kept["kept"].as_array().unwrap().len(), 1);
+        assert_eq!(kept["kept"][0]["branch"], 1);
+        assert_eq!(kept["kept"][0]["tick"], 2);
+        assert!(kept["kept"][0]["world_hash"].as_str().is_some());
+        assert_eq!(
+            kept["results"],
+            json!([{}, {}]),
+            "hashes needed for keep are not returned implicitly"
+        );
+        let listed = ok(&mut server, "snapshot/list", json!({}));
+        assert_eq!(listed["count"], 64);
+        assert!(listed["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|snapshot| snapshot["env_id"] == env_id));
+        assert_eq!(ok(&mut server, "env/list", json!({}))["count"], 1);
+        assert_eq!(
+            ok(&mut server, "world/hash", json!({"env_id":env_id}))["tick"],
+            0
+        );
+    }
+
+    #[test]
+    fn rollout_done_roots_and_unknown_keys_are_rejected() {
+        let mut server = EngineServer::with_threads(ServerLimits::default(), 8).unwrap();
+        let env_id = create(
+            &mut server,
+            "physics_arena_3d",
+            5,
+            json!({"max_episode_ticks":1}),
+        )["env_id"]
+            .as_u64()
+            .unwrap();
+        let _ = ok(
+            &mut server,
+            "env/step",
+            json!({"env_id":env_id,"action":[0,0,0]}),
+        );
+        let snapshot_id = ok(&mut server, "snapshot/create", json!({"env_id":env_id}))
+            ["snapshot_id"]
+            .as_u64()
+            .unwrap();
+        let branch = json!({"schedule":[{"action":[0,0,0],"ticks":1}]});
+        for root in [json!({"env_id":env_id}), json!({"snapshot_id":snapshot_id})] {
+            let mut params = root;
+            params["branches"] = json!([branch]);
+            assert_eq!(
+                rpc(&mut server, "search/rollout", params)["error"]["code"],
+                -32005
+            );
+        }
+        let env_id = create(&mut server, "physics_arena_3d", 5, json!({}))["env_id"]
+            .as_u64()
+            .unwrap();
+        let before = ok(&mut server, "world/hash", json!({"env_id":env_id}));
+        for params in [
+            json!({"env_id":env_id,"branches":[branch],"surprise":true}),
+            json!({"env_id":env_id,"branches":[{"schedule":[{"action":[0,0,0],"ticks":1}],"surprise":true}]}),
+            json!({"env_id":env_id,"branches":[{"schedule":[{"action":[0,0,0],"ticks":1,"surprise":true}]}]}),
+            json!({"env_id":env_id,"branches":[{"schedule":[{"action":[0,0,0],"ticks":1}],"until":{"any_of":[{"tick":1,"surprise":true}]}}]}),
+            json!({"env_id":env_id,"branches":[branch],"keep":[0,0]}),
+            json!({"env_id":env_id,"branches":[branch],"return":["surprise"]}),
+            json!({"env_id":env_id,"branches":[branch],"gamma":1.1}),
+            json!({"env_id":env_id,"branches":[branch],"gamma":null}),
+        ] {
+            let response = rpc(&mut server, "search/rollout", params);
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+            assert_eq!(
+                ok(&mut server, "world/hash", json!({"env_id":env_id})),
+                before
+            );
+        }
+        assert_eq!(
+            rpc(
+                &mut server,
+                "search/rollout",
+                json!({"env_id":env_id,"branches":vec![branch;4097]})
+            )["error"]["code"],
+            -32004
+        );
+        assert_eq!(
+            rpc(
+                &mut server,
+                "search/rollout",
+                json!({"env_id":env_id,"branches":[{"schedule":[{"action":[0,0,0],"ticks":100001}]}]})
+            )["error"]["code"],
+            -32004
+        );
+        assert_eq!(
+            ok(&mut server, "world/hash", json!({"env_id":env_id})),
+            before
+        );
+    }
+
+    #[test]
+    fn parallel_panics_leave_server_usable() {
+        let mut server = EngineServer::with_threads(ServerLimits::default(), 8).unwrap();
+        let a = create(&mut server, "physics_arena_3d", 7, json!({}))["env_id"]
+            .as_u64()
+            .unwrap();
+        let b = create(&mut server, "physics_arena_3d", 9, json!({}))["env_id"]
+            .as_u64()
+            .unwrap();
+        let before = ok(&mut server, "world/hash", json!({"env_id":a}));
+        server.panic_in_rollout = true;
+        let params = json!({"env_id":a,"branches":[{"schedule":[{"action":[1,0,0],"ticks":3}]}]});
+        let response = rpc(&mut server, "search/rollout", params.clone());
+        assert_eq!(response["error"]["code"], -32603);
+        assert_eq!(response["error"]["data"]["env_dropped"], Value::Null);
+        assert_eq!(ok(&mut server, "world/hash", json!({"env_id":a})), before);
+        assert_eq!(ok(&mut server, "env/list", json!({}))["count"], 2);
+        assert_eq!(
+            ok(&mut server, "search/rollout", params)["results"][0]["steps"],
+            3
+        );
+
+        server.envs.get_mut(&a).unwrap().panic_after_advance = true;
+        let response = rpc(
+            &mut server,
+            "env/step_batch",
+            json!({"batch":[
+                {"env_id":a,"action":[1,0,0],"ticks":3},
+                {"env_id":b,"action":[0,1,0],"ticks":3}
+            ]}),
+        );
+        assert_eq!(response["error"]["code"], -32603);
+        assert_eq!(response["error"]["data"]["env_dropped"], a);
+        assert_eq!(
+            rpc(&mut server, "world/hash", json!({"env_id":a}))["error"]["code"],
+            -32002
+        );
+        assert_eq!(
+            ok(&mut server, "world/hash", json!({"env_id":b}))["tick"],
+            3
+        );
+        assert_eq!(ok(&mut server, "env/list", json!({}))["count"], 1);
+        let recovered = ok(
+            &mut server,
+            "env/step_batch",
+            json!({"batch":[{"env_id":b,"action":[0,0,0],"ticks":2}]}),
+        );
+        assert_eq!(recovered["results"][0]["tick"], 5);
+    }
+
+    #[test]
+    fn schedule_event_cap_is_request_wide() {
+        let limits = ServerLimits {
+            max_events: 1,
+            ..ServerLimits::default()
+        };
+        let mut server = EngineServer::with_threads(limits, 1).unwrap();
+        let config = json!({"max_episode_ticks":120,"goal_radius":0.001,"num_static_obstacles":0,"num_dynamic_obstacles":0});
+        let a = create(&mut server, "physics_arena_3d", 4, config.clone())["env_id"]
+            .as_u64()
+            .unwrap();
+        let b = create(&mut server, "physics_arena_3d", 4, config)["env_id"]
+            .as_u64()
+            .unwrap();
+        let segment = json!({"action":[1.0,0.3,0.2],"ticks":60});
+        let first = ok(
+            &mut server,
+            "env/step",
+            json!({"env_id":a,"action":segment["action"],"ticks":60}),
+        );
+        let second = ok(
+            &mut server,
+            "env/step",
+            json!({"env_id":a,"action":segment["action"],"ticks":60}),
+        );
+        let mut separate_events = first["events"].as_array().unwrap().clone();
+        separate_events.extend(second["events"].as_array().unwrap().iter().cloned());
+        assert!(
+            separate_events.len() > 1,
+            "separate request caps must permit more than one event: {separate_events:?}"
+        );
+        let scheduled = ok(
+            &mut server,
+            "env/step",
+            json!({"env_id":b,"schedule":[segment,segment]}),
+        );
+        assert_eq!(scheduled["events"], json!(&separate_events[..1]));
+        assert_eq!(scheduled["events"].as_array().unwrap().len(), 1);
+        assert_eq!(scheduled["events_truncated"], true);
+        assert_eq!(scheduled["world_hash"], second["world_hash"]);
+        assert_eq!(scheduled["tick"], 120);
+    }
+
+    fn role_entity(server: &mut EngineServer, env_id: u64, role: &str) -> u64 {
+        ok(
+            server,
+            "world/query",
+            json!({"env_id":env_id,"component":role}),
+        )["entities"][0]["id"]
+            .as_u64()
+            .unwrap()
+    }
+
+    fn position_of(server: &mut EngineServer, env_id: u64, entity: u64) -> [f32; 3] {
+        let query = ok(
+            server,
+            "world/query",
+            json!({"env_id":env_id,"entity_id":entity}),
+        );
+        let position = &query["entities"][0]["position"];
+        std::array::from_fn(|axis| position[axis].as_f64().unwrap() as f32)
+    }
+
+    fn squared_distance(a: [f32; 3], b: [f32; 3]) -> f64 {
+        (0..3).fold(0.0, |sum, axis| {
+            let delta = f64::from(b[axis]) - f64::from(a[axis]);
+            sum + delta * delta
+        })
+    }
+
+    #[test]
+    fn distance_until_reads_positions_of_entities_without_bodies() {
+        for (kind, role) in [
+            ("physics_arena_3d", "goal"),
+            ("multi_agent_forage", "drop_site"),
+        ] {
+            let mut server = EngineServer::with_threads(ServerLimits::default(), 4).unwrap();
+            let created = create(&mut server, kind, 3, json!({}));
+            let env_id = created["env_id"].as_u64().unwrap();
+            let dim = created["action_spec"]["dim"].as_u64().unwrap() as usize;
+            let agent = role_entity(&mut server, env_id, "agent");
+            let marker = role_entity(&mut server, env_id, role);
+            let marker_position = position_of(&mut server, env_id, marker);
+            let raw = engine_core::EntityId::from_raw(marker).unwrap();
+            assert!(
+                server.envs[&env_id]
+                    .env
+                    .physics()
+                    .translation(raw)
+                    .is_none(),
+                "{kind}: the {role} must have no rigid body"
+            );
+            // Both slots negative drives the agent steadily toward the marker.
+            let mut action = vec![0.0f32; dim];
+            action[0] = -1.0;
+            action[1] = -1.0;
+
+            // The expected stop comes from a twin stepped one tick at a time and
+            // measured through `world/query`, a source independent of the grammar.
+            let twin = create(&mut server, kind, 3, json!({}))["env_id"]
+                .as_u64()
+                .unwrap();
+            let distances: Vec<f64> = (0..30)
+                .map(|_| {
+                    ok(
+                        &mut server,
+                        "env/step",
+                        json!({"env_id":twin,"action":action,"ticks":1}),
+                    );
+                    squared_distance(
+                        position_of(&mut server, twin, agent),
+                        position_of(&mut server, twin, marker),
+                    )
+                })
+                .collect();
+            let nearest = distances[..20].iter().copied().fold(f64::MAX, f64::min);
+            let mut lte = nearest.sqrt() as f32;
+            while f64::from(lte) * f64::from(lte) < nearest {
+                lte = f32::from_bits(lte.to_bits() + 1);
+            }
+            let limit = f64::from(lte) * f64::from(lte);
+            let expected_steps = distances.iter().position(|d| *d <= limit).unwrap() as u64 + 1;
+            assert!(
+                (2..=20).contains(&expected_steps),
+                "{kind}: the stop must fall mid-run, got {expected_steps}"
+            );
+
+            let mut offset = marker_position;
+            offset[0] += 3.0;
+            let until = |distance: Value| json!({"any_of":[{"distance":distance}]});
+            let lte = f64::from(lte);
+            let schedule = json!([{"action":action,"ticks":30}]);
+            let branches = json!([
+                {"schedule":schedule,"until":until(json!({"a":agent,"b":marker,"lte":lte}))},
+                {"schedule":schedule,"until":until(json!({"a":marker,"b":agent,"lte":lte}))},
+                {"schedule":schedule,"until":until(json!({"a":marker,"b":marker_position,"lte":0}))},
+                {"schedule":schedule,"until":until(json!({"a":marker,"b":offset,"lte":2.9}))},
+                {"schedule":schedule,"until":until(json!({"a":marker,"b":offset,"lte":3.1}))},
+            ]);
+            let before = ok(&mut server, "world/hash", json!({"env_id":env_id}));
+            let results = ok(
+                &mut server,
+                "search/rollout",
+                json!({"env_id":env_id,"branches":branches,
+                    "return":["steps","tick","stop_reason","final_hash"]}),
+            );
+            let results = results["results"].as_array().unwrap();
+            for index in [0, 1] {
+                assert_eq!(results[index]["steps"], expected_steps, "{kind} {index}");
+                assert_eq!(results[index]["stop_reason"], "until_distance");
+            }
+            for index in [2, 4] {
+                assert_eq!(results[index]["steps"], 1, "{kind} {index}");
+                assert_eq!(results[index]["stop_reason"], "until_distance");
+            }
+            assert_eq!(results[3]["steps"], 30, "{kind}");
+            assert_eq!(results[3]["stop_reason"], "ticks_exhausted");
+            assert_eq!(
+                ok(&mut server, "world/hash", json!({"env_id":env_id})),
+                before
+            );
+
+            // env/step takes the same grammar and lands on the same state.
+            let stepped = create(&mut server, kind, 3, json!({}))["env_id"]
+                .as_u64()
+                .unwrap();
+            let step = ok(
+                &mut server,
+                "env/step",
+                json!({"env_id":stepped,"action":action,"ticks":30,
+                    "until":until(json!({"a":agent,"b":marker,"lte":lte}))}),
+            );
+            assert_eq!(step["stop_reason"], "until_distance", "{kind}");
+            assert_eq!(step["tick"], results[0]["tick"], "{kind}");
+            assert_eq!(step["world_hash"], results[0]["final_hash"], "{kind}");
+            let step = ok(
+                &mut server,
+                "env/step",
+                json!({"env_id":stepped,"action":action,"ticks":30,
+                    "until":until(json!({"a":marker,"b":[0,0,0],"lte":1000000}))}),
+            );
+            assert_eq!(step["stop_reason"], "until_distance", "{kind}");
+            assert_eq!(step["tick"], expected_steps + 1, "{kind}");
+        }
+    }
+
+    #[test]
+    fn distance_until_names_entities_that_have_no_position() {
+        let mut server = EngineServer::with_threads(ServerLimits::default(), 2).unwrap();
+        let created = create(&mut server, "multi_agent_forage", 3, json!({}));
+        let env_id = created["env_id"].as_u64().unwrap();
+        let dim = created["action_spec"]["dim"].as_u64().unwrap() as usize;
+        let agent = role_entity(&mut server, env_id, "agent");
+        let score = role_entity(&mut server, env_id, "team_score");
+        for (a, b, text) in [
+            (score, agent, "entity a"),
+            (agent, score, "entity b"),
+            (agent, 9_999_999, "entity b"),
+        ] {
+            let until = json!({"any_of":[{"distance":{"a":a,"b":b,"lte":1}}]});
+            let response = rpc(
+                &mut server,
+                "search/rollout",
+                json!({"env_id":env_id,"branches":[{"schedule":[{"action":vec![0.0f32; dim],"ticks":1}],"until":until}]}),
+            );
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+            let message = response["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains(text) && message.contains("no position"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn rollout_marker_distance_thread_parity() {
+        for (kind, role) in [
+            ("physics_arena_3d", "goal"),
+            ("multi_agent_forage", "drop_site"),
+        ] {
+            let mut inline = EngineServer::with_threads(ServerLimits::default(), 1).unwrap();
+            let mut parallel = EngineServer::with_threads(ServerLimits::default(), 8).unwrap();
+            let created = create(&mut inline, kind, 3, json!({}));
+            assert_eq!(created, create(&mut parallel, kind, 3, json!({})));
+            let env_id = created["env_id"].as_u64().unwrap();
+            let dim = created["action_spec"]["dim"].as_u64().unwrap() as usize;
+            let agent = role_entity(&mut inline, env_id, "agent");
+            let marker = role_entity(&mut inline, env_id, role);
+            let branches: Vec<_> = (0..32)
+                .map(|index| {
+                    let current = action(dim, index);
+                    let (a, b) = if index % 2 == 0 {
+                        (agent, marker)
+                    } else {
+                        (marker, agent)
+                    };
+                    let mut branch = if index % 4 < 2 {
+                        json!({"schedule":[{"action":current,"ticks":25},{"action":action(dim,index+1),"ticks":25}]})
+                    } else {
+                        json!({"actions":vec![current;50]})
+                    };
+                    let lte = 0.5 + (index % 8) as f64 * 2.0;
+                    branch["until"] = json!({"any_of":[{"distance":{"a":a,"b":b,"lte":lte}}]});
+                    branch
+                })
+                .collect();
+            let params = json!({"env_id":env_id,"branches":branches,"gamma":0.97,
+                "return":["reward_sum","discounted_return","steps","tick","terminated","truncated","stop_reason","final_hash","events","final_obs"]});
+            let first = rpc_line(&mut inline, "search/rollout", params.clone());
+            let second = rpc_line(&mut parallel, "search/rollout", params);
+            assert_eq!(first, second, "thread parity for {kind}");
+            let response: Value = serde_json::from_str(&first).unwrap();
+            assert!(response.get("error").is_none(), "{response}");
+            let results = response["result"]["results"].as_array().unwrap();
+            let stopped = results
+                .iter()
+                .filter(|result| result["stop_reason"] == "until_distance")
+                .count();
+            assert!(
+                (1..32).contains(&stopped),
+                "{kind}: {stopped} of 32 branches stopped on distance, the case must mix both outcomes"
+            );
+        }
+    }
+
+    #[test]
+    fn rollout_rejects_repeated_and_oversized_return_lists_before_stepping() {
+        let mut server = EngineServer::with_threads(ServerLimits::default(), 8).unwrap();
+        let env_id = create(&mut server, "physics_arena_3d", 11, json!({}))["env_id"]
+            .as_u64()
+            .unwrap();
+        let hash = ok(&mut server, "world/hash", json!({"env_id":env_id}));
+        let branches = json!([{"schedule":[{"action":[1,0,0],"ticks":3}]}]);
+        let every_field = [
+            "reward_sum",
+            "discounted_return",
+            "steps",
+            "tick",
+            "terminated",
+            "truncated",
+            "stop_reason",
+            "final_hash",
+            "events",
+            "final_obs",
+        ];
+        let mut eleven = every_field.to_vec();
+        eleven.push("tick");
+        let oversized: Vec<&str> = std::iter::repeat_n("tick", 20_000).collect();
+        for (list, text) in [
+            (json!(["tick", "tick"]), "duplicate return field `tick`"),
+            (
+                json!(["steps", "tick", "steps"]),
+                "duplicate return field `steps`",
+            ),
+            (json!(eleven), "at most 10"),
+            (json!(oversized), "at most 10"),
+        ] {
+            server.panic_in_rollout = true;
+            let response = rpc(
+                &mut server,
+                "search/rollout",
+                json!({"env_id":env_id,"branches":branches,"return":list}),
+            );
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(text),
+                "{response}"
+            );
+            assert!(
+                server.panic_in_rollout,
+                "validation must fail before the rollout starts"
+            );
+            assert_eq!(
+                ok(&mut server, "world/hash", json!({"env_id":env_id})),
+                hash
+            );
+        }
+        server.panic_in_rollout = false;
+        let all = ok(
+            &mut server,
+            "search/rollout",
+            json!({"env_id":env_id,"branches":branches,"return":every_field}),
+        );
+        let result = all["results"][0].as_object().unwrap();
+        assert!(every_field.iter().all(|field| result.contains_key(*field)));
+        // `events` brings its `events_truncated` flag along.
+        assert_eq!(result.len(), every_field.len() + 1);
+        assert!(result.contains_key("events_truncated"));
+        let unknown = rpc(
+            &mut server,
+            "search/rollout",
+            json!({"env_id":env_id,"branches":branches,"return":["tick","speed"]}),
+        );
+        assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
+    }
+
+    #[test]
+    fn until_lists_are_capped_before_stepping() {
+        let limit = engine_vec::MAX_UNTIL_CONDITIONS;
+        assert_eq!(limit, 64);
+        let mut server = EngineServer::with_threads(ServerLimits::default(), 8).unwrap();
+        let config = json!({"max_episode_ticks":100_000});
+        let env_id = create(&mut server, "physics_arena_3d", 3, config)["env_id"]
+            .as_u64()
+            .unwrap();
+        let other = create(&mut server, "physics_arena_3d", 4, json!({}))["env_id"]
+            .as_u64()
+            .unwrap();
+        let find = |server: &mut EngineServer, component: &str| {
+            ok(
+                server,
+                "world/query",
+                json!({"env_id":env_id,"component":component}),
+            )["entities"][0]["id"]
+                .as_u64()
+                .unwrap()
+        };
+        let agent = find(&mut server, "agent");
+        let goal = find(&mut server, "goal");
+        let until = |count: usize| json!({"any_of":vec![json!({"distance":{"a":agent,"b":goal,"lte":0}}); count]});
+        let hash = ok(&mut server, "world/hash", json!({"env_id":env_id}));
+        let other_hash = ok(&mut server, "world/hash", json!({"env_id":other}));
+        let rejected = |response: &Value, count: usize| {
+            assert_eq!(response["error"]["code"], -32602, "{count}: {response}");
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("at most 64"),
+                "{response}"
+            );
+        };
+
+        // The reviewed worst case: 4,096 distance conditions on a full-budget
+        // step must be refused with the environment untouched.
+        for count in [limit + 1, 4096] {
+            let response = rpc(
+                &mut server,
+                "env/step",
+                json!({"env_id":env_id,"action":[0,0,0],"ticks":100_000,"until":until(count)}),
+            );
+            rejected(&response, count);
+            assert_eq!(
+                response["error"]["data"],
+                json!({"limit":limit,"got":count})
+            );
+            assert_eq!(
+                ok(&mut server, "world/hash", json!({"env_id":env_id})),
+                hash
+            );
+        }
+        let response = rpc(
+            &mut server,
+            "env/step",
+            json!({"env_id":env_id,"schedule":[{"action":[0,0,0],"ticks":100_000}],"until":until(4096)}),
+        );
+        rejected(&response, 4096);
+
+        // Rollout: the oversized list sits in a late branch, so the whole request
+        // fails validation and the injected pool panic proves nothing was stepped.
+        let plain = json!({"schedule":[{"action":[0,0,0],"ticks":2}]});
+        let mut late = plain.clone();
+        late["until"] = until(4096);
+        server.panic_in_rollout = true;
+        let response = rpc(
+            &mut server,
+            "search/rollout",
+            json!({"env_id":env_id,"branches":[plain, plain, late],"keep":[0]}),
+        );
+        rejected(&response, 4096);
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("branch 2:"),
+            "{response}"
+        );
+        assert_eq!(response["error"]["data"]["branch"], 2);
+        assert!(server.panic_in_rollout, "the rollout must not start");
+        server.panic_in_rollout = false;
+
+        // Batch: one oversized entry rejects the whole batch, advancing no env.
+        let response = rpc(
+            &mut server,
+            "env/step_batch",
+            json!([
+                {"env_id":other,"action":[0,0,0],"ticks":2},
+                {"env_id":env_id,"action":[0,0,0],"ticks":2,"until":until(limit + 1)},
+            ]),
+        );
+        rejected(&response, limit + 1);
+        assert_eq!(
+            ok(&mut server, "world/hash", json!({"env_id":env_id})),
+            hash
+        );
+        assert_eq!(
+            ok(&mut server, "world/hash", json!({"env_id":other})),
+            other_hash
+        );
+
+        // Exactly the cap is still accepted by every entry point.
+        let step = ok(
+            &mut server,
+            "env/step",
+            json!({"env_id":env_id,"action":[0,0,0],"ticks":3,"until":until(limit)}),
+        );
+        assert_eq!(step["ticks_executed"], 3);
+        assert_eq!(step["stop_reason"], "ticks_exhausted");
+        let rolled = ok(
+            &mut server,
+            "search/rollout",
+            json!({"env_id":env_id,"branches":[{"schedule":[{"action":[0,0,0],"ticks":3}],"until":until(limit)}]}),
+        );
+        assert_eq!(rolled["results"][0]["steps"], 3);
+        let batch = ok(
+            &mut server,
+            "env/step_batch",
+            json!([{"env_id":other,"action":[0,0,0],"ticks":3,"until":until(limit)}]),
+        );
+        assert_eq!(batch["results"][0]["ticks_executed"], 3);
+    }
+
+    #[test]
+    fn env_step_and_batch_ignore_unknown_request_keys() {
+        // P2-M3 adds `until` and `schedule` but keeps the pre-existing contract
+        // that extra top-level keys on `env/step` and on each `env/step_batch`
+        // entry are ignored; only the nested `until` and `schedule` grammars
+        // are strict. Typed schemas are P2-M4's decision, not this one's.
+        let mut server = EngineServer::with_threads(ServerLimits::default(), 2).unwrap();
+        let env_id = create(&mut server, "physics_arena_3d", 9, json!({}))["env_id"]
+            .as_u64()
+            .unwrap();
+        let other = create(&mut server, "physics_arena_3d", 10, json!({}))["env_id"]
+            .as_u64()
+            .unwrap();
+        let step = ok(
+            &mut server,
+            "env/step",
+            json!({"env_id":env_id,"action":[0,0,0],"ticks":2,"note":"x"}),
+        );
+        assert_eq!(step["tick"], 2);
+        assert_eq!(step["ticks_executed"], 2);
+        let batch = ok(
+            &mut server,
+            "env/step_batch",
+            json!([{"env_id":env_id,"action":[0,0,0],"ticks":1,"note":"x"},
+                   {"env_id":other,"action":[0,0,0],"ticks":3,"untill":{"any_of":[{"tick":1}]}}]),
+        );
+        assert_eq!(batch["results"][0]["tick"], 3);
+        assert_eq!(batch["results"][1]["tick"], 3);
+        assert_eq!(batch["results"][1]["ticks_executed"], 3);
+
+        let before = ok(&mut server, "world/hash", json!({"env_id":env_id}));
+        for params in [
+            json!({"env_id":env_id,"action":[0,0,0],"until":{"any_of":[{"tick":1,"note":"x"}]}}),
+            json!({"env_id":env_id,"action":[0,0,0],"until":{"anyof":[{"tick":1}]}}),
+            json!({"env_id":env_id,"schedule":[{"action":[0,0,0],"ticks":1,"note":"x"}]}),
+            json!({"env_id":env_id,"schedule":[{"action":[0,0,0],"ticks":1}],"ticks":1}),
+        ] {
+            let response = rpc(&mut server, "env/step", params);
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+        }
+        assert_eq!(
+            ok(&mut server, "world/hash", json!({"env_id":env_id})),
+            before
+        );
     }
 }

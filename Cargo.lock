@@ -176,6 +176,7 @@ dependencies = [
  "engine-core",
  "engine-envs",
  "engine-physics",
+ "engine-protocol",
  "engine-snapshot",
  "engine-vec",
  "engine-vision",
@@ -232,8 +233,10 @@ dependencies = [
  "engine-core",
  "engine-envs",
  "engine-snapshot",
+ "engine-vec",
  "engine-vision",
  "memory-stats",
+ "rayon",
  "serde_json",
 ]
 

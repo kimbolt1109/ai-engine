@@ -1019,6 +1019,18 @@ impl SimEnv for PhysicsArena {
         self.clock.tick()
     }
 
+    fn is_done(&self) -> bool {
+        self.done
+    }
+
+    fn entity_translation(&self, entity: EntityId) -> Option<[f32; 3]> {
+        // Same source as `entity_descriptions`: the goal marker has no body.
+        if let Some(goal) = self.world.get::<Goal>(entity) {
+            return Some(goal.position);
+        }
+        self.physics().translation(entity)
+    }
+
     fn world_hash(&self) -> WorldHash {
         self.compute_hash()
     }

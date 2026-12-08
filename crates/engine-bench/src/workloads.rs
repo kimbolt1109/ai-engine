@@ -8,6 +8,8 @@ use std::time::Instant;
 use engine_core::{EntityId, HashPolicy, SimEnv, Snapshotable};
 use engine_envs::{AnyEnv, EnvKind};
 use engine_physics::{BodyDesc, BodyKind, ColliderShape, PhysicsWorld};
+use engine_protocol::server::ServerLimits;
+use engine_protocol::EngineServer;
 use engine_snapshot::envelope::WorldSnapshot;
 use engine_snapshot::store::SnapshotStore;
 use engine_vec::VecWorld;
@@ -51,6 +53,7 @@ pub(crate) fn run(mode: &str) -> BenchResult<Value> {
     match mode {
         "throughput" => throughput(),
         "snapshot" => snapshots(),
+        "search" => search(),
         "single100" => single_memory(100),
         "single1000" => single_memory(1_000),
         "vec128" => vector_memory(128),
@@ -73,6 +76,201 @@ fn scripted_actions(columns: usize) -> Vec<f32> {
             })
         })
         .collect()
+}
+
+struct SearchSample {
+    elapsed_ms: f64,
+    calls: u64,
+    response_bytes: usize,
+    env_delta: u64,
+    outcomes: Vec<(String, u32)>,
+}
+
+fn protocol_call(
+    server: &mut EngineServer,
+    method: &str,
+    params: Value,
+) -> BenchResult<(Value, usize)> {
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let line = server
+        .handle_line(&request.to_string())
+        .ok_or_else(|| format!("{method} returned no response"))?;
+    let bytes = line.len();
+    let response: Value = serde_json::from_str(&line)?;
+    if let Some(error) = response.get("error") {
+        return Err(format!("{method} failed: {error}").into());
+    }
+    let result = response
+        .get("result")
+        .cloned()
+        .ok_or_else(|| format!("{method} omitted its result"))?;
+    Ok((result, bytes))
+}
+
+fn protocol_u64(value: &Value, key: &str) -> BenchResult<u64> {
+    value[key]
+        .as_u64()
+        .ok_or_else(|| format!("protocol response omitted integer `{key}`").into())
+}
+
+fn protocol_env_count(server: &mut EngineServer) -> BenchResult<u64> {
+    let (value, _) = protocol_call(server, "env/list", json!({}))?;
+    protocol_u64(&value, "count")
+}
+
+fn search_outcome(value: &Value, hash_key: &str, reward_key: &str) -> BenchResult<(String, u32)> {
+    let hash = value[hash_key]
+        .as_str()
+        .ok_or_else(|| format!("protocol response omitted `{hash_key}`"))?;
+    let reward = value[reward_key]
+        .as_f64()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| format!("protocol response omitted finite `{reward_key}`"))?;
+    Ok((hash.to_string(), (reward as f32).to_bits()))
+}
+
+fn sequential_search(
+    server: &mut EngineServer,
+    snapshot_id: u64,
+    actions: &[Vec<f32>],
+) -> BenchResult<SearchSample> {
+    let before = protocol_env_count(server)?;
+    let mut forks = Vec::with_capacity(actions.len());
+    let mut outcomes = Vec::with_capacity(actions.len());
+    let mut response_bytes = 0;
+    let mut calls = 0;
+    let started = Instant::now();
+    for action in actions {
+        let (forked, bytes) =
+            protocol_call(server, "snapshot/fork", json!({"snapshot_id": snapshot_id}))?;
+        response_bytes += bytes;
+        calls += 1;
+        let env_id = protocol_u64(&forked, "new_env_id")?;
+        forks.push(env_id);
+        let (stepped, bytes) = protocol_call(
+            server,
+            "env/step",
+            json!({"env_id": env_id, "action": action, "ticks": 60}),
+        )?;
+        response_bytes += bytes;
+        calls += 1;
+        outcomes.push(search_outcome(&stepped, "world_hash", "reward")?);
+    }
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    let env_delta = protocol_env_count(server)?
+        .checked_sub(before)
+        .ok_or("sequential search unexpectedly removed an environment")?;
+    for env_id in forks {
+        protocol_call(server, "env/close", json!({"env_id": env_id}))?;
+    }
+    if protocol_env_count(server)? != before {
+        return Err("sequential search cleanup did not restore the environment count".into());
+    }
+    Ok(SearchSample {
+        elapsed_ms,
+        calls,
+        response_bytes,
+        env_delta,
+        outcomes,
+    })
+}
+
+fn rollout_search(
+    server: &mut EngineServer,
+    snapshot_id: u64,
+    actions: &[Vec<f32>],
+) -> BenchResult<SearchSample> {
+    let before = protocol_env_count(server)?;
+    let branches: Vec<_> = actions
+        .iter()
+        .map(|action| json!({"schedule": [{"action": action, "ticks": 60}]}))
+        .collect();
+    let started = Instant::now();
+    let (rolled, response_bytes) = protocol_call(
+        server,
+        "search/rollout",
+        json!({"snapshot_id": snapshot_id, "branches": branches, "return": ["reward_sum", "final_hash"]}),
+    )?;
+    let results = rolled["results"]
+        .as_array()
+        .ok_or("rollout omitted results")?;
+    let outcomes = results
+        .iter()
+        .map(|result| search_outcome(result, "final_hash", "reward_sum"))
+        .collect::<BenchResult<Vec<_>>>()?;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    let env_delta = protocol_env_count(server)?
+        .checked_sub(before)
+        .ok_or("rollout unexpectedly removed an environment")?;
+    Ok(SearchSample {
+        elapsed_ms,
+        calls: 1,
+        response_bytes,
+        env_delta,
+        outcomes,
+    })
+}
+
+fn verify_search(sequential: &SearchSample, rollout: &SearchSample) -> BenchResult<()> {
+    if sequential.outcomes.len() != 64 || rollout.outcomes.len() != 64 {
+        return Err("search benchmark did not return exactly 64 outcomes per path".into());
+    }
+    for (branch, (sequential, rollout)) in sequential
+        .outcomes
+        .iter()
+        .zip(&rollout.outcomes)
+        .enumerate()
+    {
+        if sequential != rollout {
+            return Err(format!("search branch {branch} hash/reward bits differ: sequential={sequential:?}, rollout={rollout:?}").into());
+        }
+    }
+    if sequential.calls != 128
+        || rollout.calls != 1
+        || sequential.env_delta != 64
+        || rollout.env_delta != 0
+    {
+        return Err(
+            "search benchmark call counts or environment deltas differ from 128/1 and 64/0".into(),
+        );
+    }
+    Ok(())
+}
+
+fn search() -> BenchResult<Value> {
+    let mut server = EngineServer::with_threads(ServerLimits::default(), 8)?;
+    let (created, _) = protocol_call(
+        &mut server,
+        "env/create",
+        json!({"env_type": "physics_arena_3d", "seed": 7}),
+    )?;
+    let env_id = protocol_u64(&created, "env_id")?;
+    let (snapshot, _) = protocol_call(&mut server, "snapshot/create", json!({"env_id": env_id}))?;
+    let snapshot_id = protocol_u64(&snapshot, "snapshot_id")?;
+    let actions: Vec<Vec<f32>> = scripted_actions(3)
+        .chunks_exact(3)
+        .map(<[f32]>::to_vec)
+        .collect();
+    let warm_sequential = sequential_search(&mut server, snapshot_id, &actions)?;
+    let warm_rollout = rollout_search(&mut server, snapshot_id, &actions)?;
+    verify_search(&warm_sequential, &warm_rollout)?;
+    let sequential = sequential_search(&mut server, snapshot_id, &actions)?;
+    let rollout = rollout_search(&mut server, snapshot_id, &actions)?;
+    verify_search(&sequential, &rollout)?;
+    let mut metrics = BTreeMap::new();
+    for (label, sample) in [("sequential", sequential), ("rollout", rollout)] {
+        metrics.insert(format!("search.arena.{label}_ms"), sample.elapsed_ms);
+        metrics.insert(format!("search.arena.{label}_calls"), sample.calls as f64);
+        metrics.insert(
+            format!("search.arena.{label}_response_bytes"),
+            sample.response_bytes as f64,
+        );
+        metrics.insert(
+            format!("search.arena.{label}_env_delta"),
+            sample.env_delta as f64,
+        );
+    }
+    Ok(response(metrics))
 }
 
 fn throughput() -> BenchResult<Value> {

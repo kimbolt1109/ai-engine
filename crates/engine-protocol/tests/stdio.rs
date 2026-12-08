@@ -189,6 +189,71 @@ fn invalid_config_does_not_kill_server() {
 }
 
 #[test]
+fn stdio_search_rollout_and_snapshot_diff_round_trip() {
+    let mut client = Client::spawn();
+    let created = client.call(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "env/create",
+        "params": {"env_type": "physics_arena_3d", "seed": 7}
+    }));
+    let env_id = result(&created)["env_id"].as_u64().unwrap();
+    let root_hash = result(&created)["world_hash"].clone();
+    let snapshot = client.call(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "snapshot/create",
+        "params": {"env_id": env_id}
+    }));
+    let snapshot_id = result(&snapshot)["snapshot_id"].as_u64().unwrap();
+    let rollout = client.call(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "search/rollout",
+        "params": {
+            "snapshot_id": snapshot_id,
+            "branches": [
+                {"schedule": [{"action": [1.0, 0.0, 0.0], "ticks": 20}]},
+                {"actions": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]}
+            ],
+            "return": ["reward_sum", "steps", "tick", "stop_reason", "final_hash"],
+            "keep": [0]
+        }
+    }));
+    let rollout = result(&rollout);
+    assert_eq!(rollout["results"].as_array().unwrap().len(), 2);
+    assert_eq!(rollout["results"][0]["steps"], 20);
+    assert_eq!(rollout["results"][0]["tick"], 20);
+    assert_eq!(rollout["results"][0]["stop_reason"], "ticks_exhausted");
+    assert_eq!(rollout["results"][1]["steps"], 2);
+    assert_eq!(rollout["kept"].as_array().unwrap().len(), 1);
+    assert_eq!(rollout["kept"][0]["branch"], 0);
+    assert_eq!(rollout["kept"][0]["tick"], 20);
+    assert_eq!(
+        rollout["kept"][0]["world_hash"],
+        rollout["results"][0]["final_hash"]
+    );
+    let kept_id = rollout["kept"][0]["snapshot_id"].as_u64().unwrap();
+    let diff = client.call(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "snapshot/diff",
+        "params": {"snapshot_a": snapshot_id, "snapshot_b": kept_id}
+    }));
+    let diff = result(&diff);
+    assert_eq!(diff["tick_a"], 0);
+    assert_eq!(diff["tick_b"], 20);
+    assert_eq!(diff["hash_equal"], false);
+    assert!(diff["bytes_a"].as_u64().unwrap() > 0);
+    assert!(diff["bytes_b"].as_u64().unwrap() > 0);
+    assert!(!diff["moved"].as_array().unwrap().is_empty());
+    assert!(diff["spawned"].as_array().unwrap().is_empty());
+    assert!(diff["despawned"].as_array().unwrap().is_empty());
+    let hash = client.call(json!({
+        "jsonrpc": "2.0", "id": 5, "method": "world/hash", "params": {"env_id": env_id}
+    }));
+    assert_eq!(result(&hash)["tick"], 0);
+    assert_eq!(result(&hash)["world_hash"], root_hash);
+    let envs = client.call(json!({"jsonrpc": "2.0", "id": 6, "method": "env/list"}));
+    assert_eq!(result(&envs)["count"], 1);
+    let snapshots = client.call(json!({"jsonrpc": "2.0", "id": 7, "method": "snapshot/list"}));
+    assert_eq!(result(&snapshots)["count"], 2);
+    assert!(client.child.try_wait().unwrap().is_none());
+}
+
+#[test]
 fn fork_close_churn_is_bounded() {
     let mut client = Client::spawn();
     let created = client.call(json!({

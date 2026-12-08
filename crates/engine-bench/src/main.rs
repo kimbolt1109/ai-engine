@@ -18,9 +18,9 @@ const USAGE: &str = "Usage: engine-bench [--no-write] [--json PATH] [--reps N] [
   --no-write   Write only the optional JSON path; leave reports unchanged\n\
   --json PATH  Write the full JSON report (creates parent directories)\n\
   --reps N     Repetitions, 1..=100 (default: 5)\n\
-  --suite S    throughput, snapshot, memory, vision, all (default: all)\n\
+  --suite S    throughput, snapshot, search, memory, vision, all (default: all)\n\
   --help, -h   Print this help";
-const ALL_SUITES: [&str; 4] = ["throughput", "snapshot", "memory", "vision"];
+const ALL_SUITES: [&str; 5] = ["throughput", "snapshot", "search", "memory", "vision"];
 
 #[derive(Debug, PartialEq, Eq)]
 struct Config {
@@ -157,6 +157,12 @@ fn metric_metadata(name: &str) -> (&'static str, &'static str) {
         ("KB/env", "lower")
     } else if name.ends_with("bytes") {
         ("bytes", "lower")
+    } else if name.ends_with("_ms") {
+        ("ms", "lower")
+    } else if name.ends_with("_calls") {
+        ("calls", "lower")
+    } else if name.ends_with("_env_delta") {
+        ("envs", "lower")
     } else {
         ("us", "lower")
     }
@@ -565,6 +571,7 @@ fn markdown_report(raw: &Value) -> BenchResult<String> {
     for (heading, prefix, description) in [
         ("Microbenchmarks", "micro.", "Arena at tick 100; means over 2,000 calls per repetition."),
         ("Snapshot", "snapshot.", "Arena at tick 100; each repetition contributes its inner median and p99 over 200 iterations, plus sealed bytes. `fork` is the envelope path, `clone_fork` the in-memory path. `first_step_after_restore` is the first tick after a restore (envelope or in-memory) and `steady_step` the median of the next three, over 200 iterations."),
+        ("Search", "search.", "Arena, 64 branches of 60 ticks through an 8-thread protocol server. Sequential snapshot fork plus step uses 128 calls; rollout uses one. Both paths are warmed, final hashes and reward bits must match, and sequential forks are closed outside the timed interval."),
         ("Memory", "memory.", "Fresh process per RSS scenario per repetition. MB = bytes / 1,048,576; KB = bytes / 1,024. Stability: 1,000 warmup + 10,000 measured ticks."),
         ("Vision", "vision.", "Arena at tick 100, 64x64, FOV 60 degrees, range 50 m, pitch 0.3; 3 warmup captures + mean of 20 timed captures."),
     ] {
@@ -758,5 +765,26 @@ mod tests {
         ] {
             assert!(parse_cli(&args(values)).is_err(), "{values:?}");
         }
+    }
+
+    #[test]
+    fn search_suite_and_metric_metadata_are_explicit() {
+        assert!(matches!(
+            parse_cli(&args(&["--suite", "search"])),
+            Ok(Parsed::Run(Config { suites, .. })) if suites == ["search"]
+        ));
+        assert_eq!(metric_metadata("search.arena.rollout_ms"), ("ms", "lower"));
+        assert_eq!(
+            metric_metadata("search.arena.rollout_calls"),
+            ("calls", "lower")
+        );
+        assert_eq!(
+            metric_metadata("search.arena.rollout_response_bytes"),
+            ("bytes", "lower")
+        );
+        assert_eq!(
+            metric_metadata("search.arena.rollout_env_delta"),
+            ("envs", "lower")
+        );
     }
 }

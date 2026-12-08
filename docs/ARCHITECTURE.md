@@ -132,12 +132,24 @@ through nested `par_iter` zips over preallocated flat buffers. Episodes that end
 are reset inside their own slot with the next derived seed, preserving the final
 observation for training. A one-thread configuration bypasses Rayon entirely.
 
+`BranchRunner<E: SimEnv + Sync>` owns a separate lazy pool and
+reusable per-worker scratch environments. Every rollout validates all branches
+before touching scratch state. The first branch on a worker uses
+`fork_in_memory`; later branches and later requests use `restore_from(root)`.
+Workers call `advance` and compute final hashes only when requested or needed
+for kept snapshots. Indexed collection preserves branch order, and every
+reward reduction is confined to one branch; there is no cross-branch float
+reduction. One thread runs inline without creating a pool. The public runner
+accepts thread counts 1 through 256 and branch counts 1 through 4,096.
+
 ## Protocol
 
 `engine-server` reads one JSON object per line and writes one response per line
-(no batch framing beyond `env/step_batch`). Requests are handled synchronously
-on one thread; environments are independent, so parallelism is available
-through `VecWorld` or multiple server processes. Each request must contain
+(no batch framing beyond `env/step_batch`). Requests are dispatched
+synchronously on one thread. A server-owned `BranchRunner<AnyEnv>` provides
+one shared pool for `search/rollout` and validated `env/step_batch` work; each
+batch task exclusively borrows one environment. No parallel dispatcher or
+additional transport is involved. Each request must contain
 `"jsonrpc": "2.0"`. An id-less request is a notification only when its method
 starts with `notifications/`; it receives no response. Other id-less requests
 return `-32600` with a null id and `data.method`, without dispatch or side
@@ -148,7 +160,8 @@ in place of the methods' slashes.
 The simulation methods are `engine/info`, `env/create`, `env/reset`, `env/step`,
 `env/step_batch`, `env/close`, `env/list`, `env/metrics`, `world/query`,
 `world/hash`, `snapshot/create`, `snapshot/restore`, `snapshot/fork`,
-`snapshot/list`, `snapshot/delete` and `sensor/capture` (requires `vision-cpu`).
+`snapshot/list`, `snapshot/delete`, `snapshot/diff`, `search/rollout` and
+`sensor/capture` (requires `vision-cpu`).
 The four lifecycle and listing additions are also available as MCP tools
 `env_close`, `env_list`, `snapshot_list` and `snapshot_delete`.
 
@@ -177,7 +190,11 @@ and `SnapshotStore::total_bytes`. The existing `snapshot/create` result's
 | `-32005` | Episode finished; call `env/reset`; `data: {env_id, tick}` |
 
 `EngineServer::new()` uses `ServerLimits::default()`; embedders may supply
-`EngineServer::with_limits(ServerLimits)`. Defaults are:
+`EngineServer::with_limits(ServerLimits)` or choose a worker count with
+`EngineServer::with_threads(limits, threads)`. The default worker count is
+available parallelism capped at eight. Pool construction is lazy, so servers
+that never execute parallel work do not spawn worker threads. Thread count is
+not part of the limits JSON or any simulation response. Defaults are:
 
 | Limit | Default |
 |---|---:|
@@ -222,6 +239,124 @@ unchanged. Forage step results also include `per_agent: {rewards: [...]}`,
 accumulated as `f32` sums in executed tick order alongside the aggregate
 `reward`; arena results omit `per_agent`.
 
+### Search and scheduled stepping (P2-M3)
+
+`search/rollout` accepts exactly one `env_id` or `snapshot_id`, `branches`,
+optional `gamma` (finite, in `[0,1]`), optional `return`, and optional `keep`.
+Unknown keys are invalid parameters. A snapshot root is materialized temporarily
+and never inserted into the environment table; an environment root is read
+only. Neither path creates persistent branch environments. The source
+environment's tick, observations and hash remain unchanged.
+
+Each branch has either `schedule: [{action, ticks}, ...]` or
+`actions: [[...], ...]`, plus optional `until: {any_of: [...]}`. Every action
+must have the correct length and finite `f32` values; each segment executes at
+least one tick. Validation checks every branch, the root's done state and the
+sum of all requested ticks before executing any branch. More than 4,096
+branches or a request above `max_ticks_per_request` returns `-32004`; invalid
+shapes, actions or conditions return `-32602`; a finished root returns
+`-32005`. Error details identify an invalid branch index.
+
+An `until.any_of` list holds at most `MAX_UNTIL_CONDITIONS` (64) conditions,
+and an empty list is invalid. The cap is checked in the protocol parser
+(`-32602`, `data: {limit, got}`) and again in `engine_vec::validate_until` for
+library callers, both before any tick runs, for `search/rollout`, `env/step`
+and every `env/step_batch` entry. The reason is cost accounting: every
+condition is evaluated after every tick (a distance condition does two entity
+lookups) and `max_ticks_per_request` counts ticks, not condition checks, so an
+uncapped list let a 143 KB request hold the single-threaded dispatcher for
+24.1 s where the same ticks without conditions took 1.0 s (4,096 distance
+conditions, 100,000 ticks, release build). With the cap, the measured cost of
+a 100,000-tick `env/step` is 1.37x the cost of none (1.37 s against 1.00 s with
+64 distance conditions), and the rejected 4,096-condition request answers in
+about 7 ms.
+
+The shared stopping grammar is:
+
+| Condition | Meaning |
+|---|---|
+| `{"event":"collision","entity":1}` | An event with that serialized snake-case tag; optional `entity` restricts it to events involving that entity |
+| `{"distance":{"a":1,"b":2,"lte":3}}` | Entity positions are at most `lte` apart; `b` can instead be a fixed `[x,y,z]`; squared distances are compared. A position is the rigid-body translation, or the marker position `world/query` reports for the body-less arena goal and forage drop site (`SimEnv::entity_translation`); an unknown entity or one with no position at all (forage team score) is `-32602` |
+| `{"reward_sum":{"gte":1,"lte":10}}` | Running reward satisfies every supplied bound (an inclusive interval when both are present); at least one bound is required and `gte` must not exceed `lte` |
+| `{"tick":100}` | Absolute environment tick is at least the supplied tick |
+
+Conditions are tested after every executed tick. The first matching tick is
+included. Reason precedence is fixed independently of condition-list order:
+`until_event`, `until_distance`, `until_reward_sum`, `until_tick`, `terminated`,
+`truncated`, `ticks_exhausted`. Environments stop at termination or truncation
+even without a matching condition.
+
+Results follow branch-index order. `return` selects from `reward_sum`,
+`discounted_return`, `steps`, `tick`, `terminated`, `truncated`, `stop_reason`,
+`final_hash`, `events`, and `final_obs`, each at most once: a repeated field or
+a list of more than ten entries returns `-32602` before any branch steps, so
+response-building work stays proportional to branches times ten. When omitted
+it returns all scalar fields, including `final_hash`, and omits events and
+observations. Events carry
+their outcome tick and obey `max_events`, with `events_truncated` indicating
+omissions. No timing, thread count or scheduling details appear in responses.
+
+For exact sequential reproduction, each segment starts an `f32` reward sum at
+`0.0` and folds per-tick rewards left to right. The branch's `reward_sum` is a
+second `f32` left fold of segment sums starting at `0.0`. Each per-tick action
+is a separate segment. `discounted_return` starts at `0.0f64` and adds
+`g_k * f64::from(r_k)` in tick order; `g_0 = 1.0f64` and
+`g_(k+1) = g_k * gamma` after each executed tick. Branches never reduce rewards
+across workers.
+
+`keep` is a list of unique, in-range branch indices. Their final states are
+sealed as snapshots in the root environment's store, or the snapshot root's
+owning environment's store. All requested snapshots are constructed and their
+payload bytes and available store slots checked before any insertion. A group
+that cannot fit without eviction returns `-32004` and creates none. Hashing is
+required only for a selected `final_hash` or a kept branch. The response's
+`kept` list contains `{branch, snapshot_id, tick, world_hash}`.
+
+`env/step` accepts the same `until` (same 64-condition cap) and a `schedule`
+replacing `action` and `ticks`, with at most 4,096 segments; naming both
+`schedule` and `action` or `ticks` is `-32602`. It reports `stop_reason` and schedules
+report per-segment `{ticks_executed, reward}`. Aggregate reward and forage
+per-agent rewards use the nested `f32` fold described above, exactly matching
+consecutive segment calls. Before truncation, events retain the same tick tags
+and order. I6's `max_events` remains a request-wide cap: a schedule can return
+fewer events than concatenating separate calls, each with its own cap. The
+final state is hashed once. `env/step_batch` keeps validation atomicity, then
+executes disjoint slots on the same pool and restores request order before
+serialization. A task panic becomes `-32603`; the affected batch environment
+is dropped, while search scratch failure leaves its read-only root usable.
+
+Unknown top-level request keys keep their pre-P2-M3 behaviour on `env/step` and
+on every `env/step_batch` entry: they are ignored, so a misspelt `untill` runs
+without a condition rather than failing. Only the nested `until` condition
+objects, `schedule` segments and the whole `search/rollout` and `snapshot/diff`
+requests reject unknown keys with `-32602` (config maps already did). P2-M3
+introduced no breaking change here; whether the top level of `env/step` should
+become strict belongs with the typed request schemas of P2-M4
+(`env_step_and_batch_ignore_unknown_request_keys` pins the current contract).
+
+### Entity snapshot differences
+
+`snapshot/diff {snapshot_a, snapshot_b}` materializes both snapshots and rejects
+different environment kinds with `-32602`; missing ids use `-32003`. The
+response contains `tick_a`, `tick_b`, `hash_equal`, `bytes_a`, `bytes_b`, and
+entity-id-sorted `moved`, `spawned`, `despawned`, and `velocity_changed` lists.
+The lists cover every entity `world/query` describes, with or without a rigid
+body. Pose and linear velocity comparisons use raw float bits. Movement
+includes rotation-only changes and reports a component-wise `f32` position
+delta `to - from` (`null` unless both sides have a position); unchanged static
+geometry is absent from every list. Scalar flags (`carrying`, `held`,
+`deposits`) are not compared.
+
+The pure `engine_snapshot::store::diff_entities` comparison works on plain
+`EntityState` values: an id plus optional position, rotation and linear
+velocity. Arena goals and forage drop sites carry a position only and the
+forage team score carries none, so a field that is `None` on both sides counts
+as equal, a field present on one side only counts as a change, and an entity
+present on one side only is `spawned` or `despawned` whatever fields it has.
+The snapshot crate has no dependency on environment implementations. The existing
+`SnapshotStore::diff_summary` API remains available. MCP exposes the new methods
+as `search_rollout` and `snapshot_diff`.
+
 Configuration rejects unknown keys, listing allowed names in the error message
 and sorted `data.allowed` and `data.unknown` arrays. Lengths are measured in
 metres and must remain normal after conversion to `f32` (subnormals and values
@@ -254,7 +389,7 @@ and RL trainers avoid JSON overhead.
 `engine-bench` runs suites in fresh child processes and aggregates repeated
 measurements into the `engine-bench/v2` JSON report. Its optional parent flags
 are `--reps N` (1 through 100, default 5), `--suite S` (`throughput`, `snapshot`,
-`memory`, `vision`, or the default `all`), `--json PATH`, `--no-write`, and
+`memory`, `vision`, `search`, or the default `all`), `--json PATH`, `--no-write`, and
 `--help`/`-h`. Flags can appear in any order. Invalid arguments print an error
 and usage, then exit 2 before running a workload. The private `--child` protocol
 prints one JSON object to stdout.
@@ -299,6 +434,20 @@ ticks, then measures the mean of 20 64x64 captures after three warmup captures
 as `vision.arena.frame_us` (60-degree vertical FOV, 50 m range, pitch 0.3).
 Without `vision-cpu`, it records the skip reason
 `build with --features vision-cpu` and emits no vision metric.
+
+The `search` suite drives an eight-thread `EngineServer` through JSON strings
+passed to `handle_line`, with both paths in the same child process. From a
+root arena snapshot it compares 64 sequential `snapshot/fork` plus
+`env/step ticks=60` pairs (128 timed calls) against one `search/rollout` with
+the same actions and `return: ["reward_sum", "final_hash"]`. Both paths warm
+up outside timing. Fork cleanup is untimed. Every measured rollout hash and
+reward bit pattern must match its sequential counterpart or the suite fails.
+Per-rep `search.arena.*` metrics include `sequential_ms`, `rollout_ms`, both
+`*_calls`, both `*_response_bytes`, and both `*_env_delta`. The sequential
+environment delta is measured before cleanup (64); rollout adds none. Latency
+uses milliseconds, calls use calls, sizes use bytes, and deltas use
+environments; lower values are better. `--no-write` keeps benchmark tables
+unchanged while `--json` records the report for `scripts/bench_gate.py`.
 
 Metric maps use `BTreeMap` for canonical JSON key order. Every metric carries
 all rep samples, `unit`, `better` (`higher` for throughput, `lower` for latency,

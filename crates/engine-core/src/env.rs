@@ -180,6 +180,22 @@ pub trait SimEnv: Snapshotable + Send {
     /// Events emitted by the last `reset`/`step`, in canonical order.
     fn events(&self) -> &[SimEvent];
 
+    /// Whether this episode has ended. Implementations that clear transient
+    /// events during restore override this with their persisted episode flag.
+    fn is_done(&self) -> bool {
+        self.events()
+            .iter()
+            .any(|event| matches!(event, SimEvent::EpisodeEnded { .. }))
+    }
+
+    /// Read-only position lookup used by branch stopping conditions: the
+    /// rigid-body translation, or the marker's own position for entities that
+    /// have none (the arena goal, the forage drop site). `None` only when the
+    /// entity has no position at all.
+    fn entity_translation(&self, _entity: EntityId) -> Option<[f32; 3]> {
+        None
+    }
+
     fn tick(&self) -> u64;
     fn world_hash(&self) -> WorldHash;
 

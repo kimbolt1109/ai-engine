@@ -257,6 +257,17 @@ impl SimEnv for AnyEnv {
         }
     }
 
+    fn is_done(&self) -> bool {
+        AnyEnv::is_done(self)
+    }
+
+    fn entity_translation(&self, entity: EntityId) -> Option<[f32; 3]> {
+        match self {
+            Self::Arena(env) => env.entity_translation(entity),
+            Self::Forage(env) => env.entity_translation(entity),
+        }
+    }
+
     fn world_hash(&self) -> WorldHash {
         match self {
             Self::Arena(env) => env.world_hash(),

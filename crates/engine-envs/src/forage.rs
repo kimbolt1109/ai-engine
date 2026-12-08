@@ -1221,6 +1221,18 @@ impl SimEnv for MultiAgentForage {
         self.clock.tick()
     }
 
+    fn is_done(&self) -> bool {
+        self.done
+    }
+
+    fn entity_translation(&self, entity: EntityId) -> Option<[f32; 3]> {
+        // Same source as `entity_descriptions`: the drop site has no body.
+        if let Some(site) = self.world.get::<DropSite>(entity) {
+            return Some([site.position[0], 0.0, site.position[1]]);
+        }
+        self.physics().translation(entity)
+    }
+
     fn world_hash(&self) -> WorldHash {
         self.compute_hash()
     }
