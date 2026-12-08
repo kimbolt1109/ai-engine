@@ -544,7 +544,7 @@ fn markdown_report(raw: &Value) -> BenchResult<String> {
         raw["suites"],
         raw["contended"]
     );
-    text.push_str("## Single-thread throughput\n\n300 warmup ticks, then exactly 3,000 measured ticks per repetition.\n\n");
+    text.push_str("## Single-thread throughput\n\n300 warmup ticks, then exactly 3,000 measured ticks per repetition. The `ondemand` rows run the same zero-action schedule under `HashPolicy::OnDemand`, which skips the per-tick world hash.\n\n");
     text.push_str(&markdown_table(raw, "st.")?);
     text.push_str("\n## VecWorld grid\n\nZero actions; 10 warmup ticks, then max(16, 32768 / num_envs) measured ticks. Cells show median env-steps/s.\n\n| Env | Envs | 1 thread | 2 threads | 4 threads | 8 threads |\n|---|---:|---:|---:|---:|---:|\n");
     for env_name in ["arena", "forage"] {
@@ -564,7 +564,7 @@ fn markdown_report(raw: &Value) -> BenchResult<String> {
     text.push_str(&markdown_table(raw, "vec.")?);
     for (heading, prefix, description) in [
         ("Microbenchmarks", "micro.", "Arena at tick 100; means over 2,000 calls per repetition."),
-        ("Snapshot", "snapshot.", "Arena at tick 100; each repetition contributes its inner median and p99 over 200 iterations, plus sealed bytes."),
+        ("Snapshot", "snapshot.", "Arena at tick 100; each repetition contributes its inner median and p99 over 200 iterations, plus sealed bytes. `fork` is the envelope path, `clone_fork` the in-memory path. `first_step_after_restore` is the first tick after a restore (envelope or in-memory) and `steady_step` the median of the next three, over 200 iterations."),
         ("Memory", "memory.", "Fresh process per RSS scenario per repetition. MB = bytes / 1,048,576; KB = bytes / 1,024. Stability: 1,000 warmup + 10,000 measured ticks."),
         ("Vision", "vision.", "Arena at tick 100, 64x64, FOV 60 degrees, range 50 m, pitch 0.3; 3 warmup captures + mean of 20 timed captures."),
     ] {

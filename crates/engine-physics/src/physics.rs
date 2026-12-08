@@ -304,6 +304,7 @@ pub struct BodyState {
     pub angvel: [f32; 3],
 }
 
+#[derive(Clone)]
 struct BodyRecord {
     body: RigidBodyHandle,
     collider: ColliderHandle,
@@ -321,6 +322,113 @@ impl BodyRecord {
             sensor: self.sensor,
             semantic: self.semantic,
         }
+    }
+}
+
+/// Everything a snapshot carries, detached from any world: the Rapier sets
+/// that bincode serializes plus the entity records and the query flag. The
+/// pipeline, collision pipeline and CCD solver are workspaces, never state.
+struct SimState {
+    gravity: Vector,
+    integration_parameters: IntegrationParameters,
+    islands: IslandManager,
+    broad_phase: BroadPhaseBvh,
+    narrow_phase: NarrowPhase,
+    bodies: RigidBodySet,
+    colliders: ColliderSet,
+    impulse_joints: ImpulseJointSet,
+    multibody_joints: MultibodyJointSet,
+    soft_bodies: SoftBodySet,
+    records: BTreeMap<EntityId, BodyRecord>,
+    queries_ready: bool,
+}
+
+impl SimState {
+    /// Field-by-field copy of a live world.
+    fn copy_of(world: &PhysicsWorld) -> Self {
+        let inner = &world.inner;
+        Self {
+            gravity: inner.gravity,
+            integration_parameters: inner.integration_parameters,
+            islands: inner.islands.clone(),
+            broad_phase: inner.broad_phase.clone(),
+            narrow_phase: inner.narrow_phase.clone(),
+            bodies: inner.bodies.clone(),
+            colliders: inner.colliders.clone(),
+            impulse_joints: inner.impulse_joints.clone(),
+            multibody_joints: inner.multibody_joints.clone(),
+            soft_bodies: inner.soft_bodies.clone(),
+            records: world.records.clone(),
+            queries_ready: world.queries_ready,
+        }
+    }
+
+    /// Moves the state out of a world, dropping its workspaces.
+    fn take(world: PhysicsWorld) -> Self {
+        let PhysicsWorld {
+            inner,
+            records,
+            queries_ready,
+            ..
+        } = world;
+        let mut state = Self::from_rapier(inner, records);
+        state.queries_ready = queries_ready;
+        state
+    }
+
+    fn from_rapier(inner: RapierWorld, records: BTreeMap<EntityId, BodyRecord>) -> Self {
+        let RapierWorld {
+            gravity,
+            integration_parameters,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ..
+        } = inner;
+        Self {
+            gravity,
+            integration_parameters,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            records,
+            queries_ready: false,
+        }
+    }
+
+    /// Decodes and validates a payload produced by [`PhysicsWorld::snapshot`].
+    fn decode(bytes: &[u8]) -> Result<Self, PhysicsError> {
+        let mut reader = CanonicalReader::new(bytes);
+        let version = reader.read_u8()?;
+        if version != SNAPSHOT_VERSION {
+            return Err(PhysicsError::SnapshotVersion(version));
+        }
+        let rapier_version = reader.read_str()?;
+        if rapier_version != RAPIER_VERSION {
+            return Err(PhysicsError::RapierVersionMismatch {
+                found: rapier_version.to_string(),
+                expected: RAPIER_VERSION,
+            });
+        }
+        let queries_ready = reader.read_bool()?;
+        let encoded = reader.read_bytes()?;
+        reader.ensure_end()?;
+        let inner: RapierWorld = bincode::deserialize(encoded)
+            .map_err(|error| PhysicsError::SnapshotDecode(error.to_string()))?;
+        let records = rebuild_records(&inner)?;
+        let mut state = Self::from_rapier(inner, records);
+        state.queries_ready = queries_ready;
+        Ok(state)
     }
 }
 
@@ -1105,31 +1213,88 @@ impl PhysicsWorld {
     }
 
     /// Restores a snapshot payload produced by [`Self::snapshot`].
+    ///
+    /// The payload is fully decoded and validated before anything is touched,
+    /// so a failure leaves this world unchanged. The decoded state is then
+    /// moved into the existing Rapier world: its pipeline and CCD workspaces
+    /// (solver, contact and constraint buffers) survive, so the first step
+    /// after a restore does not re-grow them.
     pub fn restore(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
-        let mut reader = CanonicalReader::new(bytes);
-        let version = reader.read_u8()?;
-        if version != SNAPSHOT_VERSION {
-            return Err(PhysicsError::SnapshotVersion(version));
-        }
-        let rapier_version = reader.read_str()?;
-        if rapier_version != RAPIER_VERSION {
-            return Err(PhysicsError::RapierVersionMismatch {
-                found: rapier_version.to_string(),
-                expected: RAPIER_VERSION,
-            });
-        }
-        let queries_ready = reader.read_bool()?;
-        let encoded = reader.read_bytes()?;
-        reader.ensure_end()?;
-        let inner: RapierWorld = bincode::deserialize(encoded)
-            .map_err(|error| PhysicsError::SnapshotDecode(error.to_string()))?;
-        let records = rebuild_records(&inner)?;
-        self.dt = inner.integration_parameters.dt;
-        self.inner = inner;
-        self.records = records;
-        self.events.clear();
-        self.queries_ready = queries_ready;
+        let state = SimState::decode(bytes)?;
+        self.install(state);
         Ok(())
+    }
+
+    /// Independent in-memory copy of this world, without encoding it.
+    ///
+    /// Equivalent to restoring [`Self::snapshot`] into a new world (invariant
+    /// D14): the simulation sets are copied field by field and the reusable
+    /// workspaces start empty, exactly as they do after a decode. Pending
+    /// contact events are not carried over, which matches a restore as well.
+    pub fn fork_in_memory(&self) -> Self {
+        let state = SimState::copy_of(self);
+        Self {
+            inner: RapierWorld {
+                gravity: state.gravity,
+                integration_parameters: state.integration_parameters,
+                physics_pipeline: PhysicsPipeline::new(),
+                collision_pipeline: CollisionPipeline::new(),
+                islands: state.islands,
+                broad_phase: state.broad_phase,
+                narrow_phase: state.narrow_phase,
+                bodies: state.bodies,
+                colliders: state.colliders,
+                impulse_joints: state.impulse_joints,
+                multibody_joints: state.multibody_joints,
+                soft_bodies: state.soft_bodies,
+                ccd_solver: CCDSolver::new(),
+            },
+            records: state.records,
+            dt: state.integration_parameters.dt,
+            events: Vec::new(),
+            queries_ready: state.queries_ready,
+        }
+    }
+
+    /// Replaces this world's simulation state with a copy of `source`'s,
+    /// keeping this world's pipeline and CCD workspaces warm.
+    ///
+    /// Afterwards the world behaves exactly like `source.fork_in_memory()`
+    /// (invariant D14). Cannot fail.
+    pub fn restore_from(&mut self, source: &Self) {
+        self.install(SimState::copy_of(source));
+    }
+
+    /// Moves the simulation state of `other` into this world, keeping this
+    /// world's pipeline and CCD workspaces. `other` is consumed.
+    pub fn adopt_state(&mut self, other: Self) {
+        self.install(SimState::take(other));
+    }
+
+    fn install(&mut self, state: SimState) {
+        let has_joints =
+            !state.impulse_joints.is_empty() || state.multibody_joints.iter().next().is_some();
+        self.dt = state.integration_parameters.dt;
+        self.inner.gravity = state.gravity;
+        self.inner.integration_parameters = state.integration_parameters;
+        self.inner.islands = state.islands;
+        self.inner.broad_phase = state.broad_phase;
+        self.inner.narrow_phase = state.narrow_phase;
+        self.inner.bodies = state.bodies;
+        self.inner.colliders = state.colliders;
+        self.inner.impulse_joints = state.impulse_joints;
+        self.inner.multibody_joints = state.multibody_joints;
+        self.inner.soft_bodies = state.soft_bodies;
+        self.records = state.records;
+        self.events.clear();
+        self.queries_ready = state.queries_ready;
+        self.inner.ccd_solver.invalidate_fixed_targets_cache();
+        if has_joints {
+            // Rapier memoizes the active joint selection against a buffer owned
+            // by the pipeline; a pipeline that did not build the installed
+            // joints' memo must start over rather than trust it.
+            self.inner.physics_pipeline = PhysicsPipeline::new();
+        }
     }
 
     fn direct_raycast(
@@ -2541,5 +2706,169 @@ mod tests {
             Err(PhysicsError::NonFiniteSnapshot("integration parameters"))
         ));
         assert_eq!(world_hash(&original), before);
+    }
+
+    /// Ball plus a small pile of dynamic boxes, so contacts, the narrow phase
+    /// and the solver all carry state across the fork point.
+    fn crowded_world() -> (PhysicsWorld, EntityId) {
+        let (mut world, ball, _) = demo_world();
+        for index in 0..6u64 {
+            world
+                .insert_body(
+                    BodyDesc::new(
+                        entity(10 + index),
+                        BodyKind::Dynamic,
+                        ColliderShape::cuboid(0.3, 0.3, 0.3),
+                    )
+                    .at([-1.0 + 0.2 * index as f32, 0.4 + 0.65 * index as f32, 0.1])
+                    .with_semantic(5),
+                )
+                .unwrap();
+        }
+        (world, ball)
+    }
+
+    fn drive(world: &mut PhysicsWorld, ball: EntityId, tick: u32) {
+        let phase = (tick % 40) as f32 / 40.0 - 0.5;
+        world.add_force(ball, [0.8 * phase, 0.0, 0.5]).unwrap();
+        world.step().unwrap();
+    }
+
+    fn probe(world: &PhysicsWorld, ball: EntityId) -> Vec<u32> {
+        let state = world.body_state(ball).unwrap();
+        let mut out: Vec<u32> = state
+            .translation
+            .iter()
+            .chain(state.rotation.iter())
+            .chain(state.linvel.iter())
+            .chain(state.angvel.iter())
+            .map(|value| value.to_bits())
+            .collect();
+        let dirs = [
+            [1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.6, -0.4, 0.3],
+            [-1.0, 0.0, 0.0],
+        ];
+        let mut distances = [0.0f32; 4];
+        world
+            .lidar_distances([0.0, 1.0, 0.0], &dirs, 20.0, &mut distances, Some(ball))
+            .unwrap();
+        out.extend(distances.iter().map(|value| value.to_bits()));
+        out
+    }
+
+    #[test]
+    fn fork_in_memory_matches_snapshot_restore() {
+        for steps_before_fork in [0u32, 1, 90] {
+            let (mut world, ball) = crowded_world();
+            for tick in 0..steps_before_fork {
+                drive(&mut world, ball, tick);
+            }
+            let sealed = world.snapshot().unwrap();
+            let mut envelope = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+            envelope.restore(&sealed).unwrap();
+            let mut cloned = world.fork_in_memory();
+            // A scratch world with its own history, restored in place.
+            let (mut scratch, scratch_ball, _) = demo_world();
+            for tick in 0..25 {
+                drive(&mut scratch, scratch_ball, tick);
+            }
+            scratch.restore_from(&world);
+            let mut adopted = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+            adopted.adopt_state(world.fork_in_memory());
+
+            let mut worlds = [
+                ("envelope", &mut envelope),
+                ("clone", &mut cloned),
+                ("restore_from", &mut scratch),
+                ("adopt_state", &mut adopted),
+            ];
+            for (name, other) in &worlds {
+                assert_eq!(world_hash(other), world_hash(&world), "{name} at fork");
+                assert_eq!(probe(other, ball), probe(&world, ball), "{name} at fork");
+                assert_eq!(other.contact_events(), &[], "{name} carries no events");
+            }
+            for tick in steps_before_fork..steps_before_fork + 300 {
+                drive(&mut world, ball, tick);
+                for (name, other) in &mut worlds {
+                    drive(other, ball, tick);
+                    assert_eq!(
+                        world_hash(other),
+                        world_hash(&world),
+                        "{name} diverged at tick {tick} (forked at {steps_before_fork})"
+                    );
+                    if tick % 25 == 0 {
+                        assert_eq!(
+                            probe(other, ball),
+                            probe(&world, ball),
+                            "{name} tick {tick}"
+                        );
+                    }
+                    assert_eq!(other.contact_events(), world.contact_events(), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn restore_into_a_used_world_matches_a_fresh_decode() {
+        let (mut first, ball) = crowded_world();
+        for tick in 0..60 {
+            drive(&mut first, ball, tick);
+        }
+        let sealed_first = first.snapshot().unwrap();
+        for tick in 60..140 {
+            drive(&mut first, ball, tick);
+        }
+        let sealed_second = first.snapshot().unwrap();
+
+        let mut reused = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+        for sealed in [&sealed_first, &sealed_second, &sealed_first] {
+            let mut fresh = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+            fresh.restore(sealed).unwrap();
+            reused.restore(sealed).unwrap();
+            assert_eq!(world_hash(&reused), world_hash(&fresh));
+            for tick in 0..120 {
+                drive(&mut fresh, ball, tick);
+                drive(&mut reused, ball, tick);
+                assert_eq!(world_hash(&reused), world_hash(&fresh), "tick {tick}");
+            }
+            assert_eq!(probe(&reused, ball), probe(&fresh, ball));
+        }
+    }
+
+    #[test]
+    fn failed_restore_leaves_the_world_and_its_workspaces_untouched() {
+        let (mut world, ball) = crowded_world();
+        for tick in 0..30 {
+            drive(&mut world, ball, tick);
+        }
+        let mut corrupt = world.snapshot().unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xFF;
+        corrupt.truncate(corrupt.len() - 7);
+        let before = world_hash(&world);
+        assert!(world.restore(&corrupt).is_err());
+        assert_eq!(world_hash(&world), before);
+        let mut twin = world.fork_in_memory();
+        drive(&mut world, ball, 30);
+        drive(&mut twin, ball, 30);
+        assert_eq!(world_hash(&world), world_hash(&twin));
+    }
+
+    #[test]
+    fn fork_in_memory_does_not_alias_its_source() {
+        let (mut world, ball) = crowded_world();
+        for tick in 0..40 {
+            drive(&mut world, ball, tick);
+        }
+        let fork = world.fork_in_memory();
+        let frozen = world_hash(&fork);
+        for tick in 40..120 {
+            drive(&mut world, ball, tick);
+        }
+        assert_eq!(world_hash(&fork), frozen);
+        assert_ne!(world_hash(&world), frozen);
     }
 }

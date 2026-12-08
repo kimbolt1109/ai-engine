@@ -6,11 +6,12 @@
 
 use engine_core::binio::CanonicalSink;
 use engine_core::{
-    ActionSpec, CanonicalReader, CanonicalWriter, Component, CoreError, DeterministicRng, EntityId,
-    EnvError, ObservationSpec, RngState, SimClock, SimEnv, SimEvent, Snapshotable, StepOutcome,
-    World, WorldHash,
+    ActionSpec, AdvanceOutcome, CanonicalReader, CanonicalWriter, Component, CoreError,
+    DeterministicRng, EntityId, EnvError, ObservationSpec, RngState, SimClock, SimEnv, SimEvent,
+    Snapshotable, StepOutcome, World, WorldHash,
 };
 use engine_physics::{BodyDesc, BodyKind, ColliderShape, PhysicsError, PhysicsWorld};
+use engine_snapshot::envelope::WorldSnapshot;
 
 use crate::describe::EntityDesc;
 use crate::util::{
@@ -671,7 +672,12 @@ impl PhysicsArena {
     }
 
     fn load_snapshot(bytes: &[u8]) -> Result<Self, CoreError> {
-        let snapshot = util::open(bytes)?;
+        Self::load_opened(&util::open(bytes)?)
+    }
+
+    /// Builds an environment from an envelope whose checksum was already
+    /// verified, so callers that peeked at the tag do not verify it twice.
+    pub(crate) fn load_opened(snapshot: &WorldSnapshot) -> Result<Self, CoreError> {
         let mut reader = CanonicalReader::new(&snapshot.payload);
         let version = reader.read_u8()?;
         if version != util::PAYLOAD_VERSION {
@@ -723,7 +729,7 @@ impl PhysicsArena {
 }
 
 impl Snapshotable for PhysicsArena {
-    fn snapshot(&mut self) -> Result<Vec<u8>, CoreError> {
+    fn snapshot(&self) -> Result<Vec<u8>, CoreError> {
         let hash = self.compute_hash();
         let payload = util::build_payload(
             ARENA_TAG,
@@ -737,14 +743,111 @@ impl Snapshotable for PhysicsArena {
         util::seal(self.clock.tick(), hash, payload)
     }
 
+    /// Transactional: the snapshot is decoded, validated and hash-checked into
+    /// a detached environment first, and only a fully valid one is installed.
+    /// The installed physics state moves into this environment's existing
+    /// Rapier world, so its solver workspaces stay warm across restores.
     fn restore(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
         let fresh = Self::load_snapshot(bytes)?;
-        *self = fresh;
+        let Self {
+            config,
+            config_hash,
+            world,
+            physics,
+            clock,
+            rng,
+            obs_spec,
+            action_spec,
+            obs,
+            action_buf,
+            events,
+            agent,
+            goal,
+            lidar_dirs,
+            lidar_dist,
+            done,
+        } = fresh;
+        self.physics.adopt_state(physics);
+        self.config = config;
+        self.config_hash = config_hash;
+        self.world = world;
+        self.clock = clock;
+        self.rng = rng;
+        self.obs_spec = obs_spec;
+        self.action_spec = action_spec;
+        self.obs = obs;
+        self.action_buf = action_buf;
+        self.events = events;
+        self.agent = agent;
+        self.goal = goal;
+        self.lidar_dirs = lidar_dirs;
+        self.lidar_dist = lidar_dist;
+        self.done = done;
         Ok(())
     }
 
     fn from_snapshot(bytes: &[u8]) -> Result<Self, CoreError> {
         Self::load_snapshot(bytes)
+    }
+
+    fn fork_in_memory(&self) -> Result<Self, CoreError> {
+        Ok(Self {
+            config: self.config,
+            config_hash: self.config_hash,
+            world: self.world.clone(),
+            physics: self.physics.fork_in_memory(),
+            clock: self.clock,
+            rng: self.rng.clone(),
+            obs_spec: self.obs_spec.clone(),
+            action_spec: self.action_spec.clone(),
+            obs: self.obs.clone(),
+            action_buf: vec![0.0; self.action_buf.len()],
+            events: Vec::new(),
+            agent: self.agent,
+            goal: self.goal,
+            lidar_dirs: self.lidar_dirs.clone(),
+            lidar_dist: self.lidar_dist.clone(),
+            done: self.done,
+        })
+    }
+
+    fn restore_from(&mut self, source: &Self) -> Result<(), CoreError> {
+        let Self {
+            config,
+            config_hash,
+            world,
+            physics,
+            clock,
+            rng,
+            obs_spec,
+            action_spec,
+            obs,
+            action_buf,
+            events: _,
+            agent,
+            goal,
+            lidar_dirs,
+            lidar_dist,
+            done,
+        } = source;
+        self.config = *config;
+        self.config_hash = *config_hash;
+        self.world = world.clone();
+        self.physics.restore_from(physics);
+        self.clock = *clock;
+        self.rng = rng.clone();
+        self.obs_spec.clone_from(obs_spec);
+        self.action_spec.clone_from(action_spec);
+        self.obs.clone_from(obs);
+        self.action_buf.clear();
+        self.action_buf.resize(action_buf.len(), 0.0);
+        self.events.clear();
+        self.agent = *agent;
+        self.goal = *goal;
+        self.lidar_dirs.clone_from(lidar_dirs);
+        self.lidar_dist.clone_from(lidar_dist);
+        self.done = *done;
+        Ok(())
     }
 }
 
@@ -784,6 +887,11 @@ impl SimEnv for PhysicsArena {
     }
 
     fn step(&mut self, action: &[f32]) -> Result<StepOutcome, EnvError> {
+        let outcome = self.advance(action)?;
+        Ok(outcome.with_hash(self.compute_hash()))
+    }
+
+    fn advance(&mut self, action: &[f32]) -> Result<AdvanceOutcome, EnvError> {
         if self.done {
             return Err(EnvError::BadState(
                 "arena episode has finished; reset before stepping".to_string(),
@@ -891,13 +999,11 @@ impl SimEnv for PhysicsArena {
                 tick: self.clock.tick(),
             });
         }
-        let world_hash = self.compute_hash();
-        Ok(StepOutcome {
+        Ok(AdvanceOutcome {
             tick: self.clock.tick(),
             reward,
             terminated,
             truncated,
-            world_hash,
         })
     }
 

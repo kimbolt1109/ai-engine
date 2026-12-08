@@ -1,5 +1,7 @@
 //! Shared deterministic helpers for the reference environments.
 
+use std::cell::Cell;
+
 use engine_core::hash::HashingSink;
 use engine_core::{
     CanonicalHasher, CanonicalWriter, CoreError, DeterministicRng, SimClock, World, WorldHash,
@@ -43,6 +45,25 @@ pub(crate) fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
+thread_local! {
+    static WORLD_HASHES: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Envelope checksum verifications on this thread, for the tests that pin
+    /// "verify once" on the restore paths.
+    pub(crate) static ENVELOPE_OPENS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Number of canonical environment hashes computed on the calling thread since
+/// it started. A diagnostic that never feeds back into a simulation: tests use
+/// it to prove that skipped hashes really are skipped (`HashPolicy::OnDemand`,
+/// multi-tick protocol steps).
+pub fn world_hash_computations() -> u64 {
+    WORLD_HASHES.with(Cell::get)
+}
+
 /// Canonical hash of one environment state.
 pub(crate) fn hash_state(
     tag: u8,
@@ -53,6 +74,7 @@ pub(crate) fn hash_state(
     world: &World,
     physics: &PhysicsWorld,
 ) -> WorldHash {
+    WORLD_HASHES.with(|count| count.set(count.get().wrapping_add(1)));
     let mut hasher = CanonicalHasher::new();
     hasher.write_u8(PAYLOAD_VERSION);
     hasher.write_u8(tag);
@@ -104,5 +126,7 @@ pub(crate) fn seal(
 
 /// Decodes an envelope and verifies its checksum.
 pub(crate) fn open(bytes: &[u8]) -> Result<WorldSnapshot, CoreError> {
+    #[cfg(test)]
+    ENVELOPE_OPENS.with(|count| count.set(count.get() + 1));
     WorldSnapshot::decode(bytes).map_err(|error| CoreError::Snapshot(error.to_string()))
 }

@@ -15,9 +15,11 @@ pub(crate) mod util;
 pub use arena::{ArenaConfig, PhysicsArena};
 pub use describe::EntityDesc;
 pub use forage::{ForageConfig, MultiAgentForage};
+pub use util::world_hash_computations;
 
 use engine_core::{
-    ActionSpec, EntityId, EnvError, ObservationSpec, SimEnv, Snapshotable, StepOutcome, WorldHash,
+    ActionSpec, AdvanceOutcome, EntityId, EnvError, ObservationSpec, SimEnv, Snapshotable,
+    StepOutcome, WorldHash,
 };
 
 /// Environment selector used by the protocol, FFI and benchmarks.
@@ -136,7 +138,7 @@ impl AnyEnv {
 }
 
 impl Snapshotable for AnyEnv {
-    fn snapshot(&mut self) -> Result<Vec<u8>, engine_core::CoreError> {
+    fn snapshot(&self) -> Result<Vec<u8>, engine_core::CoreError> {
         match self {
             Self::Arena(env) => env.snapshot(),
             Self::Forage(env) => env.snapshot(),
@@ -150,6 +152,8 @@ impl Snapshotable for AnyEnv {
         }
     }
 
+    /// Verifies the envelope checksum once: the tag is read from the opened
+    /// envelope, which is then handed to the matching environment.
     fn from_snapshot(bytes: &[u8]) -> Result<Self, engine_core::CoreError> {
         let snapshot = util::open(bytes)?;
         let mut reader = engine_core::CanonicalReader::new(&snapshot.payload);
@@ -161,10 +165,29 @@ impl Snapshotable for AnyEnv {
         }
         let tag = reader.read_u8()?;
         match tag {
-            util::ARENA_TAG => Ok(Self::Arena(PhysicsArena::from_snapshot(bytes)?)),
-            util::FORAGE_TAG => Ok(Self::Forage(MultiAgentForage::from_snapshot(bytes)?)),
+            util::ARENA_TAG => Ok(Self::Arena(PhysicsArena::load_opened(&snapshot)?)),
+            util::FORAGE_TAG => Ok(Self::Forage(MultiAgentForage::load_opened(&snapshot)?)),
             other => Err(engine_core::CoreError::Snapshot(format!(
                 "unknown environment tag {other}"
+            ))),
+        }
+    }
+
+    fn fork_in_memory(&self) -> Result<Self, engine_core::CoreError> {
+        match self {
+            Self::Arena(env) => env.fork_in_memory().map(Self::Arena),
+            Self::Forage(env) => env.fork_in_memory().map(Self::Forage),
+        }
+    }
+
+    fn restore_from(&mut self, source: &Self) -> Result<(), engine_core::CoreError> {
+        match (self, source) {
+            (Self::Arena(env), Self::Arena(source)) => env.restore_from(source),
+            (Self::Forage(env), Self::Forage(source)) => env.restore_from(source),
+            (target, source) => Err(engine_core::CoreError::Snapshot(format!(
+                "cannot restore a {} environment from a {} one",
+                target.kind(),
+                source.kind()
             ))),
         }
     }
@@ -206,6 +229,13 @@ impl SimEnv for AnyEnv {
         }
     }
 
+    fn advance(&mut self, action: &[f32]) -> Result<AdvanceOutcome, EnvError> {
+        match self {
+            Self::Arena(env) => env.advance(action),
+            Self::Forage(env) => env.advance(action),
+        }
+    }
+
     fn observation(&self) -> &[f32] {
         match self {
             Self::Arena(env) => env.observation(),
@@ -238,4 +268,41 @@ impl SimEnv for AnyEnv {
 /// Creators used by vectorized worlds, the protocol and the FFI layer.
 pub fn create_env(kind: EnvKind) -> Result<AnyEnv, EnvError> {
     AnyEnv::new(kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opens() -> u64 {
+        util::ENVELOPE_OPENS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn restore_paths_verify_the_envelope_checksum_once() {
+        for kind in EnvKind::all() {
+            let mut env = AnyEnv::new(kind).unwrap();
+            env.reset(4).unwrap();
+            let zero = vec![0.0; env.action_spec().dim];
+            for _ in 0..5 {
+                env.step(&zero).unwrap();
+            }
+            let sealed = env.snapshot().unwrap();
+
+            let before = opens();
+            let fork = AnyEnv::from_snapshot(&sealed).unwrap();
+            assert_eq!(opens() - before, 1, "{}: from_snapshot", kind.label());
+            assert_eq!(fork.world_hash(), env.world_hash());
+
+            let before = opens();
+            env.restore(&sealed).unwrap();
+            assert_eq!(opens() - before, 1, "{}: restore", kind.label());
+
+            let before = opens();
+            let _ = env.fork_in_memory().unwrap();
+            let mut other = AnyEnv::new(kind).unwrap();
+            other.restore_from(&env).unwrap();
+            assert_eq!(opens() - before, 0, "{}: in-memory path", kind.label());
+        }
+    }
 }

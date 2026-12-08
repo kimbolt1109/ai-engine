@@ -569,7 +569,9 @@ impl EngineServer {
             let mut outcome = None;
             let mut executed = 0u64;
             for _ in 0..ticks {
-                let step = slot.env.step(action)?;
+                // Intermediate ticks skip the canonical hash; the response carries
+                // the hash of the final state, computed once after the loop.
+                let step = slot.env.advance(action)?;
                 reward += step.reward;
                 if let (Some(sums), Some(rewards)) = (per_agent.as_mut(), slot.env.agent_rewards())
                 {
@@ -596,6 +598,7 @@ impl EngineServer {
                     break;
                 }
             }
+            let world_hash = slot.env.world_hash();
             let elapsed = started.elapsed().as_micros();
             slot.steps = slot.steps.saturating_add(executed);
             slot.micros += elapsed;
@@ -608,7 +611,7 @@ impl EngineServer {
                 "reward": reward,
                 "terminated": outcome.terminated,
                 "truncated": outcome.truncated,
-                "world_hash": outcome.world_hash.to_hex(),
+                "world_hash": world_hash.to_hex(),
                 "events": events,
                 "events_truncated": events_truncated,
             });
@@ -2057,6 +2060,69 @@ mod tests {
             .unwrap();
         assert_eq!(original_tick, 2);
         assert_eq!(event["tick"], original_tick);
+    }
+
+    /// P2-M2: a multi-tick `env/step` advances every tick without hashing and
+    /// hashes the final state once; the digest equals the one that 300 single
+    /// ticks end on.
+    #[test]
+    fn multi_tick_hashes_once() {
+        for (env_type, action) in [
+            ("physics_arena_3d", vec![0.3, 0.1, -0.2]),
+            (
+                "multi_agent_forage",
+                (0..4)
+                    .flat_map(|agent| [0.4 - 0.2 * agent as f32, 0.1, 0.2])
+                    .collect(),
+            ),
+        ] {
+            let mut server = EngineServer::new();
+            let create = |server: &mut EngineServer| {
+                p1_ok(
+                    server,
+                    "env/create",
+                    json!({"env_type": env_type, "seed": 17, "config": {"max_episode_ticks": 100_000}}),
+                )["env_id"]
+                    .as_u64()
+                    .unwrap()
+            };
+            let batched = create(&mut server);
+            let single = create(&mut server);
+
+            let before = engine_envs::world_hash_computations();
+            let big = p1_ok(
+                &mut server,
+                "env/step",
+                json!({"env_id": batched, "action": action, "ticks": 300}),
+            );
+            assert_eq!(
+                engine_envs::world_hash_computations() - before,
+                1,
+                "{env_type}: a 300-tick call must hash exactly once"
+            );
+            assert_eq!(big["ticks_executed"], 300, "{env_type}");
+
+            let before = engine_envs::world_hash_computations();
+            let mut last = Value::Null;
+            for _ in 0..300 {
+                last = p1_ok(
+                    &mut server,
+                    "env/step",
+                    json!({"env_id": single, "action": action, "ticks": 1}),
+                );
+            }
+            assert_eq!(
+                engine_envs::world_hash_computations() - before,
+                300,
+                "{env_type}: 300 one-tick calls hash once each"
+            );
+            assert_eq!(big["tick"], 300);
+            assert_eq!(big["tick"], last["tick"], "{env_type}");
+            assert_eq!(big["world_hash"], last["world_hash"], "{env_type}");
+            assert_eq!(big["observation"], last["observation"], "{env_type}");
+            let queried = p1_ok(&mut server, "world/hash", json!({"env_id": batched}));
+            assert_eq!(queried["world_hash"], big["world_hash"], "{env_type}");
+        }
     }
 
     fn p1_check_rewards(result: &Value, num_agents: usize) -> bool {

@@ -5,10 +5,19 @@
 //! pool. Each environment's seed is derived from
 //! `(master_seed, env_index, episode_count)` with BLAKE3, so scheduling order
 //! can never change a trajectory.
+//!
+//! By default every step also computes each environment's canonical world hash
+//! ([`HashPolicy::EveryTick`]). Callers that only need hashes now and then can
+//! switch to [`HashPolicy::OnDemand`]: steps skip the hash, and
+//! [`VecWorld::compute_world_hashes`] derives it from the current state when
+//! asked, so a stale hash is never handed out.
 
 use std::sync::Arc;
 
-use engine_core::{ActionSpec, CanonicalWriter, EnvError, ObservationSpec, SimEnv, WorldHash};
+use engine_core::{
+    ActionSpec, AdvanceOutcome, CanonicalWriter, EnvError, HashPolicy, ObservationSpec, SimEnv,
+    WorldHash,
+};
 use rayon::prelude::*;
 use rayon::ThreadPool;
 
@@ -69,6 +78,13 @@ pub struct VecWorld<E: SimEnv> {
     terminated: Vec<u8>,
     truncated: Vec<u8>,
     hashes: Vec<WorldHash>,
+    hash_policy: HashPolicy,
+    /// True only while every entry of `hashes` is the hash of its environment's
+    /// current state. Anything that can change an environment without also
+    /// refreshing its hash (an `OnDemand` step, a failed step or reset, and the
+    /// `env_mut`/`envs_mut` accessors) clears it until `compute_world_hashes`
+    /// runs; while false, `hashes` is never exposed.
+    hashes_fresh: bool,
     obs_dim: usize,
     action_dim: usize,
     master_seed: u64,
@@ -152,6 +168,8 @@ impl<E: SimEnv> VecWorld<E> {
             terminated: vec![0; num_envs],
             truncated: vec![0; num_envs],
             hashes: vec![WorldHash::of_bytes(b"uninitialized"); num_envs],
+            hash_policy: HashPolicy::EveryTick,
+            hashes_fresh: true,
             obs_dim,
             action_dim,
             master_seed,
@@ -225,7 +243,57 @@ impl<E: SimEnv> VecWorld<E> {
         &self.truncated
     }
 
+    /// The canonical hash of every environment's current state, or an empty
+    /// slice when they are not known to be current.
+    ///
+    /// Under [`HashPolicy::EveryTick`] every successful step leaves it current.
+    /// Under [`HashPolicy::OnDemand`] it is current only until the next step.
+    /// It is also empty after a failed step or reset and after an environment
+    /// was borrowed mutably through [`Self::env_mut`] or [`Self::envs_mut`];
+    /// [`Self::compute_world_hashes`] fills it. It never returns a stale hash.
     pub fn world_hashes(&self) -> &[WorldHash] {
+        if self.hashes_fresh {
+            &self.hashes
+        } else {
+            &[]
+        }
+    }
+
+    pub fn hash_policy(&self) -> HashPolicy {
+        self.hash_policy
+    }
+
+    /// Chooses whether steps compute the world hash. Switching back to
+    /// `EveryTick` first brings any stale hashes up to date.
+    pub fn set_hash_policy(&mut self, policy: HashPolicy) {
+        self.hash_policy = policy;
+        if policy == HashPolicy::EveryTick {
+            self.compute_world_hashes();
+        }
+    }
+
+    /// Computes (when stale) and returns the hash of every environment's
+    /// current state, byte for byte what `EveryTick` stepping would have
+    /// returned. The result never depends on the thread count.
+    pub fn compute_world_hashes(&mut self) -> &[WorldHash] {
+        if !self.hashes_fresh {
+            let pool = self.pool.clone();
+            let Self { envs, hashes, .. } = self;
+            let refresh = |envs: &mut [E], hashes: &mut [WorldHash]| {
+                envs.par_iter_mut()
+                    .zip(hashes.par_iter_mut())
+                    .for_each(|(env, hash)| *hash = env.world_hash());
+            };
+            match pool {
+                Some(pool) => pool.install(|| refresh(envs, hashes)),
+                None => {
+                    for (env, hash) in envs.iter().zip(hashes.iter_mut()) {
+                        *hash = env.world_hash();
+                    }
+                }
+            }
+            self.hashes_fresh = true;
+        }
         &self.hashes
     }
 
@@ -237,20 +305,31 @@ impl<E: SimEnv> VecWorld<E> {
         self.envs.get(index)
     }
 
+    /// Mutable access to one environment. The caller may change its state, so
+    /// the stored hashes are marked stale until [`Self::compute_world_hashes`].
     pub fn env_mut(&mut self, index: usize) -> Option<&mut E> {
-        self.envs.get_mut(index)
+        let env = self.envs.get_mut(index)?;
+        self.hashes_fresh = false;
+        Some(env)
     }
 
     pub fn envs(&self) -> &[E] {
         &self.envs
     }
 
+    /// Mutable access to every environment. The caller may change any of their
+    /// states, so the stored hashes are marked stale until
+    /// [`Self::compute_world_hashes`].
     pub fn envs_mut(&mut self) -> &mut [E] {
+        self.hashes_fresh = false;
         &mut self.envs
     }
 
     /// Resets every environment with a freshly derived seed.
     pub fn reset_all(&mut self) -> Result<(), VecError> {
+        // A reset that fails part-way leaves earlier environments reset and
+        // later ones untouched, and a failing one reset but not yet hashed.
+        self.hashes_fresh = false;
         let obs_dim = self.obs_dim;
         let master_seed = self.master_seed;
         for index in 0..self.envs.len() {
@@ -272,6 +351,7 @@ impl<E: SimEnv> VecWorld<E> {
             self.truncated[index] = 0;
             self.hashes[index] = self.envs[index].world_hash();
         }
+        self.hashes_fresh = true;
         self.steps = 0;
         Ok(())
     }
@@ -282,6 +362,11 @@ impl<E: SimEnv> VecWorld<E> {
             .envs
             .get_mut(index)
             .ok_or_else(|| VecError::Config(format!("env index {index} is out of range")))?;
+        // Only this environment's hash is refreshed on success, so the flag
+        // returns to its previous value then; a failure after `reset` ran
+        // leaves it cleared.
+        let hashes_were_fresh = self.hashes_fresh;
+        self.hashes_fresh = false;
         let seed = child_seed(self.master_seed, index, self.episode_counts[index]);
         self.episode_counts[index] = self.episode_counts[index].saturating_add(1);
         let _ = env.reset(seed)?;
@@ -298,6 +383,7 @@ impl<E: SimEnv> VecWorld<E> {
         self.terminated[index] = 0;
         self.truncated[index] = 0;
         self.hashes[index] = env.world_hash();
+        self.hashes_fresh = hashes_were_fresh;
         Ok(())
     }
 
@@ -319,12 +405,16 @@ impl<E: SimEnv> VecWorld<E> {
             return Err(VecError::NonFiniteAction { index });
         }
         self.actions.copy_from_slice(actions);
+        // Even a failed step may have advanced some environments past their
+        // stored hash, under either policy.
+        self.hashes_fresh = false;
         let pool = self.pool.clone();
         if let Some(pool) = pool {
             pool.install(|| self.step_parallel())?;
         } else {
             self.step_sequential()?;
         }
+        self.hashes_fresh = self.hash_policy == HashPolicy::EveryTick;
         self.steps = self.envs.len() as u64;
         self.total_steps = self.total_steps.saturating_add(self.steps);
         Ok(())
@@ -334,6 +424,7 @@ impl<E: SimEnv> VecWorld<E> {
         let obs_dim = self.obs_dim;
         let action_dim = self.action_dim;
         let master_seed = self.master_seed;
+        let policy = self.hash_policy;
         let Self {
             envs,
             observations,
@@ -361,6 +452,7 @@ impl<E: SimEnv> VecWorld<E> {
                 &mut episode_counts[index],
                 master_seed,
                 index,
+                policy,
             )?;
         }
         Ok(())
@@ -370,6 +462,7 @@ impl<E: SimEnv> VecWorld<E> {
         let obs_dim = self.obs_dim;
         let action_dim = self.action_dim;
         let master_seed = self.master_seed;
+        let policy = self.hash_policy;
         let Self {
             envs,
             observations,
@@ -412,6 +505,7 @@ impl<E: SimEnv> VecWorld<E> {
                         episodes,
                         master_seed,
                         index,
+                        policy,
                     )
                 },
             )
@@ -431,20 +525,32 @@ fn step_one<E: SimEnv>(
     episode_count: &mut u64,
     master_seed: u64,
     index: usize,
+    policy: HashPolicy,
 ) -> Result<(), VecError> {
-    let outcome = env.step(action)?;
+    let (outcome, stepped_hash) = match policy {
+        HashPolicy::EveryTick => {
+            let outcome = env.step(action)?;
+            let stepped_hash = outcome.world_hash;
+            (AdvanceOutcome::from(outcome), Some(stepped_hash))
+        }
+        HashPolicy::OnDemand => (env.advance(action)?, None),
+    };
     copy_observation(env.observation(), observation, index)?;
     *reward = outcome.reward;
     *terminated = u8::from(outcome.terminated);
     *truncated = u8::from(outcome.truncated);
-    *hash = outcome.world_hash;
+    if let Some(stepped_hash) = stepped_hash {
+        *hash = stepped_hash;
+    }
     if outcome.terminated || outcome.truncated {
         copy_observation(env.observation(), final_observation, index)?;
         let seed = child_seed(master_seed, index, *episode_count);
         *episode_count = episode_count.saturating_add(1);
         let reset_outcome = env.reset(seed)?;
         copy_observation(env.observation(), observation, index)?;
-        *hash = reset_outcome.world_hash;
+        if policy == HashPolicy::EveryTick {
+            *hash = reset_outcome.world_hash;
+        }
     }
     Ok(())
 }
@@ -507,7 +613,7 @@ mod tests {
     }
 
     impl Snapshotable for CountingEnv {
-        fn snapshot(&mut self) -> Result<Vec<u8>, CoreError> {
+        fn snapshot(&self) -> Result<Vec<u8>, CoreError> {
             Ok(self.tick.to_le_bytes().to_vec())
         }
         fn restore(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
@@ -640,5 +746,153 @@ mod tests {
                 actual: 0
             })
         ));
+    }
+
+    #[test]
+    fn provided_in_memory_methods_default_to_the_envelope_path() {
+        let mut env = CountingEnv::new();
+        env.reset(3).unwrap();
+        env.step(&[0.0]).unwrap();
+        env.step(&[0.0]).unwrap();
+        let fork = env.fork_in_memory().unwrap();
+        assert_eq!(fork.tick(), 2);
+        let mut target = CountingEnv::new();
+        target.restore_from(&env).unwrap();
+        assert_eq!(target.tick(), 2);
+        // The provided `advance` is `step` without the hash field.
+        let advanced = env.advance(&[0.0]).unwrap();
+        assert_eq!(advanced.tick, 3);
+        assert!(advanced.terminated);
+        assert_eq!(advanced.reward, 1.0);
+    }
+
+    #[test]
+    fn hash_policy_switches_never_expose_stale_hashes() {
+        let mut world = VecWorld::new(2, 5, 1, || Ok(CountingEnv::new())).unwrap();
+        assert_eq!(world.hash_policy(), HashPolicy::EveryTick);
+        let initial = world.world_hashes().to_vec();
+        assert_eq!(initial.len(), 2);
+
+        world.set_hash_policy(HashPolicy::OnDemand);
+        assert_eq!(
+            world.world_hashes(),
+            initial.as_slice(),
+            "nothing stepped yet"
+        );
+        world.step(&[0.0, 0.0]).unwrap();
+        assert!(world.world_hashes().is_empty());
+        let expected = WorldHash::of_bytes(&1u64.to_le_bytes());
+        assert_eq!(world.compute_world_hashes(), [expected, expected]);
+        assert_eq!(world.world_hashes(), [expected, expected]);
+
+        world.step(&[0.0, 0.0]).unwrap();
+        assert!(world.world_hashes().is_empty());
+        world.set_hash_policy(HashPolicy::EveryTick);
+        let second = WorldHash::of_bytes(&2u64.to_le_bytes());
+        assert_eq!(world.world_hashes(), [second, second]);
+
+        // A failed OnDemand step must not leave claimed-fresh hashes behind.
+        world.set_hash_policy(HashPolicy::OnDemand);
+        assert!(world.step(&[0.0]).is_err());
+        world.env_mut(0).unwrap().observation_len = Some(0);
+        assert!(world.step(&[0.0, 0.0]).is_err());
+        assert!(world.world_hashes().is_empty());
+        world.env_mut(0).unwrap().observation_len = None;
+        assert_eq!(world.compute_world_hashes().len(), 2);
+    }
+
+    fn assert_hashes_match_the_environments(world: &mut VecWorld<CountingEnv>, context: &str) {
+        let truth: Vec<WorldHash> = world.envs().iter().map(|env| env.world_hash()).collect();
+        assert_eq!(world.compute_world_hashes(), truth.as_slice(), "{context}");
+        assert_eq!(world.world_hashes(), truth.as_slice(), "{context}");
+    }
+
+    #[test]
+    fn mutable_environment_access_never_leaves_stale_hashes() {
+        for policy in [HashPolicy::EveryTick, HashPolicy::OnDemand] {
+            let mut world = VecWorld::new(3, 5, 1, || Ok(CountingEnv::new())).unwrap();
+            world.set_hash_policy(policy);
+            world.step(&[0.0; 3]).unwrap();
+            assert_hashes_match_the_environments(&mut world, "after a step");
+
+            // One environment advanced through `env_mut`.
+            world.env_mut(1).unwrap().step(&[0.0]).unwrap();
+            assert!(
+                world.world_hashes().is_empty(),
+                "{policy:?}: env_mut must invalidate the hashes"
+            );
+            assert_hashes_match_the_environments(&mut world, "after env_mut");
+            assert_eq!(
+                world.env(1).unwrap().tick(),
+                2,
+                "the hash must reflect the mutated environment"
+            );
+
+            // Every environment rewound through `envs_mut`.
+            for env in world.envs_mut() {
+                env.reset(9).unwrap();
+            }
+            assert!(
+                world.world_hashes().is_empty(),
+                "{policy:?}: envs_mut must invalidate the hashes"
+            );
+            assert_hashes_match_the_environments(&mut world, "after envs_mut");
+            assert!(world.envs().iter().all(|env| env.tick() == 0));
+
+            // An out-of-range index borrows nothing and keeps the hashes.
+            assert!(world.env_mut(3).is_none());
+            assert_eq!(world.world_hashes().len(), 3);
+
+            // A step makes an EveryTick world current again by itself; an
+            // OnDemand world stays empty until asked.
+            world.step(&[0.0; 3]).unwrap();
+            match policy {
+                HashPolicy::EveryTick => assert_hashes_match_the_environments(&mut world, "step"),
+                HashPolicy::OnDemand => {
+                    assert!(world.world_hashes().is_empty());
+                    assert_hashes_match_the_environments(&mut world, "OnDemand step");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_steps_and_resets_never_leave_stale_hashes() {
+        let mut world = VecWorld::new(2, 5, 1, || Ok(CountingEnv::new())).unwrap();
+        world.step(&[0.0, 0.0]).unwrap();
+        world.env_mut(0).unwrap().observation_len = Some(0);
+        assert_hashes_match_the_environments(&mut world, "before the failure");
+
+        // Environment 0 advances, then its observation is rejected, so the
+        // default EveryTick policy never stored its new hash.
+        assert!(world.step(&[0.0, 0.0]).is_err());
+        assert!(world.world_hashes().is_empty(), "failed EveryTick step");
+        assert_eq!(world.env(0).unwrap().tick(), 2);
+        assert_hashes_match_the_environments(&mut world, "after the failed step");
+
+        // `reset` runs on environment 0 before its observation is rejected.
+        assert!(world.reset_all().is_err());
+        assert!(world.world_hashes().is_empty(), "failed reset_all");
+        assert_eq!(world.env(0).unwrap().tick(), 0);
+        assert_hashes_match_the_environments(&mut world, "after the failed reset_all");
+
+        world.env_mut(0).unwrap().tick = 2;
+        assert_hashes_match_the_environments(&mut world, "before the failed reset_env");
+        assert!(world.reset_env(0).is_err());
+        assert!(world.world_hashes().is_empty(), "failed reset_env");
+        assert_hashes_match_the_environments(&mut world, "after the failed reset_env");
+
+        // A successful single reset keeps current hashes current and leaves
+        // stale ones stale.
+        world.env_mut(0).unwrap().observation_len = None;
+        assert_hashes_match_the_environments(&mut world, "before reset_env");
+        world.step(&[0.0, 0.0]).unwrap();
+        world.reset_env(1).unwrap();
+        assert_hashes_match_the_environments(&mut world, "after reset_env");
+        world.set_hash_policy(HashPolicy::OnDemand);
+        world.step(&[0.0, 0.0]).unwrap();
+        world.reset_env(1).unwrap();
+        assert!(world.world_hashes().is_empty(), "reset_env on stale hashes");
+        assert_hashes_match_the_environments(&mut world, "after reset_env on stale hashes");
     }
 }

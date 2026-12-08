@@ -74,6 +74,11 @@ Full binary snapshots were selected over structural cloning:
 shows fork latency dominating, add an in-memory clone path behind the same
 `Snapshotable` interface and prove hash equality against the envelope path.
 
+**Amended by ADR-007 (P2-M2):** the in-memory clone path this decision
+anticipated now exists. The envelope stays the only path that crosses process
+boundaries and survives restarts, and it stays the reference the clone path is
+proven equal to.
+
 ## ADR-004 — Agent interop: JSON-RPC/MCP vs C ABI
 
 | Interface | Latency profile | Throughput profile | Best use |
@@ -183,3 +188,98 @@ CPU architectures, and `-C target-cpu=native` stays out of scope because fused
 multiply-add contraction could change trajectories. Rapier's private narrow-phase
 caches remain unhashed (D11 gap); the committed-snapshot replay exercises them
 indirectly.
+
+## ADR-007 — In-memory clone fork and on-demand hashing
+
+**Status:** accepted for implementation by the orchestrator (P2-M2, 2026-12-08;
+decide-and-flag, see `docs/ROADMAP.md` "Decisions taken"); owner sign-off
+pending. Amends ADR-003; adds invariant D14 and extends D6, D8 and I6 in
+`INVARIANTS.md`.
+
+**Context.** ADR-003 chose envelope-only branching and sanctioned a clone path
+"if profiling later shows fork latency dominating", on condition that hash
+equality was proven. Branch search (P2-M3) forks an environment many times per
+decision, and an arena tick costs about 18 us, so a 57 us fork (63 us before this
+milestone) is three ticks of overhead per branch, while the canonical world hash
+(6.8 us over 7,694 bytes since P1-M2) is about 40% of every tick even for
+callers that never read it. Rapier's own `PhysicsWorld` does not derive `Clone`,
+and `World` could only produce empty column clones.
+
+**Decision.**
+
+1. **A second, in-memory branch path** behind the same trait.
+   `Snapshotable::fork_in_memory(&self)` and `restore_from(&mut self, &Self)` are
+   provided methods that default to the envelope path, so an environment that
+   never overrides them stays correct. `snapshot` therefore takes `&self`
+   (it never mutated), which also lets one immutable root serve many threads.
+   Arena and forage override both with a field-by-field copy: `World` through the
+   new `ColumnAccess::clone_box` (components must be `Clone`, which `Component`
+   already requires), `PhysicsWorld` through a `SimState` holding exactly the
+   Rapier sets that bincode serializes (bodies, colliders, islands, broad
+   phase, narrow phase, impulse and multibody joints, soft bodies, integration
+   parameters, gravity) plus the entity records, and the clock, RNG, specs and
+   buffers. The pipeline, collision pipeline and CCD solver are workspaces, not
+   state, so a fork starts with fresh ones, exactly as a decode does. A fork
+   carries no pending contact or environment events, again as a restore.
+2. **Equivalence is a CI contract (D14).** Both paths must give the same
+   `world_hash` and bitwise-equal observations at the fork point and the same
+   rewards, flags, events, hashes and observation bits on each of the next 1,000
+   ticks of the golden action table, for arena and forage, forked at ticks 0, 1 and
+   100, through `from_snapshot`, `fork_in_memory`, an in-place `restore` into a
+   used environment and `restore_from` into a used environment
+   (`clone_fork_matches_envelope_fork`). A temporary mutation that replaced the
+   copied narrow phase with an empty one passed the fork-point hash comparison (the
+   narrow phase is not hashed, D11) and made the test fail on the first replayed
+   tick (reward bits differ), so the replay does observe hidden-state drift. Rapier state that bincode drops but `Clone`
+   keeps (workspaces and derived caches) is the residual risk; it is covered only
+   by that equivalence over 1,000 ticks, not by the hash (D11 gap).
+3. **Envelope fixes.** `AnyEnv::from_snapshot` verified the BLAKE3 checksum twice
+   (once to read the tag, once in the environment); it now opens the envelope
+   once and passes it on. Environment `restore` stays transactional (decode,
+   validate and hash-check into a detached environment, then install), and
+   `PhysicsWorld::restore` moves the decoded sets into the existing Rapier world
+   so the pipeline and CCD workspaces survive; the CCD fixed-target cache is
+   invalidated because the colliders changed. `restore_from` replaces the
+   pipeline when the installed state contains joints, because Rapier memoizes
+   joint selection against a pipeline-owned buffer and a cloned memo would trust
+   a buffer another world filled.
+4. **`HashPolicy { EveryTick (default), OnDemand }` and `SimEnv::advance`.**
+   `advance` runs the identical tick and returns an `AdvanceOutcome`, which has
+   no hash field, so a caller that skipped the hash cannot read a stale one.
+   `step` is `advance` plus the hash. `VecWorld::set_hash_policy(OnDemand)` makes
+   steps skip the per-tick hash (an auto-reset still computes the one hash
+   `reset` returns, which is discarded); `world_hashes()` is then empty (never stale) until
+   `compute_world_hashes(&mut self)` derives the hashes from the current state
+   (in parallel on the world's pool, independent of the thread count), and
+   switching back to `EveryTick` refreshes them. The same rule covers every
+   other way an environment can change without its hash being refreshed: a
+   failed step or reset, and a mutable borrow through `env_mut` / `envs_mut`,
+   leave `world_hashes()` empty under either policy until
+   `compute_world_hashes()` runs. The protocol's multi-tick
+   `env/step` advances every tick without hashing and hashes the final state
+   once. `OnDemand` is opt-in for `VecWorld` and search and is never the policy
+   behind the protocol's `world_hash` field.
+
+**Evidence (Windows host, release build, same-session ratios).** Uncontended
+snapshot run (max host load 16%): `snapshot.arena.clone_fork_us` 10.3 us against
+`fork_us` 57.1 us, ratio **0.180** (target <= 0.35; the envelope fork was 63.5 us
+before the single checksum). `st.arena.zero.ondemand` 98.8k against
+`st.arena.zero` 57.6k ticks/s, ratio **1.715** (target >= 1.12; uncontended gate
+PASS). First tick after a restore against the steady tick: envelope restore
+**1.183** (was 1.263 in the same session; target <= 1.10, **not met**), in-memory
+`restore_from` **1.089** (1.098-1.104 on contended runs). The envelope figure is
+not closed by workspace reuse: Rapier's persistent-island `bootstrapped` flag and
+the solver contact graph are serialized (no `serde(skip)` in rapier3d-0.36.1), so
+they are not rebuilt; what bincode drops are workspaces and per-step buffers, worth
+about 0.3-0.4 us of the roughly 3 us extra first tick. The larger share (about
+0.7-1.0 us) is the cache and allocator footprint of decoding the envelope (verify,
+copy, decode, hash check): a decode followed by a restore that carries every cache
+still measures 1.24-1.29 at the environment level (WORKLOG P2-M2 follow-up).
+
+**Consequences.** Two correctness paths exist and can drift; D14's equivalence
+test runs on every change and must be extended for every new environment, joint
+type or Rapier cache that bincode omits. Rapier upgrades must re-prove D14 as
+well as regenerate goldens (ADR-006). A clone fork cannot leave the process, so
+protocol snapshots (`snapshot/create`, `snapshot/fork`) keep using the envelope.
+`Snapshotable::snapshot` and the provided methods are the only trait API change;
+the hash definition, snapshot bytes and goldens are unchanged.

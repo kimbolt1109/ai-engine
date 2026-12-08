@@ -50,7 +50,15 @@ One environment tick:
 4. Environment logic reads body state, updates gameplay components, computes
    rewards and termination.
 5. Observations are written into a preallocated flat `Vec<f32>`.
-6. The clock advances and `world_hash` is recomputed from canonical bytes.
+6. The clock advances. Under the default `HashPolicy::EveryTick`, `step`
+   recomputes `world_hash` from canonical bytes every tick. `SimEnv::advance`
+   runs the identical tick without the hash (and without a hash field in its
+   `AdvanceOutcome`), and `world_hash()` computes it from the current state on
+   request, so a hash can never be stale. `VecWorld::set_hash_policy(OnDemand)`
+   and the protocol's multi-tick `env/step` use that: steps skip the per-tick
+   hash and only the state a caller actually receives is hashed (an auto-reset
+   inside an `OnDemand` step still computes the hash `reset` returns, which is
+   discarded).
 
 No step allocates per-tick Rayon pools, observation vectors or ray directions;
 these live in the environment and are filled in place.
@@ -72,6 +80,38 @@ immediately without re-running collision detection.
 
 `SnapshotStore` is a bounded FIFO with monotonically increasing ids; eviction is
 explicit and `fork_payload` clones the envelope for an independent world.
+
+### Two branch paths (ADR-007)
+
+`Snapshotable` has two interchangeable ways to branch:
+
+- **Envelope path** (`snapshot`, `restore`, `from_snapshot`, `fork`): sealed
+  bytes that cross process boundaries and survive restarts. `AnyEnv::from_snapshot`
+  opens the envelope (and verifies its checksum) once and hands it to the
+  matching environment. `restore` is transactional: the snapshot is decoded,
+  validated and hash-checked into a detached environment first, then moved into
+  the existing one, and `PhysicsWorld::restore` moves the decoded Rapier sets
+  into the existing Rapier world, so the pipeline and CCD workspaces survive.
+- **In-memory path** (`fork_in_memory(&self)`, `restore_from(&mut self,
+  &Self)`): a field-by-field copy without encoding. The provided trait methods
+  take the envelope path; arena and forage override them. `World` is cloned
+  through `ColumnAccess::clone_box`, `PhysicsWorld` copies the Rapier
+  bodies, colliders, islands, broad phase, narrow phase, joints and integration
+  parameters (Rapier's own `PhysicsWorld` is not `Clone`; its pipelines and CCD
+  solver are workspaces, never snapshot state), and clock, RNG and records are
+  copied. `restore_from` keeps the target's warm workspaces; if the source holds
+  joints it starts a fresh pipeline, because Rapier memoizes joint selection
+  against a pipeline-owned buffer. Pending events are not carried over, exactly
+  as after an envelope restore.
+
+Invariant D14 requires the two paths to agree: equal `world_hash` and
+bitwise-equal observations at the fork point and for every later tick. CI proves
+it for both environments on every change (`clone_fork_matches_envelope_fork`), so
+the two code paths cannot drift apart silently. The in-memory path also has the
+cheaper first tick. Measured split (WORKLOG P2-M2 follow-up): the Rapier
+workspaces and caches that bincode does not store account for about a tenth of
+the envelope path's extra first-tick cost; most of the rest is the cache and
+allocator footprint of the decode itself, which no state-level change removes.
 
 ## Determinism
 
@@ -224,10 +264,11 @@ Fixed seeds repeat the same workloads; each memory scenario has its own fresh
 child in every rep so allocator history cannot carry across RSS readings.
 The throughput suite contains:
 
-- Four `st.<env>.<action>.ticks_per_sec` metrics: `arena` and `forage`, each
-  with `zero` and `scripted` actions, using `VecWorld` with one environment and
-  one thread. Each warms up for 300 ticks and times exactly 3,000 ticks with one
-  timer pair. Scripted actions use a fixed 64-row flat table built before
+- Six `st.<env>.<action>.ticks_per_sec` metrics: `arena` and `forage`, each
+  with `zero` and `scripted` actions plus `zero.ondemand` (the zero schedule under
+  `HashPolicy::OnDemand`, which skips the per-tick hash), using `VecWorld` with
+  one environment and one thread. Each warms up for 300 ticks and times exactly
+  3,000 ticks with one timer pair. Scripted actions use a fixed 64-row flat table built before
   warmup from bounded constants, with no RNG or allocation in the table lookup.
 - Twenty-four `vec.<env>.zero.e<num_envs>.t<threads>.env_steps_per_sec` metrics:
   both environments, 64/256/1,024 environments, and 1/2/4/8 threads. Each warms
@@ -241,8 +282,13 @@ The throughput suite contains:
 The `snapshot` suite uses the existing arena setup (seed 42, 100 ticks with
 `[0.1, 0.0, 0.05]`) and 200 inner timings per rep. Each operation's inner median
 is one sample of `snapshot.arena.<create|restore|fork>_us`; its inner p99 is one
-sample of the corresponding `snapshot.arena.<operation>_p99_us` metric.
-`snapshot.arena.bytes` reports sealed snapshot size. The `memory` suite reports
+sample of the corresponding `snapshot.arena.<operation>_p99_us` metric; the
+operations are `create`, `restore`, `fork` (envelope path) and `clone_fork`
+(`fork_in_memory`). Three more metrics come from one long-lived environment that
+is restored from the same tick-100 state 200 times: `snapshot.arena.first_step_after_restore_us`
+(first tick after an envelope `restore`), `snapshot.arena.first_step_after_clone_restore_us`
+(first tick after `restore_from`) and `snapshot.arena.steady_step_us` (median of
+the next three ticks). `snapshot.arena.bytes` reports sealed snapshot size. The `memory` suite reports
 `memory.single100.rss_mb`, `memory.single1000.rss_mb`, `memory.vec128.rss_mb`,
 `memory.vec256.rss_mb`, `memory.marginal_kb_per_env` (the same rep's
 `(vec256_bytes - vec128_bytes) / 128 / 1024`), and

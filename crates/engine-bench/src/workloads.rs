@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::time::Instant;
 
-use engine_core::{EntityId, SimEnv, Snapshotable};
+use engine_core::{EntityId, HashPolicy, SimEnv, Snapshotable};
 use engine_envs::{AnyEnv, EnvKind};
 use engine_physics::{BodyDesc, BodyKind, ColliderShape, PhysicsWorld};
 use engine_snapshot::envelope::WorldSnapshot;
@@ -81,8 +81,13 @@ fn throughput() -> BenchResult<Value> {
         ("arena", EnvKind::PhysicsArena3d),
         ("forage", EnvKind::MultiAgentForage),
     ] {
-        for mode in ["zero", "scripted"] {
+        for (mode, policy) in [
+            ("zero", HashPolicy::EveryTick),
+            ("scripted", HashPolicy::EveryTick),
+            ("zero.ondemand", HashPolicy::OnDemand),
+        ] {
             let mut world = VecWorld::new(1, 7, 1, || AnyEnv::new(kind))?;
+            world.set_hash_policy(policy);
             let columns = world.num_envs() * world.action_dim();
             let actions = if mode == "scripted" {
                 scripted_actions(columns)
@@ -199,6 +204,7 @@ fn snapshots() -> BenchResult<Value> {
     let mut create = Vec::with_capacity(200);
     let mut restore = Vec::with_capacity(200);
     let mut fork = Vec::with_capacity(200);
+    let mut clone_fork = Vec::with_capacity(200);
     let mut snapshot_bytes = 0;
     for _ in 0..200 {
         let started = Instant::now();
@@ -224,9 +230,19 @@ fn snapshots() -> BenchResult<Value> {
         let forked = <AnyEnv as Snapshotable>::from_snapshot(&sealed)?;
         fork.push(started.elapsed().as_secs_f64() * 1_000_000.0);
         black_box(forked);
+
+        let started = Instant::now();
+        let cloned = env.fork_in_memory()?;
+        clone_fork.push(started.elapsed().as_secs_f64() * 1_000_000.0);
+        black_box(cloned);
     }
     let mut metrics = BTreeMap::new();
-    for (operation, timings) in [("create", create), ("restore", restore), ("fork", fork)] {
+    for (operation, timings) in [
+        ("create", create),
+        ("restore", restore),
+        ("fork", fork),
+        ("clone_fork", clone_fork),
+    ] {
         metrics.insert(
             format!("snapshot.arena.{operation}_us"),
             crate::percentile(&timings, 0.5),
@@ -237,7 +253,70 @@ fn snapshots() -> BenchResult<Value> {
         );
     }
     metrics.insert("snapshot.arena.bytes".into(), snapshot_bytes as f64);
+    step_after_restore(&mut metrics)?;
     Ok(response(metrics))
+}
+
+/// Cost of the first tick after a restore against the following steady ticks.
+/// Every iteration restores the same tick-100 snapshot into one long-lived env,
+/// so the ratio isolates what a restore leaves cold (solver and CCD workspaces).
+fn step_after_restore(metrics: &mut BTreeMap<String, f64>) -> BenchResult<()> {
+    const ACTION: [f32; 3] = [0.1, 0.0, 0.05];
+    const ITERATIONS: usize = 200;
+    const STEADY_STEPS: usize = 3;
+    let mut env = AnyEnv::new(EnvKind::PhysicsArena3d)?;
+    env.reset(42)?;
+    for _ in 0..100 {
+        env.step(&ACTION)?;
+    }
+    let sealed = env.snapshot()?;
+    let mut first = Vec::with_capacity(ITERATIONS);
+    let mut steady = Vec::with_capacity(ITERATIONS);
+    for _ in 0..ITERATIONS {
+        env.restore(&sealed)?;
+        let started = Instant::now();
+        env.step(&ACTION)?;
+        first.push(started.elapsed().as_secs_f64() * 1_000_000.0);
+        let mut later = [0.0; STEADY_STEPS];
+        for slot in &mut later {
+            let started = Instant::now();
+            env.step(&ACTION)?;
+            *slot = started.elapsed().as_secs_f64() * 1_000_000.0;
+        }
+        steady.push(crate::percentile(&later, 0.5));
+    }
+    metrics.insert(
+        "snapshot.arena.first_step_after_restore_us".into(),
+        crate::percentile(&first, 0.5),
+    );
+    metrics.insert(
+        "snapshot.arena.steady_step_us".into(),
+        crate::percentile(&steady, 0.5),
+    );
+
+    // The same measurement through the in-memory path: one long-lived scratch
+    // env repeatedly restored from an immutable root at tick 100.
+    let mut root = AnyEnv::new(EnvKind::PhysicsArena3d)?;
+    root.reset(42)?;
+    for _ in 0..100 {
+        root.step(&ACTION)?;
+    }
+    let mut scratch = root.fork_in_memory()?;
+    let mut clone_first = Vec::with_capacity(ITERATIONS);
+    for _ in 0..ITERATIONS {
+        scratch.restore_from(&root)?;
+        let started = Instant::now();
+        scratch.step(&ACTION)?;
+        clone_first.push(started.elapsed().as_secs_f64() * 1_000_000.0);
+        for _ in 0..STEADY_STEPS {
+            scratch.step(&ACTION)?;
+        }
+    }
+    metrics.insert(
+        "snapshot.arena.first_step_after_clone_restore_us".into(),
+        crate::percentile(&clone_first, 0.5),
+    );
+    Ok(())
 }
 
 fn rss_bytes(label: &str) -> BenchResult<u64> {

@@ -329,7 +329,9 @@ pub extern "C" fn ai_engine_vec_world_hashes(
         }
         // SAFETY: non-null and exactly `num_envs` writable u64 slots.
         let out = unsafe { slice::from_raw_parts_mut(out_hashes, num_envs) };
-        for (slot, hash) in out.iter_mut().zip(handle.world.world_hashes()) {
+        // Computes only when a failed step or reset left the cache stale, so the
+        // out buffer always receives the current hashes.
+        for (slot, hash) in out.iter_mut().zip(handle.world.compute_world_hashes()) {
             let bytes = hash.as_bytes();
             *slot = u64::from_le_bytes([
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],

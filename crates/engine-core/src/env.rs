@@ -9,8 +9,16 @@ use crate::spec::{ActionSpec, ObservationSpec};
 
 /// Bit-exact snapshot capability. Envs implement this so that `fork` can
 /// produce an independent copy from snapshot bytes.
+///
+/// There are two interchangeable branch paths. The envelope path (`snapshot`,
+/// `restore`, `from_snapshot`, `fork`) is self-contained: it can cross a process
+/// boundary and survives a restart. The in-memory path (`fork_in_memory`,
+/// `restore_from`) copies live state without encoding it. Invariant D14: for
+/// every environment the two paths yield the same `world_hash` and bitwise-equal
+/// observations, now and for every later tick.
 pub trait Snapshotable: Sized {
-    fn snapshot(&mut self) -> Result<Vec<u8>, CoreError>;
+    /// Sealed, checksummed snapshot bytes of the current state.
+    fn snapshot(&self) -> Result<Vec<u8>, CoreError>;
     fn restore(&mut self, bytes: &[u8]) -> Result<(), CoreError>;
     fn from_snapshot(bytes: &[u8]) -> Result<Self, CoreError>;
 
@@ -19,6 +27,41 @@ pub trait Snapshotable: Sized {
         let bytes = self.snapshot()?;
         Self::from_snapshot(&bytes)
     }
+
+    /// Independent in-memory copy of this environment at the current tick.
+    ///
+    /// The provided implementation takes the envelope path. Environments that
+    /// can copy their state cheaper override it, and the override must be
+    /// equivalent to `fork` (D14).
+    fn fork_in_memory(&self) -> Result<Self, CoreError> {
+        let bytes = self.snapshot()?;
+        Self::from_snapshot(&bytes)
+    }
+
+    /// Replaces this environment's state with a copy of `source`'s current
+    /// state, without encoding it.
+    ///
+    /// The provided implementation takes the envelope path. An override may
+    /// keep reusable scratch memory of `self`, but afterwards `self` must be
+    /// indistinguishable from `source.fork_in_memory()` (D14). On error `self`
+    /// is unchanged.
+    fn restore_from(&mut self, source: &Self) -> Result<(), CoreError> {
+        let bytes = source.snapshot()?;
+        self.restore(&bytes)
+    }
+}
+
+/// When an environment, or a vector of them, computes the canonical
+/// [`WorldHash`] during stepping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HashPolicy {
+    /// Every step returns the hash of the state it produced. The default, and
+    /// the only policy the protocol's `world_hash` field ever uses.
+    #[default]
+    EveryTick,
+    /// Steps skip the hash. It is computed only when asked for, from the
+    /// current state, so it is never stale.
+    OnDemand,
 }
 
 /// Result of one simulation step, without the observation copy.
@@ -29,6 +72,42 @@ pub struct StepOutcome {
     pub terminated: bool,
     pub truncated: bool,
     pub world_hash: WorldHash,
+}
+
+/// Result of advancing one tick without computing the canonical hash.
+///
+/// It carries exactly the fields of [`StepOutcome`] except the hash, so a caller
+/// that skipped hashing cannot read a stale one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdvanceOutcome {
+    pub tick: u64,
+    pub reward: f32,
+    pub terminated: bool,
+    pub truncated: bool,
+}
+
+impl AdvanceOutcome {
+    /// Completes the outcome with the hash of the state it produced.
+    pub fn with_hash(self, world_hash: WorldHash) -> StepOutcome {
+        StepOutcome {
+            tick: self.tick,
+            reward: self.reward,
+            terminated: self.terminated,
+            truncated: self.truncated,
+            world_hash,
+        }
+    }
+}
+
+impl From<StepOutcome> for AdvanceOutcome {
+    fn from(outcome: StepOutcome) -> Self {
+        Self {
+            tick: outcome.tick,
+            reward: outcome.reward,
+            terminated: outcome.terminated,
+            truncated: outcome.truncated,
+        }
+    }
 }
 
 /// Full step result including the flat observation and emitted events.
@@ -84,6 +163,16 @@ pub trait SimEnv: Snapshotable + Send {
 
     /// Advances exactly one fixed tick.
     fn step(&mut self, action: &[f32]) -> Result<StepOutcome, EnvError>;
+
+    /// Advances exactly one fixed tick and does not compute the canonical hash.
+    ///
+    /// The state, observation, events and every returned field are identical to
+    /// `step`; only the hash is left out, so call `world_hash` when it is
+    /// needed. The provided implementation delegates to `step`, so an
+    /// environment that never overrides it stays correct, just not faster.
+    fn advance(&mut self, action: &[f32]) -> Result<AdvanceOutcome, EnvError> {
+        self.step(action).map(AdvanceOutcome::from)
+    }
 
     /// The observation produced by the last `reset`/`step`.
     fn observation(&self) -> &[f32];
