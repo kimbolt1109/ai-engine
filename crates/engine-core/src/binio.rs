@@ -7,6 +7,73 @@
 
 use crate::error::CoreError;
 
+/// Canonical field encoding over an unframed byte sink.
+pub trait CanonicalSink {
+    /// Appends bytes without a length prefix.
+    fn write_raw_bytes(&mut self, value: &[u8]);
+
+    fn write_u8(&mut self, value: u8) {
+        self.write_raw_bytes(&[value]);
+    }
+
+    fn write_bool(&mut self, value: bool) {
+        self.write_u8(u8::from(value));
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        self.write_raw_bytes(&value.to_le_bytes());
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_raw_bytes(&value.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.write_raw_bytes(&value.to_le_bytes());
+    }
+
+    fn write_u128(&mut self, value: u128) {
+        self.write_raw_bytes(&value.to_le_bytes());
+    }
+
+    fn write_i32(&mut self, value: i32) {
+        self.write_raw_bytes(&value.to_le_bytes());
+    }
+
+    fn write_f32(&mut self, value: f32) {
+        assert!(
+            value.is_finite(),
+            "canonical encoding rejects non-finite f32 values"
+        );
+        let normalised = if value == 0.0 { 0.0 } else { value };
+        self.write_raw_bytes(&normalised.to_le_bytes());
+    }
+
+    fn write_f64(&mut self, value: f64) {
+        assert!(
+            value.is_finite(),
+            "canonical encoding rejects non-finite f64 values"
+        );
+        let normalised = if value == 0.0 { 0.0 } else { value };
+        self.write_raw_bytes(&normalised.to_le_bytes());
+    }
+
+    /// Length-prefixed UTF-8 string.
+    fn write_str(&mut self, value: &str) {
+        self.write_bytes(value.as_bytes());
+    }
+
+    /// Length-prefixed bytes, matching the snapshot field framing.
+    fn write_bytes(&mut self, value: &[u8]) {
+        assert!(
+            value.len() <= u32::MAX as usize,
+            "canonical field exceeds the u32 length limit"
+        );
+        self.write_u32(value.len() as u32);
+        self.write_raw_bytes(value);
+    }
+}
+
 /// Append-only canonical writer. All integers are little-endian.
 #[derive(Clone, Debug, Default)]
 pub struct CanonicalWriter {
@@ -25,67 +92,52 @@ impl CanonicalWriter {
     }
 
     pub fn write_u8(&mut self, value: u8) {
-        self.buffer.push(value);
+        CanonicalSink::write_u8(self, value);
     }
 
     pub fn write_bool(&mut self, value: bool) {
-        self.buffer.push(u8::from(value));
+        CanonicalSink::write_bool(self, value);
     }
 
     pub fn write_u16(&mut self, value: u16) {
-        self.buffer.extend_from_slice(&value.to_le_bytes());
+        CanonicalSink::write_u16(self, value);
     }
 
     pub fn write_u32(&mut self, value: u32) {
-        self.buffer.extend_from_slice(&value.to_le_bytes());
+        CanonicalSink::write_u32(self, value);
     }
 
     pub fn write_u64(&mut self, value: u64) {
-        self.buffer.extend_from_slice(&value.to_le_bytes());
+        CanonicalSink::write_u64(self, value);
     }
 
     pub fn write_u128(&mut self, value: u128) {
-        self.buffer.extend_from_slice(&value.to_le_bytes());
+        CanonicalSink::write_u128(self, value);
     }
 
     pub fn write_i32(&mut self, value: i32) {
-        self.buffer.extend_from_slice(&value.to_le_bytes());
+        CanonicalSink::write_i32(self, value);
     }
 
     /// Writes a float canonically: rejects NaN/infinity and folds `-0.0` into
     /// `+0.0` so bitwise-identical physical states hash identically.
     pub fn write_f32(&mut self, value: f32) {
-        assert!(
-            value.is_finite(),
-            "canonical encoding rejects non-finite f32 values"
-        );
-        let normalised = if value == 0.0 { 0.0 } else { value };
-        self.buffer.extend_from_slice(&normalised.to_le_bytes());
+        CanonicalSink::write_f32(self, value);
     }
 
     pub fn write_f64(&mut self, value: f64) {
-        assert!(
-            value.is_finite(),
-            "canonical encoding rejects non-finite f64 values"
-        );
-        let normalised = if value == 0.0 { 0.0 } else { value };
-        self.buffer.extend_from_slice(&normalised.to_le_bytes());
+        CanonicalSink::write_f64(self, value);
     }
 
     /// Length-prefixed UTF-8 string.
     pub fn write_str(&mut self, value: &str) {
-        self.write_bytes(value.as_bytes());
+        CanonicalSink::write_str(self, value);
     }
 
     /// Length-prefixed byte slice. Panics if the slice is larger than
     /// `u32::MAX` bytes, because the length prefix is a `u32`.
     pub fn write_bytes(&mut self, value: &[u8]) {
-        assert!(
-            value.len() <= u32::MAX as usize,
-            "canonical field exceeds the u32 length limit"
-        );
-        self.write_u32(value.len() as u32);
-        self.buffer.extend_from_slice(value);
+        CanonicalSink::write_bytes(self, value);
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -102,6 +154,12 @@ impl CanonicalWriter {
 
     pub fn is_empty(&self) -> bool {
         self.buffer.is_empty()
+    }
+}
+
+impl CanonicalSink for CanonicalWriter {
+    fn write_raw_bytes(&mut self, value: &[u8]) {
+        self.buffer.extend_from_slice(value);
     }
 }
 

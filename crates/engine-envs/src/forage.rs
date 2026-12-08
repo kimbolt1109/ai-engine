@@ -5,6 +5,7 @@
 //! deposits it for the team. Rewards decompose into an individual component
 //! (pickup) and a team component (deposit).
 
+use engine_core::binio::CanonicalSink;
 use engine_core::{
     ActionSpec, CanonicalReader, CanonicalWriter, Component, CoreError, DeterministicRng, EntityId,
     EnvError, ObservationSpec, RngState, SimClock, SimEnv, SimEvent, Snapshotable, StepOutcome,
@@ -156,7 +157,7 @@ pub struct ForageAgent {
 
 impl Component for ForageAgent {
     const NAME: &'static str = "forage::Agent";
-    fn encode(&self, writer: &mut CanonicalWriter) {
+    fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
         writer.write_u8(self.index);
     }
     fn decode(reader: &mut CanonicalReader<'_>) -> Result<Self, CoreError> {
@@ -174,7 +175,7 @@ pub struct ResourceTag {
 
 impl Component for ResourceTag {
     const NAME: &'static str = "forage::Resource";
-    fn encode(&self, writer: &mut CanonicalWriter) {
+    fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
         writer.write_u8(self.index);
     }
     fn decode(reader: &mut CanonicalReader<'_>) -> Result<Self, CoreError> {
@@ -193,7 +194,7 @@ pub struct DropSite {
 
 impl Component for DropSite {
     const NAME: &'static str = "forage::DropSite";
-    fn encode(&self, writer: &mut CanonicalWriter) {
+    fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
         writer.write_f32(self.position[0]);
         writer.write_f32(self.position[1]);
         writer.write_f32(self.radius);
@@ -215,7 +216,7 @@ pub struct TeamScore {
 
 impl Component for TeamScore {
     const NAME: &'static str = "forage::TeamScore";
-    fn encode(&self, writer: &mut CanonicalWriter) {
+    fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
         writer.write_u32(self.deposits);
         writer.write_u32(self.target);
     }
@@ -235,7 +236,7 @@ pub struct Carrying {
 
 impl Component for Carrying {
     const NAME: &'static str = "forage::Carrying";
-    fn encode(&self, writer: &mut CanonicalWriter) {
+    fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
         writer.write_u64(self.resource.raw());
     }
     fn decode(reader: &mut CanonicalReader<'_>) -> Result<Self, CoreError> {
@@ -255,7 +256,7 @@ pub struct HeldBy {
 
 impl Component for HeldBy {
     const NAME: &'static str = "forage::HeldBy";
-    fn encode(&self, writer: &mut CanonicalWriter) {
+    fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
         writer.write_u64(self.agent.raw());
     }
     fn decode(reader: &mut CanonicalReader<'_>) -> Result<Self, CoreError> {

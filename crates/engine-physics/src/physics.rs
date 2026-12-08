@@ -42,6 +42,12 @@ trait HashSink {
     fn write_u32(&mut self, value: u32);
     fn write_u64(&mut self, value: u64);
     fn write_f32(&mut self, value: f32);
+
+    fn write_f32s(&mut self, values: &[f32]) {
+        for value in values {
+            self.write_f32(*value);
+        }
+    }
 }
 
 impl HashSink for CanonicalHasher {
@@ -72,68 +78,52 @@ impl HashSink for CanonicalHasher {
 
 struct BatchedHashSink<'a> {
     hasher: &'a mut CanonicalHasher,
-    buffer: [u8; 1024],
-    len: usize,
 }
 
 impl<'a> BatchedHashSink<'a> {
+    #[inline]
     fn new(hasher: &'a mut CanonicalHasher) -> Self {
-        Self {
-            hasher,
-            buffer: [0; 1024],
-            len: 0,
-        }
+        Self { hasher }
     }
 
-    fn write<const N: usize>(&mut self, bytes: [u8; N]) {
-        if self.len + N > self.buffer.len() {
-            self.flush();
-        }
-        let end = self.len + N;
-        self.buffer[self.len..end].copy_from_slice(&bytes);
-        self.len = end;
-    }
-
-    fn flush(&mut self) {
-        if self.len != 0 {
-            self.hasher.write_bytes(&self.buffer[..self.len]);
-            self.len = 0;
-        }
-    }
-
-    fn finish(mut self) {
-        self.flush();
-    }
+    #[inline]
+    fn finish(self) {}
 }
 
 impl HashSink for BatchedHashSink<'_> {
+    #[inline]
     fn write_u8(&mut self, value: u8) {
-        self.write([value]);
+        self.hasher.write_u8(value);
     }
 
+    #[inline]
     fn write_bool(&mut self, value: bool) {
-        self.write_u8(u8::from(value));
+        self.hasher.write_bool(value);
     }
 
+    #[inline]
     fn write_u16(&mut self, value: u16) {
-        self.write(value.to_le_bytes());
+        self.hasher.write_u16(value);
     }
 
+    #[inline]
     fn write_u32(&mut self, value: u32) {
-        self.write(value.to_le_bytes());
+        self.hasher.write_u32(value);
     }
 
+    #[inline]
     fn write_u64(&mut self, value: u64) {
-        self.write(value.to_le_bytes());
+        self.hasher.write_u64(value);
     }
 
+    #[inline]
     fn write_f32(&mut self, value: f32) {
-        assert!(
-            value.is_finite(),
-            "canonical hashing rejects non-finite f32 values"
-        );
-        let normalised = if value == 0.0 { 0.0 } else { value };
-        self.write(normalised.to_le_bytes());
+        self.hasher.write_f32(value);
+    }
+
+    #[inline]
+    fn write_f32s(&mut self, values: &[f32]) {
+        self.hasher.write_f32s(values);
     }
 }
 
@@ -659,6 +649,18 @@ impl PhysicsWorld {
         out: &mut [f32],
         exclude: Option<EntityId>,
     ) -> Result<(), PhysicsError> {
+        self.cast_rays_distance(origin, directions, max_distance, exclude, out)
+    }
+
+    /// Casts solid rays into the scene, writing only their distances.
+    pub fn cast_rays_distance(
+        &self,
+        origin: [f32; 3],
+        directions: &[[f32; 3]],
+        max_distance: f32,
+        exclude: Option<EntityId>,
+        out: &mut [f32],
+    ) -> Result<(), PhysicsError> {
         if out.len() < directions.len() {
             return Err(PhysicsError::InvalidData(format!(
                 "lidar output buffer has {} slots for {} rays",
@@ -666,10 +668,50 @@ impl PhysicsWorld {
                 directions.len()
             )));
         }
+        if !origin.iter().all(|value| value.is_finite()) {
+            return Err(PhysicsError::InvalidData(
+                "ray origin must be finite".to_string(),
+            ));
+        }
+        if !max_distance.is_finite() || max_distance <= 0.0 {
+            return Err(PhysicsError::InvalidDistance(max_distance));
+        }
+        let origin_vector = Vector::new(origin[0], origin[1], origin[2]);
+        let predicate = |_handle: ColliderHandle, collider: &Collider| {
+            collider.is_enabled()
+                && collider.parent().is_none_or(|parent| {
+                    self.inner
+                        .bodies
+                        .get(parent)
+                        .is_some_and(|body| body.is_enabled())
+                })
+        };
+        let mut filter = QueryFilter::default().predicate(&predicate);
+        if let Some(record) = exclude.and_then(|entity| self.records.get(&entity)) {
+            filter = filter.exclude_rigid_body(record.body);
+        }
+        let pipeline = self.inner.query_pipeline_with_filter(filter);
         for (index, direction) in directions.iter().enumerate() {
-            out[index] = match self.raycast(origin, *direction, max_distance, true, exclude)? {
-                Some(hit) => hit.distance,
-                None => max_distance,
+            if !direction.iter().all(|value| value.is_finite()) {
+                return Err(PhysicsError::InvalidDirection(*direction));
+            }
+            let mut dir = Vector::new(direction[0], direction[1], direction[2]);
+            let length = dir.length();
+            if !length.is_finite() || length < 1e-6 {
+                return Err(PhysicsError::InvalidDirection(*direction));
+            }
+            dir /= length;
+            let ray = Ray {
+                origin: origin_vector,
+                dir,
+            };
+            out[index] = if self.queries_ready {
+                pipeline
+                    .cast_ray(&ray, max_distance, true)
+                    .map_or(max_distance, |(_, distance)| distance)
+            } else {
+                self.direct_raycast_distance(&ray, max_distance, exclude)
+                    .unwrap_or(max_distance)
             };
         }
         Ok(())
@@ -925,9 +967,7 @@ impl PhysicsWorld {
         hasher.write_f32(self.dt);
         hasher.write_bool(self.queries_ready);
         let parameters = &self.inner.integration_parameters;
-        for value in integration_floats(parameters) {
-            hasher.write_f32(value);
-        }
+        hasher.write_f32s(&integration_floats(parameters));
         for value in [
             parameters.num_solver_iterations,
             parameters.num_internal_pgs_iterations,
@@ -1004,9 +1044,7 @@ impl PhysicsWorld {
                 Some(body) => {
                     hasher.write_bool(true);
                     hasher.write_bool(body.is_enabled());
-                    for value in body_floats(body) {
-                        hasher.write_f32(value);
-                    }
+                    hasher.write_f32s(&body_floats(body));
                     hasher.write_u8(body.locked_axes().bits());
                     hasher.write_u8(body.dominance_group() as u8);
                     hasher.write_bool(body.is_ccd_enabled());
@@ -1020,9 +1058,7 @@ impl PhysicsWorld {
                         }
                         Some(RigidBodyAdditionalMassProps::MassProps(properties)) => {
                             hasher.write_u8(2);
-                            for value in mass_properties_floats(*properties) {
-                                hasher.write_f32(value);
-                            }
+                            hasher.write_f32s(&mass_properties_floats(*properties));
                         }
                     }
                 }
@@ -1032,9 +1068,8 @@ impl PhysicsWorld {
                 Some(collider) => {
                     hasher.write_bool(true);
                     hasher.write_bool(collider.is_enabled());
-                    for value in collider_floats(collider) {
-                        hasher.write_f32(value);
-                    }
+                    let (values, len) = collider_float_values(collider);
+                    hasher.write_f32s(&values[..len]);
                     hasher.write_u8(collider.friction_combine_rule() as u8);
                     hasher.write_u8(collider.restitution_combine_rule() as u8);
                     hasher.write_bool(collider.is_sensor());
@@ -1128,49 +1163,78 @@ impl PhysicsWorld {
         }
         best.map(|(handle, hit, _)| (handle, hit))
     }
+
+    fn direct_raycast_distance(
+        &self,
+        ray: &Ray,
+        max_distance: f32,
+        exclude: Option<EntityId>,
+    ) -> Option<f32> {
+        let mut best: Option<(f32, EntityId)> = None;
+        for (entity, record) in &self.records {
+            if Some(*entity) == exclude || !self.record_queryable(record) {
+                continue;
+            }
+            let Some(collider) = self.inner.colliders.get(record.collider) else {
+                continue;
+            };
+            let Some(distance) = cast_ray_distance_on_collider(collider, ray, max_distance) else {
+                continue;
+            };
+            let better = match best {
+                None => true,
+                Some((best_distance, best_entity)) => {
+                    distance < best_distance || (distance == best_distance && *entity < best_entity)
+                }
+            };
+            if better {
+                best = Some((distance, *entity));
+            }
+        }
+        best.map(|(distance, _)| distance)
+    }
 }
 
 // These iterators cover the hash layout; restore validates additional readable
 // floating-point state in rebuild_records.
-fn mass_properties_floats(properties: MassProperties) -> impl Iterator<Item = f32> {
-    properties
-        .local_com
-        .to_array()
-        .into_iter()
-        .chain([properties.inv_mass])
-        .chain(properties.inv_principal_inertia.to_array())
-        .chain(properties.principal_inertia_local_frame.to_array())
+fn mass_properties_floats(properties: MassProperties) -> [f32; 11] {
+    let mut values = [0.0; 11];
+    values[..3].copy_from_slice(&properties.local_com.to_array());
+    values[3] = properties.inv_mass;
+    values[4..7].copy_from_slice(&properties.inv_principal_inertia.to_array());
+    values[7..].copy_from_slice(&properties.principal_inertia_local_frame.to_array());
+    values
 }
 
-fn body_floats(body: &RigidBody) -> impl Iterator<Item = f32> {
+fn body_floats(body: &RigidBody) -> [f32; 47] {
     let properties = body.mass_properties();
     let inertia = properties.effective_world_inv_inertia;
-    body.translation()
-        .to_array()
-        .into_iter()
-        .chain(body.rotation().to_array())
-        .chain(body.linvel().to_array())
-        .chain(body.angvel().to_array())
-        .chain(body.user_force().to_array())
-        .chain(body.user_torque().to_array())
-        .chain([
-            body.linear_damping(),
-            body.angular_damping(),
-            body.gravity_scale(),
-            body.mass(),
-            body.soft_ccd_prediction(),
-        ])
-        .chain(mass_properties_floats(properties.local_mprops))
-        .chain(properties.world_com.to_array())
-        .chain(properties.effective_inv_mass.to_array())
-        .chain([
-            inertia.m11,
-            inertia.m12,
-            inertia.m13,
-            inertia.m22,
-            inertia.m23,
-            inertia.m33,
-        ])
+    let mut values = [0.0; 47];
+    values[..3].copy_from_slice(&body.translation().to_array());
+    values[3..7].copy_from_slice(&body.rotation().to_array());
+    values[7..10].copy_from_slice(&body.linvel().to_array());
+    values[10..13].copy_from_slice(&body.angvel().to_array());
+    values[13..16].copy_from_slice(&body.user_force().to_array());
+    values[16..19].copy_from_slice(&body.user_torque().to_array());
+    values[19..24].copy_from_slice(&[
+        body.linear_damping(),
+        body.angular_damping(),
+        body.gravity_scale(),
+        body.mass(),
+        body.soft_ccd_prediction(),
+    ]);
+    values[24..35].copy_from_slice(&mass_properties_floats(properties.local_mprops));
+    values[35..38].copy_from_slice(&properties.world_com.to_array());
+    values[38..41].copy_from_slice(&properties.effective_inv_mass.to_array());
+    values[41..].copy_from_slice(&[
+        inertia.m11,
+        inertia.m12,
+        inertia.m13,
+        inertia.m22,
+        inertia.m23,
+        inertia.m33,
+    ]);
+    values
 }
 
 fn pose_floats(pose: &Pose) -> [f32; 7] {
@@ -1185,27 +1249,32 @@ fn pose_floats(pose: &Pose) -> [f32; 7] {
     ]
 }
 
-fn collider_floats(collider: &Collider) -> impl Iterator<Item = f32> {
-    [
+fn collider_float_values(collider: &Collider) -> ([f32; 30], usize) {
+    let mut values = [0.0; 30];
+    values[..5].copy_from_slice(&[
         collider.friction(),
         collider.restitution(),
         collider.density(),
         collider.mass(),
         collider.contact_skin(),
-    ]
-    .into_iter()
-    .chain(mass_properties_floats(collider.mass_properties()))
-    .chain(pose_floats(collider.position()))
-    .chain(
-        collider
-            .position_wrt_parent()
-            .map(pose_floats)
-            .into_iter()
-            .flatten(),
-    )
+    ]);
+    values[5..16].copy_from_slice(&mass_properties_floats(collider.mass_properties()));
+    values[16..23].copy_from_slice(&pose_floats(collider.position()));
+    let len = if let Some(parent) = collider.position_wrt_parent() {
+        values[23..].copy_from_slice(&pose_floats(parent));
+        30
+    } else {
+        23
+    };
+    (values, len)
 }
 
-fn integration_floats(parameters: &IntegrationParameters) -> impl Iterator<Item = f32> {
+fn collider_floats(collider: &Collider) -> impl Iterator<Item = f32> {
+    let (values, len) = collider_float_values(collider);
+    values.into_iter().take(len)
+}
+
+fn integration_floats(parameters: &IntegrationParameters) -> [f32; 19] {
     let soft = &parameters.soft_bodies;
     [
         parameters.dt,
@@ -1228,7 +1297,6 @@ fn integration_floats(parameters: &IntegrationParameters) -> impl Iterator<Item 
         soft.recovery.overlap_kept_depth,
         soft.recovery.overlap_progress_margin,
     ]
-    .into_iter()
 }
 
 fn require_finite(
@@ -1258,6 +1326,21 @@ fn cast_ray_on_collider(
     }
     if let Some(capsule) = shape.as_capsule() {
         return capsule.cast_ray_and_get_normal(pose, ray, max_distance, solid);
+    }
+    None
+}
+
+fn cast_ray_distance_on_collider(collider: &Collider, ray: &Ray, max_distance: f32) -> Option<f32> {
+    let shape = collider.shape();
+    let pose = collider.position();
+    if let Some(ball) = shape.as_ball() {
+        return ball.cast_ray(pose, ray, max_distance, true);
+    }
+    if let Some(cuboid) = shape.as_cuboid() {
+        return cuboid.cast_ray(pose, ray, max_distance, true);
+    }
+    if let Some(capsule) = shape.as_capsule() {
+        return capsule.cast_ray(pose, ray, max_distance, true);
     }
     None
 }
@@ -1610,6 +1693,441 @@ mod tests {
                 let mut b = CanonicalHasher::new();
                 second.hash_into(&mut b);
                 assert_eq!(a.finish(), b.finish(), "diverged at tick {tick}");
+            }
+        }
+    }
+
+    #[test]
+    fn cast_rays_distance_matches_raycast() {
+        fn random(state: &mut u64) -> f32 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            (*state >> 40) as f32 / 16_777_216.0
+        }
+
+        let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+        ground(&mut world, entity(1));
+        for (raw, position, shape) in [
+            (2, [-10.0, 2.0, 0.0], ColliderShape::cuboid(0.1, 2.0, 10.0)),
+            (3, [10.0, 2.0, 0.0], ColliderShape::cuboid(0.1, 2.0, 10.0)),
+            (4, [0.0, 2.0, -10.0], ColliderShape::cuboid(10.0, 2.0, 0.1)),
+            (5, [0.0, 2.0, 10.0], ColliderShape::cuboid(10.0, 2.0, 0.1)),
+        ] {
+            world
+                .insert_body(BodyDesc::new(entity(raw), BodyKind::Fixed, shape).at(position))
+                .unwrap();
+        }
+        let observer = entity(11);
+        let disabled = entity(12);
+        for (raw, kind, shape, position) in [
+            (
+                6,
+                BodyKind::Fixed,
+                ColliderShape::ball(0.8),
+                [-3.0, 1.0, -3.0],
+            ),
+            (
+                7,
+                BodyKind::Dynamic,
+                ColliderShape::ball(0.6),
+                [-3.0, 4.0, 1.0],
+            ),
+            (
+                8,
+                BodyKind::Fixed,
+                ColliderShape::cuboid(0.8, 1.0, 0.6),
+                [3.0, 1.0, -3.0],
+            ),
+            (
+                9,
+                BodyKind::Dynamic,
+                ColliderShape::cuboid(0.6, 0.7, 0.8),
+                [3.0, 3.0, 2.0],
+            ),
+            (
+                10,
+                BodyKind::Fixed,
+                ColliderShape::capsule_y(0.6, 0.4),
+                [-1.0, 1.0, 4.0],
+            ),
+            (
+                observer.raw(),
+                BodyKind::Dynamic,
+                ColliderShape::capsule_y(0.5, 0.4),
+                [0.0, 2.0, 0.0],
+            ),
+            (
+                disabled.raw(),
+                BodyKind::Dynamic,
+                ColliderShape::ball(0.9),
+                [0.0, 4.0, -4.0],
+            ),
+        ] {
+            world
+                .insert_body(BodyDesc::new(entity(raw), kind, shape).at(position))
+                .unwrap();
+        }
+        world.set_enabled(disabled, false).unwrap();
+
+        for tick in [0, 100] {
+            if tick != 0 {
+                for _ in 0..100 {
+                    world.step().unwrap();
+                }
+            }
+            assert_eq!(world.queries_ready, tick != 0);
+            let mut state = 0x6a09_e667_f3bc_c909_u64;
+            let mut hits = 0;
+            let mut misses = 0;
+            for group in 0..250 {
+                let mut origin = [
+                    -8.0 + 16.0 * random(&mut state),
+                    0.1 + 5.9 * random(&mut state),
+                    -8.0 + 16.0 * random(&mut state),
+                ];
+                let mut max_distance = 0.25 + 24.0 * random(&mut state);
+                let mut directions = [[0.0; 3]; 4];
+                for direction in &mut directions {
+                    *direction = [
+                        -3.0 + 6.0 * random(&mut state),
+                        -3.0 + 6.0 * random(&mut state),
+                        -3.0 + 6.0 * random(&mut state),
+                    ];
+                }
+                match group % 8 {
+                    0 => origin = [-3.0, 1.0, -3.0],
+                    1 => {
+                        origin = [0.0, 5.0, 0.0];
+                        max_distance = 0.1 + 0.4 * random(&mut state);
+                        for direction in &mut directions {
+                            direction[1] = direction[1].abs() + 0.1;
+                        }
+                    }
+                    _ => {}
+                }
+                let exclude = if group % 2 == 0 { None } else { Some(observer) };
+                let mut distances = [f32::NAN; 4];
+                world
+                    .cast_rays_distance(origin, &directions, max_distance, exclude, &mut distances)
+                    .unwrap();
+                for (index, direction) in directions.iter().enumerate() {
+                    let reference = world
+                        .raycast(origin, *direction, max_distance, true, exclude)
+                        .unwrap();
+                    if reference.is_some() {
+                        hits += 1;
+                    } else {
+                        misses += 1;
+                    }
+                    let expected = reference.map_or(max_distance, |hit| hit.distance);
+                    assert_eq!(
+                        distances[index].to_bits(),
+                        expected.to_bits(),
+                        "tick={tick} ray={} origin={origin:?} direction={direction:?} max={max_distance} exclude={exclude:?}",
+                        group * directions.len() + index
+                    );
+                }
+            }
+            assert!(hits >= 100, "tick={tick}: only {hits}/1000 rays hit");
+            assert!(misses >= 100, "tick={tick}: only {misses}/1000 rays missed");
+            println!("cast_rays_distance tick={tick}: hits={hits}, misses={misses}");
+        }
+    }
+
+    /// Scene of exactly representable faces for the on-face parity tests. The
+    /// returned entity is a dynamic observer and the world holds one disabled
+    /// body, so both exclusion paths matter.
+    fn face_parity_world() -> (PhysicsWorld, EntityId) {
+        let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+        let observer = entity(11);
+        let disabled = entity(12);
+        for (raw, kind, shape, position) in [
+            (
+                1,
+                BodyKind::Fixed,
+                ColliderShape::cuboid(10.0, 0.5, 10.0),
+                [0.0, -0.5, 0.0],
+            ),
+            (
+                2,
+                BodyKind::Fixed,
+                ColliderShape::cuboid(1.0, 1.0, 1.0),
+                [4.0, 1.0, 0.0],
+            ),
+            (
+                3,
+                BodyKind::Fixed,
+                ColliderShape::cuboid(0.5, 1.0, 1.5),
+                [-4.0, 1.0, 2.0],
+            ),
+            (
+                4,
+                BodyKind::Fixed,
+                ColliderShape::ball(1.0),
+                [0.0, 1.0, 4.0],
+            ),
+            (
+                5,
+                BodyKind::Fixed,
+                ColliderShape::capsule_y(0.5, 0.5),
+                [-4.0, 1.0, -4.0],
+            ),
+            (
+                6,
+                BodyKind::Dynamic,
+                ColliderShape::cuboid(0.5, 0.5, 0.5),
+                [0.0, 3.0, -4.0],
+            ),
+            (
+                observer.raw(),
+                BodyKind::Dynamic,
+                ColliderShape::capsule_y(0.5, 0.4),
+                [-6.0, 1.0, -6.0],
+            ),
+            (
+                disabled.raw(),
+                BodyKind::Dynamic,
+                ColliderShape::ball(0.9),
+                [4.0, 1.0, -4.0],
+            ),
+        ] {
+            world
+                .insert_body(BodyDesc::new(entity(raw), kind, shape).at(position))
+                .unwrap();
+        }
+        world
+            .set_rotation(
+                entity(3),
+                [
+                    0.0,
+                    std::f32::consts::FRAC_1_SQRT_2,
+                    0.0,
+                    std::f32::consts::FRAC_1_SQRT_2,
+                ],
+            )
+            .unwrap();
+        world.set_enabled(disabled, false).unwrap();
+        (world, observer)
+    }
+
+    /// Compares one origin and direction set against `raycast`, returning how
+    /// many reference distances were hits and how many were exactly zero.
+    /// Values must be equal everywhere, bit-identical when non-zero, and a zero
+    /// must be `+0.0` even where `raycast` yields `-0.0`.
+    fn assert_distance_parity(
+        world: &PhysicsWorld,
+        origin: [f32; 3],
+        directions: &[[f32; 3]],
+        max_distance: f32,
+        exclude: Option<EntityId>,
+    ) -> (usize, usize) {
+        let mut distances = vec![f32::NAN; directions.len()];
+        world
+            .cast_rays_distance(origin, directions, max_distance, exclude, &mut distances)
+            .unwrap();
+        let mut hits = 0;
+        let mut zeros = 0;
+        for (index, direction) in directions.iter().enumerate() {
+            let reference = world
+                .raycast(origin, *direction, max_distance, true, exclude)
+                .unwrap();
+            hits += usize::from(reference.is_some());
+            let expected = reference.map_or(max_distance, |hit| hit.distance);
+            let context = format!(
+                "queries_ready={} origin={origin:?} direction={direction:?} max={max_distance} exclude={exclude:?}",
+                world.queries_ready
+            );
+            let actual = distances[index];
+            assert!(
+                actual == expected,
+                "distance {actual:?} != raycast {expected:?}, {context}"
+            );
+            if expected == 0.0 {
+                zeros += 1;
+                assert_eq!(
+                    actual.to_bits(),
+                    0,
+                    "a zero distance must be +0.0, {context}"
+                );
+            } else {
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "non-zero distances must be bit-identical, {context}"
+                );
+            }
+        }
+        (hits, zeros)
+    }
+
+    #[test]
+    fn cast_rays_distance_matches_raycast_on_faces_and_axes() {
+        fn random(state: &mut u64) -> f32 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            (*state >> 40) as f32 / 16_777_216.0
+        }
+
+        // Every direction in {-2..=2}^3 except zero: the six axes, the
+        // horizontal fans with dir.y == 0 that the arena's ring-0 lidar uses,
+        // and unnormalised diagonals.
+        let mut directions = Vec::new();
+        for x in -2..=2 {
+            for y in -2..=2 {
+                for z in -2..=2 {
+                    if (x, y, z) != (0, 0, 0) {
+                        directions.push([x as f32, y as f32, z as f32]);
+                    }
+                }
+            }
+        }
+        assert_eq!(directions.len(), 124);
+        assert!(directions.iter().filter(|d| d[1] == 0.0).count() >= 24);
+
+        // Origins on cuboid, ground, ball, capsule and rotated-cuboid surfaces,
+        // on edges and corners, inside shapes, and at the observer's centre.
+        let mut origins = vec![
+            [3.0, 1.0, 0.0],
+            [5.0, 1.0, 0.0],
+            [4.0, 2.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 1.0, 1.0],
+            [4.0, 1.0, -1.0],
+            [3.0, 0.5, 0.25],
+            [4.5, 2.0, -0.5],
+            [3.5, 1.5, 1.0],
+            [3.0, 2.0, 1.0],
+            [5.0, 0.0, -1.0],
+            [4.0, 1.0, 0.0],
+            [-2.75, 0.0, 2.0],
+            [0.0, 0.0, 0.0],
+            [9.5, 0.0, -9.5],
+            [10.0, 0.0, 0.0],
+            [0.0, -0.25, 0.0],
+            [0.0, 1.0, 3.0],
+            [0.0, 2.0, 4.0],
+            [1.0, 1.0, 4.0],
+            [-4.0, 1.0, -3.5],
+            [-4.0, 2.0, -4.0],
+            [-2.5, 1.0, 2.0],
+            [-4.0, 1.0, 2.5],
+            [-4.0, 2.0, 2.0],
+            [-6.0, 1.0, -6.0],
+            [4.0, 1.0, -4.0],
+        ];
+        let mut state = 0x243f_6a88_85a3_08d3_u64;
+        for _ in 0..40 {
+            let mut lattice =
+                |lo: f32, steps: f32| lo + (random(&mut state) * steps).floor() * 0.25;
+            origins.push([lattice(-9.5, 77.0), lattice(0.0, 13.0), lattice(-9.5, 77.0)]);
+        }
+
+        let (mut world, observer) = face_parity_world();
+        let mut total_zeros = 0;
+        for tick in [0, 60] {
+            if tick != 0 {
+                for _ in 0..60 {
+                    world.step().unwrap();
+                }
+            }
+            assert_eq!(world.queries_ready, tick != 0);
+            let mut hits = 0;
+            let mut zeros = 0;
+            for origin in &origins {
+                for max_distance in [0.5, 20.0] {
+                    for exclude in [None, Some(observer)] {
+                        let (new_hits, new_zeros) = assert_distance_parity(
+                            &world,
+                            *origin,
+                            &directions,
+                            max_distance,
+                            exclude,
+                        );
+                        hits += new_hits;
+                        zeros += new_zeros;
+                    }
+                }
+            }
+            println!("cast_rays_distance faces tick={tick}: hits={hits}, zero distances={zeros}");
+            assert!(hits >= 1_000, "tick={tick}: only {hits} rays hit");
+            assert!(zeros >= 100, "tick={tick}: only {zeros} zero distances");
+            total_zeros += zeros;
+        }
+        assert!(total_zeros >= 200);
+    }
+
+    #[test]
+    fn cast_rays_distance_zero_distance_is_positive_zero() {
+        let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+        world
+            .insert_body(BodyDesc::new(
+                entity(1),
+                BodyKind::Fixed,
+                ColliderShape::cuboid(1.0, 1.0, 1.0),
+            ))
+            .unwrap();
+        for ready in [false, true] {
+            if ready {
+                world.step().unwrap();
+            }
+            assert_eq!(world.queries_ready, ready);
+            for (origin, direction) in [
+                ([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
+                ([1.0, 0.2, 0.3], [-1.0, 0.1, 0.0]),
+                ([0.0, 1.0, 0.0], [0.0, -1.0, 0.0]),
+            ] {
+                let mut out = [f32::NAN];
+                world
+                    .cast_rays_distance(origin, &[direction], 20.0, None, &mut out)
+                    .unwrap();
+                let reference = world
+                    .raycast(origin, direction, 20.0, true, None)
+                    .unwrap()
+                    .expect("an origin on the face pointing inward is a hit");
+                assert_eq!(
+                    reference.distance, 0.0,
+                    "queries_ready={ready} origin={origin:?}"
+                );
+                assert_eq!(
+                    out[0].to_bits(),
+                    0,
+                    "queries_ready={ready} origin={origin:?} direction={direction:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cast_rays_distance_matches_raycast_at_long_range() {
+        let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+        world
+            .insert_body(
+                BodyDesc::new(
+                    entity(1),
+                    BodyKind::Fixed,
+                    ColliderShape::cuboid(1.0, 0.5, 1.0),
+                )
+                .at([0.0, 0.5, 0.0]),
+            )
+            .unwrap();
+        for ready in [false, true] {
+            if ready {
+                world.step().unwrap();
+            }
+            assert_eq!(world.queries_ready, ready);
+            for range in [20.0, 100.0, 1_000.0, 10_000.0] {
+                for below_top in [0.1, 0.01, 0.001, 0.0] {
+                    let (hits, _) = assert_distance_parity(
+                        &world,
+                        [-range, 1.0 - below_top, 0.0],
+                        &[[1.0, 0.0, 0.0]],
+                        range * 1.1,
+                        None,
+                    );
+                    assert_eq!(hits, 1, "range={range} below_top={below_top}");
+                }
             }
         }
     }

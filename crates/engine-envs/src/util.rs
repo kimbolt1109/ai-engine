@@ -1,5 +1,6 @@
 //! Shared deterministic helpers for the reference environments.
 
+use engine_core::hash::HashingSink;
 use engine_core::{
     CanonicalHasher, CanonicalWriter, CoreError, DeterministicRng, SimClock, World, WorldHash,
 };
@@ -57,11 +58,10 @@ pub(crate) fn hash_state(
     hasher.write_u8(tag);
     hasher.write_bytes(config_hash.as_bytes());
     hasher.write_bool(done);
-    let mut writer = CanonicalWriter::new();
-    clock.encode(&mut writer);
-    rng.state().encode(&mut writer);
-    world.encode(&mut writer);
-    hasher.write_writer(&writer);
+    let mut sink = HashingSink::new(&mut hasher);
+    clock.encode(&mut sink);
+    rng.state().encode(&mut sink);
+    world.encode(&mut sink);
     physics.hash_into(&mut hasher);
     hasher.finish()
 }

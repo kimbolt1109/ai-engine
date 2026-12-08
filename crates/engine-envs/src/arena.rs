@@ -4,6 +4,7 @@
 //! clean 3-DOF control problem (forward force, strafe force, yaw torque).
 //! Observations are a 16-ray fan, ego kinematics and the goal vector.
 
+use engine_core::binio::CanonicalSink;
 use engine_core::{
     ActionSpec, CanonicalReader, CanonicalWriter, Component, CoreError, DeterministicRng, EntityId,
     EnvError, ObservationSpec, RngState, SimClock, SimEnv, SimEvent, Snapshotable, StepOutcome,
@@ -151,7 +152,7 @@ pub struct Agent {
 
 impl Component for Agent {
     const NAME: &'static str = "arena::Agent";
-    fn encode(&self, writer: &mut CanonicalWriter) {
+    fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
         writer.write_u8(self.index);
     }
     fn decode(reader: &mut CanonicalReader<'_>) -> Result<Self, CoreError> {
@@ -170,7 +171,7 @@ pub struct Goal {
 
 impl Component for Goal {
     const NAME: &'static str = "arena::Goal";
-    fn encode(&self, writer: &mut CanonicalWriter) {
+    fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
         for value in self.position {
             writer.write_f32(value);
         }
@@ -192,7 +193,7 @@ pub struct Obstacle {
 
 impl Component for Obstacle {
     const NAME: &'static str = "arena::Obstacle";
-    fn encode(&self, writer: &mut CanonicalWriter) {
+    fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
         writer.write_bool(self.dynamic);
     }
     fn decode(reader: &mut CanonicalReader<'_>) -> Result<Self, CoreError> {
@@ -210,7 +211,7 @@ pub struct DistanceState {
 
 impl Component for DistanceState {
     const NAME: &'static str = "arena::DistanceState";
-    fn encode(&self, writer: &mut CanonicalWriter) {
+    fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
         writer.write_f32(self.previous);
     }
     fn decode(reader: &mut CanonicalReader<'_>) -> Result<Self, CoreError> {

@@ -30,8 +30,8 @@ small: each registered component type owns a `BTreeMap<EntityId, T>`, so
 iteration is deterministic and snapshots are exact. There is no reflection, no
 GC and no pointer identity. `World::encode` writes each component column in
 entity order, with the columns themselves ordered by component name, through
-`CanonicalWriter`; `World::decode` is transactional and rejects orphan or
-unknown components.
+`CanonicalSink` (a writer for snapshots or a hashing adapter); `World::decode`
+is transactional and rejects orphan or unknown components.
 
 `PhysicsWorld` mirrors each entity's single body and collider. Rapier
 `user_data` packs `entity_raw | (semantic << 64)`, so query results map back to
@@ -78,7 +78,8 @@ explicit and `fork_payload` clones the envelope for an independent world.
 - `SimClock` rejects non-finite or non-positive `dt` and never reads the clock.
 - `DeterministicRng` is ChaCha8 seeded through BLAKE3; its full state is
   serialized into snapshots.
-- `CanonicalHasher` rejects NaN/infinity and normalises `-0.0`.
+- `CanonicalHasher` rejects NaN/infinity, normalises `-0.0`, and batches raw
+  writes in its own fixed 4 KiB inline buffer before updating BLAKE3.
 - Environments and `VecWorld` never iterate hash collections.
 - `VecWorld` derives each child seed from
   `BLAKE3(master_seed ‖ env_index ‖ episode_count)`, so thread scheduling is
@@ -358,10 +359,11 @@ also include canonical config identity cached when the config is applied and
 the `done` flag. Hashing does not re-encode config or allocate new per-tick sensor
 or action buffers.
 
-Physics hashing batches that same canonical byte stream in a fixed 1 KiB stack
-buffer before raw BLAKE3 updates, preserving field order, float encoding and the
-digest without allocating. A shared generic emitter also supports the per-field
-reference path used by equivalence tests.
+Physics hashing emits that same canonical byte stream straight into the
+`CanonicalHasher` 4 KiB inline buffer (P2-M1; P1-M2 used a separate 1 KiB stack
+buffer), preserving field order, float encoding and the digest without
+allocating. A shared generic emitter also supports the per-field reference path
+used by equivalence tests.
 
 Raycasts, lidar, sphere/capsule overlaps and raycast camera capture accept an
 optional observer entity. Direct queries and overlaps skip that entity's record;
@@ -400,3 +402,61 @@ environment at seed 1, tick 100 (`*.snap`, marked `-text` in `.gitattributes`
 so no checkout rewrites the bytes). The action table is integer-only. The CI
 matrix runs the test on `ubuntu-latest` and `windows-latest` from the same
 files; `GOLDEN_REGEN=1` is the only way to rewrite them.
+
+## P2-M1 amendments (2026-12-08)
+
+Hashing preserves the existing byte stream and D13 fixtures. `CanonicalHasher`
+owns a 4 KiB inline buffer, flushes before a write would overflow it and at
+`finish`, and can feed larger slices directly to BLAKE3 after flushing. Its
+public `write_bytes` remains raw. `binio::CanonicalSink` supplies the shared
+typed encoding and u32 length prefixes for byte/string fields; both
+`CanonicalWriter` and `hash::HashingSink` implement it. Clock, RNG and ECS
+encoders use that sink, with an object-safe sink boundary for component columns.
+
+Both environments' `util::hash_state` now sends clock, RNG and ECS encoding
+directly through `HashingSink`, without an intermediate writer or heap scratch
+buffer. The header remains payload version, environment tag, raw 32-byte config
+hash and done flag, followed by the same clock/RNG/ECS bytes and physics hash.
+RNG seeds and ECS column names retain their u32 length prefixes. Snapshot
+writers and envelope framing are unchanged. VecWorld auto-reset uses the
+`world_hash` returned by `reset` instead of hashing the reset state a second time.
+
+`PhysicsWorld::cast_rays_distance(origin, directions, max_distance, exclude, out)`
+validates the origin, maximum distance and output length once, constructs the
+enabled-body predicate and observer filter once, and normalizes each direction
+with the same arithmetic as `raycast`. It uses solid no-normal casts and writes
+`max_distance` for misses. Before the first step or after insertion, direct
+shape casts preserve the distance-then-EntityId tie-break; later queries use the
+BVH. `lidar_distances` delegates to this path. Parity with
+`raycast(..., solid=true).distance` is tested on 1,000 random rays at ticks 0 and
+100 (bit-identical, including disabled bodies and origins inside shapes) and on
+axis-aligned, horizontal (`dir.y == 0`) and lattice directions from origins on and
+inside cuboid, ground, ball, capsule and rotated-cuboid surfaces (equal values,
+bit-identical when non-zero). The one bit-level difference: a zero distance is
+always `+0.0`, whereas `raycast` returns `-0.0` when the origin lies exactly on a
+cuboid face and the ray points into it (parry's cuboid-with-normal path versus
+`Aabb::cast_local_ray`). Parity is tested out to 10,000 units; beyond about
+100,000 units parry's `f32` BVH slab test can miss a face that `raycast` still
+reports for a ray that grazes it, and the distance-only path then writes
+`max_distance` (the arena lidar range is 20). INVARIANTS.md I8 has the details.
+
+The allocation test in `engine-ffi` counts only the measuring thread's
+alloc/alloc_zeroed/realloc calls. The budget is <= 9/tick in release (CI runs
+`cargo test --release -p engine-ffi --test alloc_budget`; measured 5.778
+scripted / 5.000 zero) and <= 14/tick in debug (measured 10.778 / 10.000), the
+difference being the 5/tick that Rapier's `cfg(debug_assertions)` validators
+`debug_validate_solver_graph` and `debug_validate_body_qualify_info` add.
+Debug assertions stay on for rapier3d/parry3d. All remaining measured
+allocations originate in Rapier/Parry; no engine-owned allocations were observed
+in either measured window. WORKLOG records the exact source/count breakdown.
+
+Hash-path tuning (P2-M1 round 2) keeps the byte stream identical: body, collider,
+mass-property and integration floats are gathered into fixed arrays and appended
+with one `CanonicalHasher::write_f32s` call per group (one finiteness check, then
+packed little-endian bits with `-0.0` folded; any non-finite value falls back to
+scalar `write_f32`, so the panic message and the already-written prefix are
+unchanged). The hasher fills its buffer completely before each BLAKE3 update, so
+updates stay 4 KiB-aligned and BLAKE3 can batch four chunks per update. An arena
+`world_hash` covers 7,694 bytes (556 environment/ECS + 7,138 physics); BLAKE3 over
+those bytes alone measures about 3.8-4.1 us on the reference host, which bounds
+how far hashing can drop without changing the hash definition.

@@ -442,9 +442,9 @@ fn step_one<E: SimEnv>(
         copy_observation(env.observation(), final_observation, index)?;
         let seed = child_seed(master_seed, index, *episode_count);
         *episode_count = episode_count.saturating_add(1);
-        let _ = env.reset(seed)?;
+        let reset_outcome = env.reset(seed)?;
         copy_observation(env.observation(), observation, index)?;
-        *hash = env.world_hash();
+        *hash = reset_outcome.world_hash;
     }
     Ok(())
 }

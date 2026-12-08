@@ -9,7 +9,7 @@ use rand::RngCore;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
-use crate::binio::{CanonicalReader, CanonicalWriter};
+use crate::binio::{CanonicalReader, CanonicalSink};
 use crate::error::CoreError;
 
 /// Snapshot-safe RNG state.
@@ -20,7 +20,7 @@ pub struct RngState {
 }
 
 impl RngState {
-    pub fn encode(&self, writer: &mut CanonicalWriter) {
+    pub fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
         writer.write_bytes(&self.seed);
         writer.write_u128(self.word_pos);
     }
@@ -114,6 +114,7 @@ impl DeterministicRng {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::binio::CanonicalWriter;
 
     #[test]
     fn same_seed_same_stream() {

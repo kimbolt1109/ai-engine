@@ -1,6 +1,6 @@
 //! Fixed-timestep simulation clock.
 
-use crate::binio::{CanonicalReader, CanonicalWriter};
+use crate::binio::{CanonicalReader, CanonicalSink};
 use crate::error::CoreError;
 
 /// A fixed-timestep clock. `dt` never varies after construction and is never
@@ -52,7 +52,7 @@ impl SimClock {
         self.tick = tick;
     }
 
-    pub fn encode(&self, writer: &mut CanonicalWriter) {
+    pub fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
         writer.write_u64(self.tick);
         writer.write_f32(self.dt_seconds);
     }
@@ -76,6 +76,7 @@ impl Default for SimClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::binio::CanonicalWriter;
 
     #[test]
     fn sim_clock_is_fixed_step() {

@@ -32,6 +32,8 @@ jobs:
         run: cargo test --workspace
       - name: Tests (vision-cpu)
         run: cargo test --workspace --features vision-cpu
+      - name: Allocation budget (release)
+        run: cargo test --release -p engine-ffi --test alloc_budget
       - name: Golden fixtures (cross-OS)
         run: cargo test -p engine-envs --test golden
       - name: Golden fixtures unchanged

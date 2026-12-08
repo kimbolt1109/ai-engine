@@ -6,14 +6,15 @@
 //! There is no hash map iteration anywhere in the simulation path.
 //!
 //! ```
-//! use engine_core::{Component, World, CanonicalWriter, CanonicalReader, CoreError};
+//! use engine_core::{Component, World, CanonicalReader, CoreError};
+//! use engine_core::binio::CanonicalSink;
 //!
 //! #[derive(Clone, Debug, PartialEq)]
 //! struct Health(f32);
 //!
 //! impl Component for Health {
 //!     const NAME: &'static str = "demo::Health";
-//!     fn encode(&self, w: &mut CanonicalWriter) { w.write_f32(self.0); }
+//!     fn encode<S: CanonicalSink + ?Sized>(&self, w: &mut S) { w.write_f32(self.0); }
 //!     fn decode(r: &mut CanonicalReader<'_>) -> Result<Self, CoreError> {
 //!         Ok(Health(r.read_f32()?))
 //!     }
@@ -29,7 +30,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::binio::{CanonicalReader, CanonicalWriter};
+use crate::binio::{CanonicalReader, CanonicalSink, CanonicalWriter};
 use crate::entity::{EntityAllocator, EntityId};
 use crate::error::CoreError;
 use crate::hash::WorldHash;
@@ -40,10 +41,10 @@ pub const WORLD_FORMAT_VERSION: u8 = 1;
 /// A component is plain data with a canonical codec.
 ///
 /// The codec is what makes bit-exact snapshots and hashes possible: floats go
-/// through the canonical writer, which normalises `-0.0` and rejects NaN.
+/// through the canonical sink, which normalises `-0.0` and rejects NaN.
 pub trait Component: Clone + Send + Sync + 'static {
     const NAME: &'static str;
-    fn encode(&self, writer: &mut CanonicalWriter);
+    fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S);
     fn decode(reader: &mut CanonicalReader<'_>) -> Result<Self, CoreError>
     where
         Self: Sized;
@@ -64,7 +65,7 @@ impl<T: Component> Default for Column<T> {
 trait ColumnAccess: Send + Sync {
     fn name(&self) -> &'static str;
     fn len(&self) -> usize;
-    fn encode_entries(&self, writer: &mut CanonicalWriter);
+    fn encode_entries(&self, writer: &mut dyn CanonicalSink);
     fn decode_entries(
         &mut self,
         reader: &mut CanonicalReader<'_>,
@@ -86,7 +87,7 @@ impl<T: Component> ColumnAccess for Column<T> {
         self.entries.len()
     }
 
-    fn encode_entries(&self, writer: &mut CanonicalWriter) {
+    fn encode_entries(&self, writer: &mut dyn CanonicalSink) {
         for (entity, component) in &self.entries {
             writer.write_u64(entity.raw());
             component.encode(writer);
@@ -293,7 +294,7 @@ impl World {
 
     /// Canonical encoding of the whole world: format version, allocator state,
     /// live ids, then every registered column in name order.
-    pub fn encode(&self, writer: &mut CanonicalWriter) {
+    pub fn encode<S: CanonicalSink>(&self, writer: &mut S) {
         writer.write_u8(WORLD_FORMAT_VERSION);
         writer.write_u64(self.allocator.next_raw());
         writer.write_u32(self.alive.len() as u32);
@@ -416,7 +417,7 @@ mod tests {
 
     impl Component for Position {
         const NAME: &'static str = "test::Position";
-        fn encode(&self, writer: &mut CanonicalWriter) {
+        fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
             writer.write_f32(self.x);
             writer.write_f32(self.y);
             writer.write_f32(self.z);
@@ -437,7 +438,7 @@ mod tests {
 
     impl Component for Label {
         const NAME: &'static str = "test::Label";
-        fn encode(&self, writer: &mut CanonicalWriter) {
+        fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
             writer.write_str(&self.name);
         }
         fn decode(reader: &mut CanonicalReader<'_>) -> Result<Self, CoreError> {
