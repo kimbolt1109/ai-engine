@@ -490,6 +490,9 @@ out-of-range integers return `-32602` instead of wrapping.
 string. Observation and action buffers are contiguous `f32` slices so Python
 and RL trainers avoid JSON overhead.
 
+ABI v2 (P3-M1) is additive: see "P3-M1 amendments" below and the header's
+conventions block. `python/ai_engine` wraps it with ctypes and numpy.
+
 ## Release benchmark harness
 
 `engine-bench` runs suites in fresh child processes and aggregates repeated
@@ -761,3 +764,102 @@ updates stay 4 KiB-aligned and BLAKE3 can batch four chunks per update. An arena
 `world_hash` covers 7,694 bytes (556 environment/ECS + 7,138 physics); BLAKE3 over
 those bytes alone measures about 3.8-4.1 us on the reference host, which bounds
 how far hashing can drop without changing the hash definition.
+
+## P3-M1 amendments (2026-12-08)
+
+### FFI v2
+
+The v1 symbols and `scripts/test_ffi.py` are untouched. v2 adds ten entry points
+(`ai_engine_vec_create_ex`, `_step2`, `_spec_json`, `_reset_env`, `_reseed`,
+`_snapshot_env`, `_restore_env`, `_world_hashes32`, `_set_hash_policy` and
+`ai_engine_branch_rollout`) with these conventions, all in `engine-ffi`:
+
+- Every buffer travels with its length in elements. `check_buffer` validates null,
+  length, alignment and address-space overflow; `ensure_disjoint` rejects
+  overlapping buffers (two live slices over one allocation, one of them mutable,
+  would be undefined behaviour); both run before the world is touched, so a
+  rejected call changes nothing. An optional buffer is `NULL` with length 0.
+- Variable-size outputs (`spec_json`, `snapshot_env`) write the needed size to
+  `*out_len` on every call, so `NULL` with capacity 0 is a size query and an
+  undersized buffer is `-1` with the size still reported.
+- `step2` reports `terminated` and `truncated` as separate byte arrays. The
+  optional `final_obs` holds the observation an ended episode ended on and, for
+  every other row, the returned observation (never stale data). The optional
+  per-agent rewards come from `VecWorld::agent_rewards`, read inside `step_one`
+  before the auto-reset clears the environment's own copy.
+- `ai_engine_vec_create_ex` takes the protocol's `config` object and an explicit
+  thread count. The validation lives in `engine_envs::config` and is shared with
+  the stdio protocol (its `parse_*_config` are now thin wrappers that map
+  `ConfigError` onto the unchanged `-32602` error), so both surfaces accept and
+  reject exactly the same configurations. One thread steps inline with no pool.
+- `ai_engine_branch_rollout` runs `BranchRunner` over `BranchInput::Actions` from
+  one environment of the handle, root read-only, on a runner cached in the handle
+  (rebuilt only when the thread count changes). `AiBranchOutputs` is a `repr(C)`
+  struct with a `struct_size` field so a layout change is detected, not misread.
+- `reset_env(handle, index, seed, ...)` is `VecWorld::reset_env_with_seed`: an
+  explicit seed that leaves the `(master_seed, env_index, episode_count)` sequence
+  of `reset_all`, `reset_env` and the auto-resets untouched. `reseed(handle,
+  master_seed)` is the other half: it replaces the master seed and restarts every
+  episode count at 0 (states, observations and hashes are untouched), so the
+  seeds of all later derived resets, auto-resets included, depend on that seed
+  alone. `reseed` plus an explicit `reset_env` per environment is what makes a
+  seeded run reproducible. `restore_env` decodes and checks the snapshot (kind,
+  observation and action sizes, per-agent width, and that its episode has not
+  ended) before `restore_from` adopts it, so a bad snapshot changes nothing. A
+  finished-episode snapshot, which only a standalone environment can produce
+  (the world auto-resets its own), is refused: an environment will not step again
+  until it is reset and the world only auto-resets after a step, so adopting it
+  would fail every later `step`/`step2` with `-2` until that index was reset,
+  while the failed calls still advanced the other environments. Use `reset_env`
+  to start a new episode.
+
+`SimEnv::agent_rewards` (provided, `None`) lets `VecWorld` size a per-agent reward
+buffer once from the freshly reset environments (`agents_per_env`, 0 for the
+arena, 4 for forage by default); the buffer is `num_envs * max(1, agents)` so the
+parallel step can zip it by chunks.
+
+### Python package
+
+`python/ai_engine` is ctypes plus numpy; Gymnasium and PettingZoo are optional
+extras and are imported only when `make_vec`, `make` or `make_parallel` is used.
+`VecEngine` owns one handle and persistent numpy buffers whose addresses are
+computed once, so `step_into()` allocates nothing and costs one 15-argument ctypes
+call. Because the library holds those raw addresses, the buffer attributes (`obs`,
+`rewards`, `terminated`, `truncated`, `final_obs`, `agent_rewards`, `actions`) are
+read-only descriptors over private arrays that the engine keeps referenced for its
+whole life: assigning or deleting one raises `AttributeError` (rebinding would have
+left the library writing to, or `actions` reading from, an array numpy had freed),
+and assigning `actions` copies into the existing array. A read costs one
+descriptor call; `step_into()` itself uses only the cached address tuple, so the
+measured call path is unchanged. `make_vec` returns a `gymnasium.vector.VectorEnv` with `SAME_STEP`
+autoreset: `info["final_obs"]` (with the `_final_obs` mask) is the observation
+the old episode ended on. Spaces come from `ai_engine_vec_spec_json`: a float32
+action `Box` with the environment's bounds and an unbounded observation `Box` (the
+engine reports no observation bounds). A seeded reset makes the whole run a
+function of the seed, as Gymnasium's own vector envs do: `reset(seed=s)` calls
+`VecEngine.reseed(s)` (master seed `s`, episode counts back to 0), seeds
+environment `i` with `s + i` through `reset_env`, and re-seeds the env's
+`np_random` with `s`, so the seeds of every later `SAME_STEP` auto-reset are
+`(s, i, episodes since the reset)` and not a function of `make_vec(seed=...)` or
+of how long the object has run. A list of per-environment seeds starts
+environment `i` from `seeds[i]`; the engine keeps one master seed, so the
+auto-reset seeds then depend on a hash of the whole list. An unseeded reset draws
+seeds from `np_random` (seeded by `make_vec(seed=...)` or by the last seeded
+reset) and leaves the derived sequence running, so unseeded runs are reproducible
+as well. `make_parallel` is a PettingZoo `ParallelEnv` for forage (one team
+episode: all agents end together, then `agents` is empty until `reset()`).
+
+### Benchmarks
+
+`vec_inproc` (an `engine-ffi` example) steps the same `VecWorld` with no FFI and
+no Python, and in `serve` mode stays alive so `scripts/bench_ffi.py` can alternate
+short windows of `ai_engine_vec_step2` and the in-process loop in one run. In
+`ffi` mode it calls `ai_engine_vec_step2` from Rust, which isolates the cost of
+the Rust FFI layer (measured equal to the in-process loop within noise: 17.9 vs
+17.9 us per call at one environment) from the cost of ctypes and Python (about
+4 us per call, the remainder of the gap). The gate compares the median of
+per-round paired ratios, because two windows of one round share the host's state
+while two separate medians do not, and single-thread comparisons pin both
+processes to one logical CPU: without it a long-lived process parked on a core
+shared with a busy neighbour measured up to 2.1x slower than a fresh one (same
+code, same session; WORKLOG P3-M1).

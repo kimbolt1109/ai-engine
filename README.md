@@ -227,12 +227,62 @@ response bytes, call counts and persistent environment deltas.
 
 ```bash
 cargo build -p engine-ffi
-python scripts/test_ffi.py
+python scripts/test_ffi.py                 # ABI v1 smoke test (unchanged)
+python -I -m pytest python/tests           # package tests: numpy + pytest only
 ```
 
 The header is `crates/engine-ffi/include/ai_engine.h`. Every function validates
 pointers and lengths, catches panics, and returns `0` or a negative code;
 `ai_engine_last_error()` carries a thread-local message.
+
+### ABI v2 (additive; every v1 symbol is unchanged)
+
+| Function | What it adds |
+|---|---|
+| `ai_engine_vec_create_ex(env_type, config_json, num_envs, seed, num_threads)` | the protocol's `config` object (same validation, so `1e20` is an error, not a crash) and a thread count; `1` steps inline with no pool |
+| `ai_engine_vec_step2(...)` | `terminated` and `truncated` as separate byte arrays, an optional `final_obs` (the observation an episode ended on, before the auto-reset) and optional per-agent rewards; every buffer carries its length |
+| `ai_engine_vec_spec_json` | dimensions, action bounds and names, observation field layout, `num_agents`, `max_episode_ticks` |
+| `ai_engine_vec_reset_env(handle, index, seed, out_obs, len)` | an explicit-seed reset of one environment |
+| `ai_engine_vec_reseed(handle, master_seed)` | sets the master seed and restarts the episode counts, so later derived resets (auto-resets included) depend on that seed alone |
+| `ai_engine_vec_snapshot_env`, `ai_engine_vec_restore_env` | sealed snapshots with a size query; restore is atomic and refuses a corrupt, mismatching or finished-episode snapshot |
+| `ai_engine_vec_world_hashes32`, `ai_engine_vec_set_hash_policy` | the full 32-byte BLAKE3 hashes; `OnDemand` hashing |
+| `ai_engine_branch_rollout` | parallel what-if rollouts from one environment, root untouched, results independent of the thread count |
+
+Buffers are passed with their length in elements; a null pointer, a wrong length,
+an out-of-range index or overlapping buffers return `-1` before anything is
+touched. Variable-size outputs use a size query (`NULL` with capacity `0`).
+
+### Python (`python/`, ctypes + numpy)
+
+```bash
+cargo build --release -p engine-ffi
+pip install -e "python[gymnasium]"         # or python[pettingzoo]; numpy alone gives ai_engine.VecEngine
+```
+
+```python
+import ai_engine
+
+envs = ai_engine.make_vec("physics_arena_3d", num_envs=8, seed=0)   # gymnasium.vector.VectorEnv
+obs, info = envs.reset(seed=0)
+obs, reward, terminated, truncated, info = envs.step(envs.action_space.sample())
+# autoreset_mode SAME_STEP: info["final_obs"][i] (mask info["_final_obs"]) is the
+# observation the finished episode ended on; terminated and truncated are separate.
+
+env = ai_engine.make_parallel(seed=0)      # PettingZoo ParallelEnv for multi_agent_forage
+```
+
+Gymnasium and PettingZoo are optional extras (`pyproject.toml`); `import ai_engine`
+and `ai_engine.VecEngine` need only numpy. `examples/ppo_cleanrl_style.py` is a
+CleanRL-style PPO that bootstraps truncated episodes from `final_obs`.
+
+`python scripts/bench_ffi.py` (and `python python/tests/bench_vec.py`, its gate
+suite) times `ai_engine_vec_step2` from Python against the in-process
+`VecWorld` in the same run (alternating windows against a live baseline
+process; single-thread runs pin both to one CPU). Gates: 256 environments on 8 threads reach at least 0.90x of the
+in-process env-steps/s, and one environment on 1 thread costs at most 1.30x the
+in-process per-call time. Build with `cargo build --release -p engine-ffi
+--example vec_inproc` first. On a loaded host the harness reports `INCONCLUSIVE`
+(exit 2) instead of a verdict; see WORKLOG P3-M1 for the measured ratios.
 
 ## Build modes
 

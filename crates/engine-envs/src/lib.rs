@@ -7,12 +7,15 @@
 
 /// 3D walled arena with lidar and a goal.
 pub mod arena;
+/// JSON configuration shared by the protocol and the C ABI.
+pub mod config;
 mod describe;
 /// Multi-agent resource collection and drop-off.
 pub mod forage;
 pub(crate) mod util;
 
 pub use arena::{ArenaConfig, PhysicsArena};
+pub use config::{ConfigError, EnvConfig};
 pub use describe::EntityDesc;
 pub use forage::{ForageConfig, MultiAgentForage};
 pub use util::world_hash_computations;
@@ -259,6 +262,10 @@ impl SimEnv for AnyEnv {
 
     fn is_done(&self) -> bool {
         AnyEnv::is_done(self)
+    }
+
+    fn agent_rewards(&self) -> Option<&[f32]> {
+        AnyEnv::agent_rewards(self)
     }
 
     fn entity_translation(&self, entity: EntityId) -> Option<[f32; 3]> {

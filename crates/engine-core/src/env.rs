@@ -196,6 +196,13 @@ pub trait SimEnv: Snapshotable + Send {
         None
     }
 
+    /// Per-agent rewards of the last `reset`/`step`/`advance`, in agent order,
+    /// for multi-agent environments. Their sum is the scalar reward. `None` for
+    /// single-agent environments, whose only reward is the scalar one.
+    fn agent_rewards(&self) -> Option<&[f32]> {
+        None
+    }
+
     fn tick(&self) -> u64;
     fn world_hash(&self) -> WorldHash;
 

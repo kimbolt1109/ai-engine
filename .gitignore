@@ -8,3 +8,5 @@ __pycache__/
 *.pyc
 /spikes/*.exe
 /spikes/*.pdb
+.pytest_cache/
+*.egg-info/

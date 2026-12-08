@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-engine"
+version = "0.1.0"
+description = "Python bindings for the headless, deterministic AI engine: numpy core, optional Gymnasium and PettingZoo adapters"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT OR Apache-2.0" }
+dependencies = ["numpy>=1.23"]
+
+[project.optional-dependencies]
+# Both adapters are optional: `import ai_engine` and `ai_engine.VecEngine` work
+# with numpy alone.
+gymnasium = ["gymnasium>=1.1"]
+pettingzoo = ["pettingzoo>=1.25", "gymnasium>=1.1"]
+test = ["pytest>=7"]
+examples = ["gymnasium>=1.1", "torch"]
+
+[tool.setuptools.packages.find]
+include = ["ai_engine*"]
+
+[tool.setuptools.package-data]
+# Drop the cdylib built by `cargo build --release -p engine-ffi` next to the
+# package (or set AI_ENGINE_LIB) and it is found at import time.
+ai_engine = ["*.dll", "*.so", "*.dylib"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -116,3 +116,66 @@ fn steady_state_arena_allocations_per_tick_within_budget() {
         "zero-action allocations/tick {zero} > {budget}"
     );
 }
+
+/// The FFI layer allocates nothing per call: `ai_engine_vec_step2` on one inline
+/// thread costs exactly the allocations of the environment's own tick, with the
+/// optional `final_obs` buffer requested (M1: no per-tick buffer allocation).
+#[test]
+fn ffi_step2_adds_no_allocations_to_the_environment_tick() {
+    use std::ffi::CString;
+    use std::ptr::{null, null_mut};
+
+    use engine_ffi::{ai_engine_vec_create_ex, ai_engine_vec_destroy, ai_engine_vec_step2};
+
+    const WARMUP: usize = 100;
+    const TICKS: usize = 500;
+    let name = CString::new("physics_arena_3d").unwrap();
+    let handle = ai_engine_vec_create_ex(name.as_ptr(), null(), 1, 42, 1);
+    assert!(!handle.is_null());
+    let actions = [0.0f32; 3];
+    let mut obs = vec![0.0f32; 29];
+    let mut final_obs = vec![0.0f32; 29];
+    let mut reward = [0.0f32];
+    let mut terminated = [0u8];
+    let mut truncated = [0u8];
+    let mut step = || {
+        let code = ai_engine_vec_step2(
+            handle,
+            actions.as_ptr(),
+            actions.len(),
+            obs.as_mut_ptr(),
+            obs.len(),
+            reward.as_mut_ptr(),
+            1,
+            terminated.as_mut_ptr(),
+            1,
+            truncated.as_mut_ptr(),
+            1,
+            final_obs.as_mut_ptr(),
+            final_obs.len(),
+            null_mut(),
+            0,
+        );
+        assert_eq!(code, 0);
+        assert!(terminated[0] == 0 && truncated[0] == 0);
+    };
+    for _ in 0..WARMUP {
+        step();
+    }
+    ALLOCATIONS.with(|count| count.set(Some(0)));
+    let measurement = Measurement;
+    for _ in 0..TICKS {
+        step();
+    }
+    let allocations = ALLOCATIONS.with(|count| count.get().unwrap());
+    drop(measurement);
+    ai_engine_vec_destroy(handle);
+
+    let per_call = allocations as f64 / TICKS as f64;
+    let environment = allocations_per_tick(false);
+    println!("step2 allocations/call: {per_call:.6}; environment tick alone: {environment:.6}");
+    assert!(
+        (per_call - environment).abs() < 0.05,
+        "step2 allocated {per_call}/call against {environment}/tick for the environment alone"
+    );
+}

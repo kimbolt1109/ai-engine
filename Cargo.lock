@@ -204,6 +204,7 @@ dependencies = [
  "engine-physics",
  "engine-snapshot",
  "libm",
+ "serde_json",
 ]
 
 [[package]]
@@ -213,6 +214,7 @@ dependencies = [
  "engine-core",
  "engine-envs",
  "engine-vec",
+ "serde_json",
 ]
 
 [[package]]

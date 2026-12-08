@@ -1225,6 +1225,10 @@ impl SimEnv for MultiAgentForage {
         self.done
     }
 
+    fn agent_rewards(&self) -> Option<&[f32]> {
+        Some(&self.agent_rewards)
+    }
+
     fn entity_translation(&self, entity: EntityId) -> Option<[f32; 3]> {
         // Same source as `entity_descriptions`: the drop site has no body.
         if let Some(site) = self.world.get::<DropSite>(entity) {

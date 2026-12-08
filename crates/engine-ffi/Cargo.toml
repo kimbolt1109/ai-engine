@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 engine-core.workspace = true
 engine-envs.workspace = true
 engine-vec.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
