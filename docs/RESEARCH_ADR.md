@@ -92,6 +92,37 @@ are flat and documented so the C ABI copies them directly. Shared memory is
 not implemented; `VecWorld` inside the caller's process covers the same need
 without an IPC protocol.
 
+**Amendment (P2-M4, 2026-12-08): the MCP contract.** The JSON-RPC/MCP side is now
+a typed contract rather than a pass-through:
+
+- Hand-written Draft 2020-12 `inputSchema`/`outputSchema` for every tool
+  (`crates/engine-protocol/src/tools.rs`), with no schema-generation dependency.
+  `tools/list` is sent whole, so the schemas are budgeted to 16 KiB; the output
+  schemas therefore name the fields clients rely on and allow extras, and `until`
+  is typed in full only in `env_step` (`env_step_batch` and `search_rollout` type
+  its outline and the parsers check the rest). No input schema has a root
+  `oneOf`/`anyOf`/`allOf`, because Anthropic's API rejects such a tool definition
+  with a 400 that fails the whole request; the root-level exclusions live in the
+  descriptions and the parsers, and `env_create` pairs `config` with `env_type`
+  by parser. Schema validity is necessary, not sufficient (INVARIANTS.md I11).
+- `tools/call` returns `structuredContent` and a matching text block; every failure
+  after the tool name resolves is an `isError` result whose text is the JSON error
+  object. Unknown tools remain JSON-RPC `-32602`.
+- `initialize` negotiates within `{2025-06-18, 2025-11-25}` and answers
+  `2025-11-25` otherwise. The 2026-07-28 revision is published on
+  modelcontextprotocol.io (checked 2026-12-08; it describes stateless requests,
+  `server/discover` and per-request `_meta`), so the server is dual-era: a request
+  whose `params._meta` carries `io.modelcontextprotocol/protocolVersion` is served
+  statelessly (`resultType`, caching hints, `-32022` for an unsupported version);
+  everything else follows the handshake. Only the MCP-defined methods gain
+  era-specific fields; engine methods are identical in both eras.
+- The conformance script (`scripts/check_mcp_conformance.py`) is the guard against
+  schema drift: a schema-driven generator, output validation, schema-invalid
+  mutations, a drift table and a sweep that breaks a valid call of every tool one
+  place at a time (the server must refuse each break except the documented
+  leniencies) all run in CI against the default release server and a `vision-cpu`
+  server.
+
 ## ADR-005 — Memory footprint vs Unreal Engine
 
 | Unreal subsystem | Headless equivalent | Budget / status |

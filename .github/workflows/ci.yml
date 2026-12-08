@@ -14,8 +14,10 @@ jobs:
         include:
           - os: ubuntu-latest
             python: python3
+            exe: ''
           - os: windows-latest
             python: python
+            exe: .exe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -44,3 +46,15 @@ jobs:
         run: cargo build -p engine-ffi
       - name: FFI smoke test
         run: ${{ matrix.python }} scripts/test_ffi.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: MCP conformance (release server)
+        run: |
+          cargo build --release -p engine-protocol
+          python -m pip install jsonschema
+          python -I scripts/check_mcp_conformance.py target/release/engine-server${{ matrix.exe }}
+      - name: MCP conformance (vision-cpu server)
+        run: |
+          cargo build -p engine-protocol --features vision-cpu --bin engine-server
+          python -I scripts/check_mcp_conformance.py target/debug/engine-server${{ matrix.exe }}

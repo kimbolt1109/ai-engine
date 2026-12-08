@@ -26,6 +26,7 @@ use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
 use crate::search;
+use crate::tools::{self, Tool};
 
 /// JSON-RPC / server error.
 #[derive(Debug, Clone)]
@@ -74,6 +75,11 @@ impl RpcError {
             .with_data(json!({"limit": limit.into(), "current": current.into()}))
     }
 
+    fn unsupported_version(requested: Value) -> Self {
+        Self::new(-32022, "Unsupported protocol version")
+            .with_data(json!({"supported": tools::SUPPORTED_VERSIONS, "requested": requested}))
+    }
+
     #[cfg(not(feature = "vision-cpu"))]
     fn feature_disabled() -> Self {
         Self::new(
@@ -90,7 +96,7 @@ impl RpcError {
         Self::new(-32003, format!("snapshot {snapshot_id} does not exist"))
     }
 
-    fn to_value(&self) -> Value {
+    pub(crate) fn to_value(&self) -> Value {
         let mut value = json!({"code": self.code, "message": self.message});
         if let Some(data) = &self.data {
             if let Some(map) = value.as_object_mut() {
@@ -318,34 +324,45 @@ impl EngineServer {
             .get("method")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::invalid_request("missing `method`"))?;
-        let params = request.get("params").cloned().unwrap_or(Value::Null);
+        let mut params = request.get("params").cloned().unwrap_or(Value::Null);
+        let stateless = take_request_meta(method, &mut params)?;
+        let result = self.dispatch_method(method, &params)?;
+        if stateless || method == "server/discover" {
+            Ok(stateless_result(method, result))
+        } else {
+            Ok(result)
+        }
+    }
+
+    fn dispatch_method(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
         match method {
-            "initialize" => Ok(self.initialize(&params)),
+            "initialize" => Ok(self.initialize(params)),
+            "server/discover" => Ok(self.discover()),
             "notifications/initialized" => Ok(json!({})),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tool_definitions()})),
-            "tools/call" => self.tools_call(&params),
+            "tools/list" => Ok(json!({"tools": tools::listed()})),
+            "tools/call" => self.tools_call(params),
             "engine/info" => self.info(),
-            "env/create" => self.env_create(&params),
-            "env/close" => self.env_close(&params),
-            "env/list" => self.env_list(&params),
-            "env/reset" => self.env_reset(&params),
-            "env/step" => self.env_step(&params),
-            "env/step_batch" => self.env_step_batch(&params),
-            "search/rollout" => self.search_rollout(&params),
-            "world/query" => self.world_query(&params),
-            "world/hash" => self.world_hash(&params),
-            "snapshot/create" => self.snapshot_create(&params),
-            "snapshot/restore" => self.snapshot_restore(&params),
-            "snapshot/fork" => self.snapshot_fork(&params),
-            "snapshot/list" => self.snapshot_list(&params),
-            "snapshot/delete" => self.snapshot_delete(&params),
-            "snapshot/diff" => self.snapshot_diff(&params),
-            "sensor/capture" => self.sensor_capture(&params),
-            "env/metrics" => self.env_metrics(&params),
+            "env/create" => self.env_create(params),
+            "env/close" => self.env_close(params),
+            "env/list" => self.env_list(params),
+            "env/reset" => self.env_reset(params),
+            "env/step" => self.env_step(params),
+            "env/step_batch" => self.env_step_batch(params),
+            "search/rollout" => self.search_rollout(params),
+            "world/query" => self.world_query(params),
+            "world/hash" => self.world_hash(params),
+            "snapshot/create" => self.snapshot_create(params),
+            "snapshot/restore" => self.snapshot_restore(params),
+            "snapshot/fork" => self.snapshot_fork(params),
+            "snapshot/list" => self.snapshot_list(params),
+            "snapshot/delete" => self.snapshot_delete(params),
+            "snapshot/diff" => self.snapshot_diff(params),
+            "sensor/capture" => self.sensor_capture(params),
+            "env/metrics" => self.env_metrics(params),
             #[cfg(test)]
             "test/panic" => {
-                let env_id = required_u64(as_object(&params)?, "env_id")?;
+                let env_id = required_u64(as_object(params)?, "env_id")?;
                 let _ = self.slot_mut(env_id)?;
                 panic!("test/panic for env {env_id}");
             }
@@ -354,18 +371,20 @@ impl EngineServer {
     }
 
     fn initialize(&self, params: &Value) -> Value {
-        let version = params
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .unwrap_or("2024-11-05");
+        let version = tools::negotiate(params.get("protocolVersion").and_then(Value::as_str));
         json!({
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": false}},
-            "serverInfo": {
-                "name": "ai-engine",
-                "version": env!("CARGO_PKG_VERSION"),
-            },
-            "instructions": "Headless deterministic 3D simulation. Call tools/list for the schema.",
+            "serverInfo": server_info(),
+            "instructions": SERVER_INSTRUCTIONS,
+        })
+    }
+
+    fn discover(&self) -> Value {
+        json!({
+            "supportedVersions": tools::SUPPORTED_VERSIONS,
+            "capabilities": {"tools": {}},
+            "instructions": SERVER_INSTRUCTIONS,
         })
     }
 
@@ -375,17 +394,40 @@ impl EngineServer {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::invalid_params("`name` must be a string"))?;
-        let arguments = map.get("arguments").cloned().unwrap_or(json!({}));
-        let method = tools()
-            .iter()
-            .find(|(tool, _)| *tool == name)
-            .map(|(_, method)| *method)
+        let tool = tools::find(name)
             .ok_or_else(|| RpcError::invalid_params(format!("unknown tool `{name}`")))?;
-        let result = self.dispatch(&json!({"method": method, "params": arguments, "id": 1}))?;
-        Ok(json!({
-            "content": [{"type": "text", "text": result.to_string()}],
-            "isError": false,
-        }))
+        let outcome = self.call_tool(tool, map.get("arguments"));
+        Ok(tools::call_result(outcome))
+    }
+
+    /// Runs one tool. Every failure after the tool name resolves is reported to
+    /// the caller as an `isError` result, not as a JSON-RPC error.
+    fn call_tool(&mut self, tool: &Tool, arguments: Option<&Value>) -> Result<Value, RpcError> {
+        let none = Value::Object(Map::new());
+        let arguments = match arguments {
+            None | Some(Value::Null) => &none,
+            Some(value) if value.is_object() => value,
+            Some(_) => {
+                return Err(RpcError::invalid_params(
+                    "`arguments` must be a JSON object",
+                ))
+            }
+        };
+        if let (Some(allowed), Some(map)) = (tool.closed_keys(), arguments.as_object()) {
+            let unknown: Vec<&String> = map
+                .keys()
+                .filter(|key| !allowed.contains(&key.as_str()))
+                .collect();
+            if !unknown.is_empty() {
+                return Err(RpcError::invalid_params(format!(
+                    "unknown arguments for `{}`; allowed arguments: {}",
+                    tool.name,
+                    allowed.join(", ")
+                ))
+                .with_data(json!({"unknown": unknown, "allowed": allowed})));
+            }
+        }
+        self.dispatch_method(tool.method, arguments)
     }
 
     fn info(&self) -> Result<Value, RpcError> {
@@ -412,7 +454,13 @@ impl EngineServer {
                 "snapshot/fork", "sensor/capture", "env/metrics", "env/close", "env/list",
                 "snapshot/list", "snapshot/delete", "search/rollout", "snapshot/diff"
             ],
-            "mcp": {"protocol_version": "2024-11-05", "tools": tools().len()},
+            "mcp": {
+                "supported_versions": tools::SUPPORTED_VERSIONS,
+                "handshake_versions": tools::HANDSHAKE_VERSIONS,
+                "stateless_versions": [tools::MODERN_VERSION],
+                "protocol_version": tools::LATEST_HANDSHAKE_VERSION,
+                "tools": tools::listed_count(),
+            },
         }))
     }
 
@@ -756,8 +804,7 @@ impl EngineServer {
                 .ok_or_else(|| RpcError::invalid_params("keep must be an array"))?;
             let mut seen = BTreeSet::new();
             for index in indices {
-                let index = index
-                    .as_u64()
+                let index = json_u64(index)
                     .and_then(|n| usize::try_from(n).ok())
                     .filter(|n| *n < branches.len())
                     .ok_or_else(|| RpcError::invalid_params("keep index out of range"))?;
@@ -910,21 +957,36 @@ impl EngineServer {
         if let Some(raw) = optional_u64(map, "entity_id")? {
             descriptions.retain(|desc| desc.entity.raw() == raw);
         }
-        if let Some(component) = map.get("component").and_then(Value::as_str) {
-            let role = component_role(component)?;
-            descriptions.retain(|desc| desc.role == role);
+        match map.get("component") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(component)) => {
+                let role = component_role(component)?;
+                descriptions.retain(|desc| desc.role == role);
+            }
+            Some(other) => {
+                return Err(RpcError::invalid_params("`component` must be a string")
+                    .with_data(json!({"expected":"string","got":other})));
+            }
         }
-        if let Some(center) = map.get("center") {
-            let center = f32_array(center)?;
-            if center.len() != 3 {
-                return Err(RpcError::invalid_params("center must be [x, y, z]"));
-            }
-            let radius = number_field(map, "radius")?
-                .ok_or_else(|| RpcError::invalid_params("`center` requires `radius`"))?
-                as f32;
-            if radius < 0.0 {
-                return Err(RpcError::invalid_params("radius must be non-negative"));
-            }
+        let center = map
+            .get("center")
+            .map(|center| {
+                let center = f32_array(center)?;
+                if center.len() == 3 {
+                    Ok(center)
+                } else {
+                    Err(RpcError::invalid_params("center must be [x, y, z]"))
+                }
+            })
+            .transpose()?;
+        // Checked with or without `center`, so a bad radius is never ignored.
+        let radius = number_field(map, "radius")?.map(|radius| radius as f32);
+        if radius.is_some_and(|radius| radius < 0.0) {
+            return Err(RpcError::invalid_params("radius must be non-negative"));
+        }
+        if let Some(center) = center {
+            let radius =
+                radius.ok_or_else(|| RpcError::invalid_params("`center` requires `radius`"))?;
             descriptions.retain(|desc| {
                 desc.position.is_some_and(|position| {
                     let dx = position[0] - center[0];
@@ -1225,12 +1287,11 @@ impl EngineServer {
     fn env_metrics(&self, params: &Value) -> Result<Value, RpcError> {
         let map = params.as_object();
         let only = match map.and_then(|map| map.get("env_id")) {
+            None | Some(Value::Null) => None,
             Some(value) => Some(
-                value
-                    .as_u64()
+                json_u64(value)
                     .ok_or_else(|| RpcError::invalid_params("`env_id` must be a u64"))?,
             ),
-            None => None,
         };
         if let Some(env_id) = only {
             if !self.envs.contains_key(&env_id) {
@@ -1465,45 +1526,67 @@ fn error_response(id: Value, error: RpcError) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": error.to_value()}).to_string()
 }
 
-fn tools() -> &'static [(&'static str, &'static str)] {
-    &[
-        ("engine_info", "engine/info"),
-        ("env_create", "env/create"),
-        ("env_close", "env/close"),
-        ("env_list", "env/list"),
-        ("env_reset", "env/reset"),
-        ("env_step", "env/step"),
-        ("env_step_batch", "env/step_batch"),
-        ("search_rollout", "search/rollout"),
-        ("world_query", "world/query"),
-        ("world_hash", "world/hash"),
-        ("snapshot_create", "snapshot/create"),
-        ("snapshot_restore", "snapshot/restore"),
-        ("snapshot_fork", "snapshot/fork"),
-        ("snapshot_list", "snapshot/list"),
-        ("snapshot_delete", "snapshot/delete"),
-        ("snapshot_diff", "snapshot/diff"),
-        ("sensor_capture", "sensor/capture"),
-        ("env_metrics", "env/metrics"),
-    ]
+const SERVER_INSTRUCTIONS: &str =
+    "Headless deterministic 3D simulation. Call tools/list for typed schemas; \
+env_create returns the handles and action layout the other tools use.";
+const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+
+fn server_info() -> Value {
+    json!({"name": "ai-engine", "version": env!("CARGO_PKG_VERSION")})
 }
 
-fn tool_definitions() -> Vec<Value> {
-    let mut definitions = Vec::new();
-    for (name, method) in tools() {
-        if *name == "sensor_capture" && !engine_vision::VISION_CPU_ENABLED {
-            continue;
-        }
-        definitions.push(json!({
-            "name": name,
-            "description": format!("Calls the `{method}` JSON-RPC method."),
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": true,
-            },
-        }));
+/// Removes `_meta` from request params and reports whether the request is
+/// stateless, meaning it names a protocol version in `_meta`. A named version
+/// must be the stateless revision; every other request is handshake-era.
+fn take_request_meta(method: &str, params: &mut Value) -> Result<bool, RpcError> {
+    let Some(map) = params.as_object_mut() else {
+        return Ok(false);
+    };
+    if !map.get("_meta").is_some_and(Value::is_object) {
+        return Ok(false);
     }
-    definitions
+    let Some(Value::Object(meta)) = map.remove("_meta") else {
+        return Ok(false);
+    };
+    let Some(version) = meta.get(META_VERSION) else {
+        return Ok(false);
+    };
+    if version.as_str() != Some(tools::MODERN_VERSION) {
+        return Err(RpcError::unsupported_version(version.clone()));
+    }
+    // `server/discover` is the version probe, so it tolerates thin metadata.
+    if method != "server/discover" && !meta.get(META_CAPABILITIES).is_some_and(Value::is_object) {
+        return Err(RpcError::invalid_params(format!(
+            "`_meta` requires `{META_CAPABILITIES}` as an object"
+        )));
+    }
+    Ok(true)
+}
+
+/// Adds the stateless-era fields to the results of the MCP-defined methods.
+/// Engine methods keep their result shape in every era.
+fn stateless_result(method: &str, mut result: Value) -> Value {
+    if !matches!(
+        method,
+        "server/discover" | "tools/list" | "tools/call" | "ping"
+    ) {
+        return result;
+    }
+    if let Some(map) = result.as_object_mut() {
+        map.insert("resultType".to_string(), json!("complete"));
+        map.insert(
+            "_meta".to_string(),
+            json!({ META_SERVER_INFO: server_info() }),
+        );
+        if matches!(method, "server/discover" | "tools/list") {
+            // Schemas and versions are fixed for the life of the process.
+            map.insert("ttlMs".to_string(), json!(3_600_000));
+            map.insert("cacheScope".to_string(), json!("public"));
+        }
+    }
+    result
 }
 
 pub(crate) fn as_object(params: &Value) -> Result<&Map<String, Value>, RpcError> {
@@ -1512,16 +1595,38 @@ pub(crate) fn as_object(params: &Value) -> Result<&Map<String, Value>, RpcError>
         .ok_or_else(|| RpcError::invalid_params("params must be a JSON object"))
 }
 
+/// Largest float that is exactly an integer and survives the `f64` round trip
+/// of every smaller integer.
+const MAX_FLOAT_INTEGER: f64 = 9_007_199_254_740_992.0;
+
+/// A JSON number the way JSON Schema's `integer` type reads it: `2` and `2.0`
+/// are both the integer 2, so a client that serialises a whole number as a float
+/// (`json.dumps(4 / 2)`) is not rejected for a call the schema accepts. Integral
+/// floats are taken up to 2^53; larger or fractional numbers are not integers.
+pub(crate) fn json_u64(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|number| {
+                number.is_finite()
+                    && *number >= 0.0
+                    && *number <= MAX_FLOAT_INTEGER
+                    && number.fract() == 0.0
+            })
+            .map(|number| number as u64)
+    })
+}
+
 pub(crate) fn required_u64(map: &Map<String, Value>, key: &str) -> Result<u64, RpcError> {
     map.get(key)
-        .and_then(Value::as_u64)
+        .and_then(json_u64)
         .ok_or_else(|| RpcError::invalid_params(format!("`{key}` must be a non-negative integer")))
 }
 
 fn optional_u64(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, RpcError> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+        Some(value) => json_u64(value).map(Some).ok_or_else(|| {
             RpcError::invalid_params(format!("`{key}` must be a non-negative integer"))
         }),
     }
@@ -4646,5 +4751,666 @@ mod p2m3_tests {
             ok(&mut server, "world/hash", json!({"env_id":env_id})),
             before
         );
+    }
+}
+
+#[cfg(test)]
+mod p2m4_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    const META: &str = "io.modelcontextprotocol/protocolVersion";
+    const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
+
+    fn rpc(server: &mut EngineServer, method: &str, params: Value) -> Value {
+        let line = server
+            .handle_line(
+                &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
+            )
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn call_tool(server: &mut EngineServer, name: &str, arguments: Value) -> Value {
+        let response = rpc(
+            server,
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+        );
+        assert!(response.get("error").is_none(), "{response}");
+        response["result"].clone()
+    }
+
+    fn created_arena(server: &mut EngineServer) -> u64 {
+        let result = call_tool(server, "env_create", json!({"env_type":"physics_arena_3d"}));
+        assert_eq!(result["isError"], false, "{result}");
+        result["structuredContent"]["env_id"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn initialize_never_echoes_an_unsupported_version() {
+        let mut server = EngineServer::new();
+        for requested in [
+            json!("1900-01-01"),
+            json!("2024-11-05"),
+            json!("2026-07-28"),
+            json!(""),
+            json!(7),
+            Value::Null,
+        ] {
+            let response = rpc(
+                &mut server,
+                "initialize",
+                json!({"protocolVersion": requested, "capabilities": {}}),
+            );
+            assert_eq!(
+                response["result"]["protocolVersion"], "2025-11-25",
+                "requested {requested}"
+            );
+        }
+        let response = rpc(&mut server, "initialize", Value::Null);
+        assert_eq!(response["result"]["protocolVersion"], "2025-11-25");
+        for supported in ["2025-06-18", "2025-11-25"] {
+            let response = rpc(
+                &mut server,
+                "initialize",
+                json!({"protocolVersion": supported}),
+            );
+            assert_eq!(response["result"]["protocolVersion"], supported);
+        }
+    }
+
+    #[test]
+    fn engine_info_reports_the_supported_versions() {
+        let mut server = EngineServer::new();
+        let info = rpc(&mut server, "engine/info", Value::Null)["result"].clone();
+        assert_eq!(
+            info["mcp"]["supported_versions"],
+            json!(["2026-07-28", "2025-11-25", "2025-06-18"])
+        );
+        assert_eq!(
+            info["mcp"]["handshake_versions"].as_array().unwrap().len(),
+            2
+        );
+        let listed = rpc(&mut server, "tools/list", Value::Null)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(info["mcp"]["tools"], listed);
+    }
+
+    #[test]
+    fn tools_list_stays_within_16_kb() {
+        const LIMIT: usize = 16 * 1024;
+        let handshake = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let stateless = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+            "params": {"_meta": {META: "2026-07-28", CAPS: {}}}
+        })
+        .to_string();
+        let mut server = EngineServer::new();
+        for (era, request) in [("handshake", handshake), ("stateless", stateless.as_str())] {
+            let line = server.handle_line(request).unwrap();
+            println!(
+                "tools/list era={era} bytes={} tools={} limit={LIMIT}",
+                line.len(),
+                tools::listed_count()
+            );
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                response["result"].get("resultType").is_some(),
+                era == "stateless",
+                "the {era} request must take the {era} path"
+            );
+            assert!(
+                line.len() <= LIMIT,
+                "{era} tools/list is {} bytes, limit {LIMIT}",
+                line.len()
+            );
+        }
+    }
+
+    #[test]
+    fn every_tool_has_typed_schemas() {
+        let mut server = EngineServer::new();
+        let info = rpc(&mut server, "engine/info", Value::Null)["result"].clone();
+        let methods: Vec<String> = info["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|method| method.as_str().unwrap().replace('/', "_"))
+            .collect();
+        let read_only = [
+            "engine_info",
+            "env_list",
+            "world_query",
+            "world_hash",
+            "snapshot_list",
+            "snapshot_diff",
+            "sensor_capture",
+            "env_metrics",
+        ];
+        let mut names = Vec::new();
+        for tool in tools::catalogue() {
+            names.push(tool.name);
+            let definition = &tool.definition;
+            assert!(!definition["description"].as_str().unwrap().is_empty());
+            assert!(!definition["title"].as_str().unwrap().is_empty());
+            for key in ["inputSchema", "outputSchema"] {
+                assert_eq!(definition[key]["type"], "object", "{} {key}", tool.name);
+                assert!(
+                    definition[key].get("$schema").is_none(),
+                    "MCP defaults to 2020-12 without $schema"
+                );
+            }
+            assert_ne!(
+                definition["inputSchema"]["additionalProperties"],
+                json!(true),
+                "{} must not accept arbitrary properties",
+                tool.name
+            );
+            for combinator in ["oneOf", "anyOf", "allOf"] {
+                assert!(
+                    definition["inputSchema"].get(combinator).is_none(),
+                    "{} has a root {combinator}: Anthropic's API rejects such an                      input_schema with a 400 that fails the whole request, not only this tool",
+                    tool.name
+                );
+            }
+            let properties = definition["inputSchema"]["properties"].as_object();
+            if let Some(properties) = properties {
+                assert!(
+                    properties
+                        .values()
+                        .any(|property| property["description"].is_string()),
+                    "{} has no described property",
+                    tool.name
+                );
+            }
+            assert_eq!(
+                definition["annotations"]["readOnlyHint"] == true,
+                read_only.contains(&tool.name),
+                "readOnlyHint for {}",
+                tool.name
+            );
+            assert!(definition["outputSchema"]["required"].is_array());
+        }
+        for method in &methods {
+            assert!(names.contains(&method.as_str()), "no tool for {method}");
+        }
+        assert_eq!(names.len(), methods.len());
+    }
+
+    /// Visits every object schema below `schema`, with the property names it declares.
+    fn visit_properties(schema: &Value, visit: &mut dyn FnMut(&str, &Value)) {
+        match schema {
+            Value::Object(map) => {
+                if let Some(properties) = map.get("properties").and_then(Value::as_object) {
+                    for (name, property) in properties {
+                        visit(name, property);
+                    }
+                }
+                for value in map.values() {
+                    visit_properties(value, visit);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| visit_properties(item, visit)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn input_handles_are_non_negative_integers_in_every_schema() {
+        // The parsers reject a negative handle, so a schema that allowed one would
+        // advertise a call the server refuses (I11).
+        let handles = [
+            "env_id",
+            "snapshot_id",
+            "snapshot_a",
+            "snapshot_b",
+            "entity_id",
+            "agent_index",
+        ];
+        let mut seen = 0;
+        for tool in tools::catalogue() {
+            visit_properties(&tool.definition["inputSchema"], &mut |name, property| {
+                if handles.contains(&name) {
+                    seen += 1;
+                    assert_eq!(property["type"], "integer", "{} {name}", tool.name);
+                    assert_eq!(property["minimum"], 0, "{} {name}", tool.name);
+                }
+            });
+        }
+        assert!(seen >= 20, "only {seen} handle properties found");
+    }
+
+    #[test]
+    fn until_conditions_are_four_closed_shapes() {
+        // `search::parse_until` accepts exactly these key sets; the schema must not
+        // describe mixed or open conditions it would reject.
+        let step = tools::find("env_step").unwrap();
+        let condition =
+            &step.definition["inputSchema"]["properties"]["until"]["properties"]["any_of"]["items"];
+        let shapes = condition["oneOf"].as_array().unwrap();
+        let mut required: Vec<String> = shapes
+            .iter()
+            .map(|shape| {
+                assert_eq!(shape["required"].as_array().unwrap().len(), 1, "{shape}");
+                shape["required"][0].as_str().unwrap().to_string()
+            })
+            .collect();
+        required.sort();
+        assert_eq!(required, ["distance", "event", "reward_sum", "tick"]);
+        for key in ["distance", "reward_sum", "tick"] {
+            let shape = shapes
+                .iter()
+                .find(|shape| shape["required"][0] == key)
+                .unwrap();
+            // One required key and at most one key: a closed single-key object.
+            assert_eq!(shape["maxProperties"], 1, "{key}");
+            assert_eq!(shape["properties"].as_object().unwrap().len(), 1, "{key}");
+        }
+        for key in ["distance", "reward_sum"] {
+            let shape = shapes
+                .iter()
+                .find(|shape| shape["required"][0] == key)
+                .unwrap();
+            assert_eq!(
+                shape["properties"][key]["additionalProperties"], false,
+                "{key}"
+            );
+        }
+        let event = shapes
+            .iter()
+            .find(|shape| shape["required"][0] == "event")
+            .unwrap();
+        assert_eq!(event["additionalProperties"], false);
+        let mut keys: Vec<&String> = event["properties"].as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["entity", "event"]);
+        // The batch entry's second branch excludes `ticks` like the parser does.
+        let batch = tools::find("env_step_batch").unwrap();
+        let entry = &batch.definition["inputSchema"]["properties"]["batch"]["items"];
+        assert_eq!(entry["oneOf"][1]["not"]["required"], json!(["ticks"]));
+    }
+
+    #[test]
+    fn integral_floats_are_accepted_where_the_schema_says_integer() {
+        // JSON Schema's `integer` includes 2.0, so a client that serialises a whole
+        // number as a float is not rejected for a schema-valid call.
+        let mut server = EngineServer::new();
+        let env_id = created_arena(&mut server);
+        let stepped = call_tool(
+            &mut server,
+            "env_step",
+            json!({
+                "env_id": env_id as f64,
+                "action": [0.0, 0.0, 0.0],
+                "ticks": 5.0,
+                "until": {"any_of": [{"tick": 2.0}]}
+            }),
+        );
+        assert_eq!(stepped["isError"], false, "{stepped}");
+        assert_eq!(stepped["structuredContent"]["ticks_executed"], 2);
+        assert_eq!(stepped["structuredContent"]["stop_reason"], "until_tick");
+        let hashed = call_tool(&mut server, "world_hash", json!({"env_id": 1.0}));
+        assert_eq!(hashed["isError"], false, "{hashed}");
+        // Anything that is not a non-negative integer stays an error.
+        for bad in [json!(1.5), json!(-1.0), json!(-1), json!(1e300), json!(0.1)] {
+            let result = call_tool(
+                &mut server,
+                "env_step",
+                json!({"env_id": env_id, "action": [0.0, 0.0, 0.0], "ticks": bad}),
+            );
+            assert_eq!(result["isError"], true, "ticks {bad}: {result}");
+        }
+        let negative = call_tool(&mut server, "world_hash", json!({"env_id": -1}));
+        assert_eq!(negative["isError"], true, "{negative}");
+    }
+
+    #[test]
+    fn world_query_refuses_filters_it_cannot_apply() {
+        // A filter that is ignored silently hands back every entity, so a wrong
+        // type or a bad radius is an error whether or not `center` is present.
+        let mut server = EngineServer::new();
+        let env_id = created_arena(&mut server);
+        let everything = call_tool(&mut server, "world_query", json!({"env_id": env_id}));
+        let total = everything["structuredContent"]["count"].as_u64().unwrap();
+        assert!(total > 1, "{everything}");
+        let agents = call_tool(
+            &mut server,
+            "world_query",
+            json!({"env_id": env_id, "component": "agent"}),
+        );
+        assert_eq!(agents["isError"], false, "{agents}");
+        assert!(agents["structuredContent"]["count"].as_u64().unwrap() < total);
+        for component in [json!(5), json!(["agent"]), json!({"r": 1}), json!(true)] {
+            let arguments = json!({"env_id": env_id, "component": component});
+            let result = call_tool(&mut server, "world_query", arguments.clone());
+            assert_eq!(result["isError"], true, "component {component}: {result}");
+            assert!(
+                result["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("`component` must be a string"),
+                "{result}"
+            );
+            let direct = rpc(&mut server, "world/query", arguments);
+            assert_eq!(
+                direct["error"]["code"], -32602,
+                "direct {component}: {direct}"
+            );
+        }
+        for radius in [json!("x"), json!([1]), json!(true), json!(-1)] {
+            let alone = json!({"env_id": env_id, "radius": radius});
+            let with_center = json!({"env_id": env_id, "center": [0, 0, 0], "radius": radius});
+            for arguments in [alone, with_center] {
+                let result = call_tool(&mut server, "world_query", arguments.clone());
+                assert_eq!(result["isError"], true, "{arguments}: {result}");
+                let direct = rpc(&mut server, "world/query", arguments.clone());
+                assert_eq!(
+                    direct["error"]["code"], -32602,
+                    "direct {arguments}: {direct}"
+                );
+            }
+        }
+        // A valid radius without `center` filters nothing, as before; `null` is
+        // absent (I11).
+        for arguments in [
+            json!({"env_id": env_id, "radius": 3.0}),
+            json!({"env_id": env_id, "radius": null, "component": null}),
+        ] {
+            let result = call_tool(&mut server, "world_query", arguments);
+            assert_eq!(result["isError"], false, "{result}");
+            assert_eq!(result["structuredContent"]["count"], total);
+        }
+        let near = call_tool(
+            &mut server,
+            "world_query",
+            json!({"env_id": env_id, "center": [0, 0, 0], "radius": 0.0}),
+        );
+        assert_eq!(near["isError"], false, "{near}");
+        let without_radius = call_tool(
+            &mut server,
+            "world_query",
+            json!({"env_id": env_id, "center": [0, 0, 0]}),
+        );
+        assert_eq!(without_radius["isError"], true, "{without_radius}");
+    }
+
+    #[test]
+    fn an_empty_batch_steps_nothing_and_the_schema_allows_it() {
+        let mut server = EngineServer::new();
+        let schema = tools::find("env_step_batch").unwrap().definition["inputSchema"].clone();
+        assert_eq!(
+            schema["properties"]["batch"]["minItems"]
+                .as_u64()
+                .unwrap_or(0),
+            0,
+            "the parser accepts an empty batch, so the schema must not require an entry"
+        );
+        let result = call_tool(&mut server, "env_step_batch", json!({"batch": []}));
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(result["structuredContent"], json!({"results": []}));
+        for params in [json!([]), json!({"batch": []})] {
+            let direct = rpc(&mut server, "env/step_batch", params);
+            assert_eq!(direct["result"], json!({"results": []}), "{direct}");
+        }
+    }
+
+    #[test]
+    fn env_metrics_reads_null_as_no_filter_like_snapshot_list() {
+        let mut server = EngineServer::new();
+        let first = created_arena(&mut server);
+        let second = created_arena(&mut server);
+        for tool in ["env_metrics", "snapshot_list"] {
+            let result = call_tool(&mut server, tool, json!({"env_id": null}));
+            assert_eq!(result["isError"], false, "{tool}: {result}");
+        }
+        let all = call_tool(&mut server, "env_metrics", json!({"env_id": null}));
+        assert_eq!(
+            all["structuredContent"]["envs"].as_array().unwrap().len(),
+            2
+        );
+        let one = call_tool(&mut server, "env_metrics", json!({"env_id": second}));
+        let envs = one["structuredContent"]["envs"].as_array().unwrap();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0]["env_id"], second);
+        assert_ne!(first, second);
+        for bad in [json!("x"), json!(-1), json!(1.5), json!(true)] {
+            let result = call_tool(&mut server, "env_metrics", json!({"env_id": bad}));
+            assert_eq!(result["isError"], true, "env_id {bad}: {result}");
+        }
+    }
+
+    #[cfg(feature = "vision-cpu")]
+    #[test]
+    fn sensor_capture_clamps_the_frame_size_into_the_schema_range() {
+        // Documented in I11: the schema says 1..=256, the parser clamps.
+        let mut server = EngineServer::new();
+        let env_id = created_arena(&mut server);
+        for (width, height, expected) in [
+            (1000, 2, (256, 2)),
+            (0, 2, (1, 2)),
+            (2, 1000, (2, 256)),
+            (2, 0, (2, 1)),
+        ] {
+            let result = call_tool(
+                &mut server,
+                "sensor_capture",
+                json!({"env_id": env_id, "width": width, "height": height}),
+            );
+            assert_eq!(result["isError"], false, "{width}x{height}: {result}");
+            assert_eq!(result["structuredContent"]["width"], expected.0);
+            assert_eq!(result["structuredContent"]["height"], expected.1);
+        }
+    }
+
+    #[test]
+    fn tools_call_returns_structured_content_and_matching_text() {
+        let mut server = EngineServer::new();
+        let env_id = created_arena(&mut server);
+        let result = call_tool(
+            &mut server,
+            "env_step",
+            json!({"env_id":env_id,"action":[0.5,0.0,0.1],"ticks":3}),
+        );
+        assert_eq!(result["isError"], false);
+        let structured = result["structuredContent"].clone();
+        assert_eq!(structured["tick"], 3);
+        let text: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["content"][0]["type"], "text");
+        assert_eq!(text, structured);
+        for key in ["observation", "world_hash", "stop_reason", "events"] {
+            assert!(structured.get(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn tool_failures_are_is_error_results_with_details() {
+        let mut server = EngineServer::new();
+        let env_id = created_arena(&mut server);
+
+        let wrong = call_tool(
+            &mut server,
+            "env_step",
+            json!({"env_id":env_id,"action":[0.0,0.0]}),
+        );
+        assert_eq!(wrong["isError"], true, "{wrong}");
+        assert!(wrong.get("structuredContent").is_none());
+        let text = wrong["content"][0]["text"].as_str().unwrap();
+        let error: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(error["code"], -32602);
+        assert_eq!(error["data"]["expected"], 3);
+        assert_eq!(error["data"]["got"], 2);
+
+        let missing = call_tool(&mut server, "world_hash", json!({"env_id":999}));
+        assert_eq!(missing["isError"], true);
+        assert!(missing["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("-32002"));
+
+        let unknown_key = call_tool(
+            &mut server,
+            "world_hash",
+            json!({"env_id":env_id,"untill":1}),
+        );
+        assert_eq!(unknown_key["isError"], true);
+        let error: Value =
+            serde_json::from_str(unknown_key["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(error["data"]["unknown"], json!(["untill"]));
+        assert_eq!(error["data"]["allowed"], json!(["env_id"]));
+
+        let not_object = call_tool(&mut server, "env_list", json!([1]));
+        assert_eq!(not_object["isError"], true);
+
+        let bad_config = call_tool(
+            &mut server,
+            "env_create",
+            json!({"env_type":"physics_arena_3d","config":{"arena_half_extent":1e20}}),
+        );
+        assert_eq!(bad_config["isError"], true);
+
+        let no_arguments = rpc(&mut server, "tools/call", json!({"name":"env_list"}));
+        assert_eq!(no_arguments["result"]["isError"], false);
+
+        // Protocol-level failures stay JSON-RPC errors.
+        let unknown_tool = rpc(
+            &mut server,
+            "tools/call",
+            json!({"name":"no_such_tool","arguments":{}}),
+        );
+        assert_eq!(unknown_tool["error"]["code"], -32602);
+        let nameless = rpc(&mut server, "tools/call", json!({"arguments":{}}));
+        assert_eq!(nameless["error"]["code"], -32602);
+        // The environment was untouched by every rejected call.
+        let after = call_tool(&mut server, "world_hash", json!({"env_id":env_id}));
+        assert_eq!(after["structuredContent"]["tick"], 0);
+    }
+
+    #[test]
+    fn direct_methods_keep_their_json_rpc_errors() {
+        let mut server = EngineServer::new();
+        let created = rpc(
+            &mut server,
+            "env/create",
+            json!({"env_type":"physics_arena_3d"}),
+        );
+        let env_id = created["result"]["env_id"].as_u64().unwrap();
+        let wrong = rpc(
+            &mut server,
+            "env/step",
+            json!({"env_id":env_id,"action":[0.0]}),
+        );
+        assert_eq!(wrong["error"]["code"], -32602);
+        assert!(wrong.get("result").is_none());
+    }
+
+    #[test]
+    fn server_discover_lists_versions_and_rejects_unsupported_meta() {
+        let mut server = EngineServer::new();
+        let bare = rpc(&mut server, "server/discover", Value::Null);
+        let versions = bare["result"]["supportedVersions"].as_array().unwrap();
+        assert!(versions.contains(&json!("2026-07-28")));
+        assert!(versions.contains(&json!("2025-11-25")));
+        assert_eq!(bare["result"]["resultType"], "complete");
+        assert!(bare["result"]["ttlMs"].as_u64().unwrap() > 0);
+        assert_eq!(
+            bare["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "ai-engine"
+        );
+
+        let rejected = rpc(
+            &mut server,
+            "server/discover",
+            json!({"_meta":{META:"1900-01-01"}}),
+        );
+        assert_eq!(rejected["error"]["code"], -32022);
+        assert_eq!(rejected["error"]["data"]["requested"], "1900-01-01");
+        assert_eq!(
+            rejected["error"]["data"]["supported"].as_array().unwrap(),
+            versions
+        );
+
+        let thin = rpc(
+            &mut server,
+            "tools/list",
+            json!({"_meta":{META:"2026-07-28"}}),
+        );
+        assert_eq!(thin["error"]["code"], -32602);
+        let wrong_type = rpc(&mut server, "tools/list", json!({"_meta":{META:7,CAPS:{}}}));
+        assert_eq!(wrong_type["error"]["code"], -32022);
+        assert_eq!(wrong_type["error"]["data"]["requested"], 7);
+    }
+
+    #[test]
+    fn stateless_requests_get_result_type_and_engine_methods_ignore_meta() {
+        let mut server = EngineServer::new();
+        let meta = json!({META:"2026-07-28",CAPS:{}});
+        let listed = rpc(&mut server, "tools/list", json!({"_meta":meta}));
+        assert_eq!(listed["result"]["resultType"], "complete");
+        assert_eq!(listed["result"]["cacheScope"], "public");
+        assert_eq!(
+            listed["result"]["tools"].as_array().unwrap().len(),
+            tools::listed_count()
+        );
+        let legacy = rpc(&mut server, "tools/list", Value::Null);
+        assert!(legacy["result"].get("resultType").is_none());
+
+        let created = rpc(
+            &mut server,
+            "tools/call",
+            json!({"name":"env_create","arguments":{"env_type":"physics_arena_3d"},"_meta":meta}),
+        );
+        assert_eq!(created["result"]["resultType"], "complete");
+        assert_eq!(created["result"]["isError"], false);
+        let env_id = created["result"]["structuredContent"]["env_id"]
+            .as_u64()
+            .unwrap();
+
+        // Engine methods never see `_meta`, in either era; strict parsers
+        // would otherwise reject it as an unknown key.
+        let first = rpc(
+            &mut server,
+            "snapshot/create",
+            json!({"env_id":env_id,"_meta":meta}),
+        );
+        let snapshot_id = first["result"]["snapshot_id"].as_u64().unwrap();
+        assert!(first["result"].get("resultType").is_none());
+        let diff = rpc(
+            &mut server,
+            "snapshot/diff",
+            json!({"snapshot_a":snapshot_id,"snapshot_b":snapshot_id,"_meta":{"progressToken":"t"}}),
+        );
+        assert!(diff.get("error").is_none(), "{diff}");
+        assert_eq!(diff["result"]["hash_equal"], true);
+    }
+
+    #[cfg(not(feature = "vision-cpu"))]
+    #[test]
+    fn sensor_capture_tool_reports_the_disabled_feature_as_is_error() {
+        let mut server = EngineServer::new();
+        let env_id = created_arena(&mut server);
+        let result = call_tool(&mut server, "sensor_capture", json!({"env_id":env_id}));
+        assert_eq!(result["isError"], true);
+        let error: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(error["code"], -32001);
+    }
+
+    #[test]
+    fn tool_catalogue_is_independent_of_dispatch_state() {
+        // Schemas are static: the same bytes before and after state changes.
+        let mut server = EngineServer::new();
+        let before = server
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .unwrap();
+        let _ = created_arena(&mut server);
+        let after = server
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .unwrap();
+        assert_eq!(before, after);
     }
 }

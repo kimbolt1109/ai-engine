@@ -155,7 +155,7 @@ starts with `notifications/`; it receives no response. Other id-less requests
 return `-32600` with a null id and `data.method`, without dispatch or side
 effects. `notifications/initialized` remains a no-op. MCP clients use
 `initialize`, `ping`, `tools/list` and `tools/call`; tool names use underscores
-in place of the methods' slashes.
+in place of the methods' slashes. The MCP surface is described in "MCP tools" below.
 
 The simulation methods are `engine/info`, `env/create`, `env/reset`, `env/step`,
 `env/step_batch`, `env/close`, `env/list`, `env/metrics`, `world/query`,
@@ -188,6 +188,112 @@ and `SnapshotStore::total_bytes`. The existing `snapshot/create` result's
 | `-32003` | Unknown snapshot |
 | `-32004` | Resource limit exceeded; `data: {limit, current}` |
 | `-32005` | Episode finished; call `env/reset`; `data: {env_id, tick}` |
+| `-32022` | Unsupported MCP protocol version in `params._meta`; `data: {supported, requested}` |
+
+### MCP tools
+
+`crates/engine-protocol/src/tools.rs` holds the tool catalogue: the tool name, the
+JSON-RPC method it calls, a title and description, and hand-written Draft 2020-12
+`inputSchema` and `outputSchema` values built with `serde_json::json!` (no schema
+generator and no new dependency). Schemas have no `$schema` keyword; MCP defaults
+to 2020-12. `tools/list` is sent whole, so the schemas are budgeted to 16 KiB:
+output schemas name the fields clients rely on (all required) and allow extra
+fields, `env_step` types the whole `until` grammar (four closed condition shapes),
+`search_rollout` types `schedule` but only the outline of `until`, and
+`env_step_batch` types its entries but only the outline of `until` and `schedule`
+(the parsers validate those nested grammars in full). The default build lists 17 tools
+in 15,252 bytes; `vision-cpu` adds `sensor_capture` (16,173 bytes). The bound covers
+both eras: the stateless 2026-07-28 `tools/list` also carries `resultType`, the
+serverInfo `_meta`, `ttlMs` and `cacheScope` (about 148 bytes more: 15,400 and 16,321
+bytes, which leaves 63 bytes under `vision-cpu`), and `tools_list_stays_within_16_kb`,
+the stdio test and the conformance script measure both.
+
+`tools/call` resolves the tool, then runs its method:
+
+- an unknown tool or a missing `name` is a JSON-RPC `-32602` error;
+- `arguments` must be an object (absent or `null` means `{}`), and a tool whose
+  input schema sets `additionalProperties: false` rejects any other top-level
+  key, listing `unknown` and `allowed` keys in the error data;
+- success returns `{content: [{type: "text", text}], structuredContent, isError: false}`
+  where `text` is the exact JSON of `structuredContent`;
+- every error after that point (parameters, limits, unknown handles, finished
+  episodes, disabled features) returns `{content: [{type: "text", text}], isError: true}`
+  where `text` is the JSON `{code, message, data}` of the corresponding direct
+  method error, so the numeric codes and `data.expected`/`data.got` keep their
+  meaning. A contained panic is still a `-32603` JSON-RPC error (server fault).
+
+Read-only tools (`engine_info`, `env_list`, `world_query`, `world_hash`,
+`snapshot_list`, `snapshot_diff`, `sensor_capture`, `env_metrics`) carry
+`annotations.readOnlyHint`. Action layout, handle lifetimes and configuration
+bounds are in the schemas' descriptions; the cross-field configuration rules the
+schemas cannot express (arena `arena_half_extent > wall_thickness + agent_radius`;
+forage `dropoff_radius > agent_radius` and `arena_half_extent > dropoff_radius + 1`)
+are reported by the server as `-32602` with `expected`.
+
+No `inputSchema` has a root `oneOf`, `anyOf` or `allOf`. Anthropic's API rejects a
+tool definition that has one with a 400 that fails the whole request (reported
+against Claude Code for MCP servers in 2026), and the MCP revisions the handshake
+negotiates define only `type`, `properties` and `required` for an `inputSchema`, so
+one such tool can break every model request of a Claude-based host. The rules that
+would need a root combinator are therefore written in the descriptions and enforced
+by the parsers: `env_step` takes exactly one of `action` and `schedule` and
+`schedule` excludes `ticks`, `search_rollout` takes exactly one of `env_id` and
+`snapshot_id`. `env_create` keeps its per-env sub-schemas inside `config` as an
+`anyOf` of the closed arena and forage schemas (`anyOf`, not `oneOf`: `{}` and the
+keys both families share match both), and which keys belong to which `env_type` is
+a parser rule. Combinators below the root (the four `until` condition shapes, a
+batch entry's action-or-schedule, a branch's schedule-or-actions) are unaffected.
+`every_tool_has_typed_schemas`, the stdio test and the conformance script check it.
+
+Schema validity is necessary, not sufficient (INVARIANTS.md I11). Schema and parser
+agree on every syntactic shape both state, except the four lenient places below
+(types, bounds, enums, required and unknown keys, non-negative integer handles, the
+closed `until` condition shapes, schedule segments, the `world_query` filters, a
+batch entry's action-or-schedule); an integral float such as `2.0` is an integer to
+both. A `world_query` `component` that is not a string and a `radius` that is not a
+finite number of at least 0 are refused with or without `center`: a filter is never
+ignored. Only the parsers enforce the root exclusions above, `config` keys per
+`env_type` and the per-`env_type` bounds on keys both families share
+(`arena_half_extent` is at least 4 for the arena and 5 for forage, and the `config`
+`anyOf` takes either), the action length, finite f32 numbers, distinct `env_id`s in
+one batch, live handles, finished episodes, limits, `keep` indices and the nested
+`until`/`schedule` grammar inside `env_step_batch` entries and `search_rollout`
+branches. The parsers are more lenient than the schema in exactly four places:
+`null` means absent for the optional scalars `seed`, `config`, `ticks` (also in a
+batch entry), `limit`, `entity_id`, `radius`, `component`, the `env_id` of
+`snapshot_list`, `snapshot_restore` and `env_metrics`, and the six `sensor_capture`
+options (the other arguments, `until`, `schedule`, `action`, `center`, `gamma`,
+`return`, `keep`, `branches` and every required handle, refuse `null`); `world_query.limit` is clamped
+to 1..4096 and `sensor_capture` `width` and `height` to 1..256 (the result states
+the size used); `world_query.component` also takes the component names
+`arena::Agent`, `forage::Resource` and the like next to the six roles; and the
+direct `env/step` ignores unknown top-level keys. An empty `env_step_batch` batch is
+accepted by both and steps nothing. The conformance script pins every one of these.
+
+Versions. `initialize` echoes `2025-06-18` or `2025-11-25` when requested and
+otherwise answers `2025-11-25`. The server is dual-era for the stateless revision
+`2026-07-28`: when `params._meta` has `io.modelcontextprotocol/protocolVersion`, the
+request is served statelessly. The version must be `2026-07-28` (anything else is
+`-32022` with `data: {supported, requested}`), `io.modelcontextprotocol/clientCapabilities`
+must be an object (otherwise `-32602`), and the MCP-defined results (`tools/list`,
+`tools/call`, `ping`, `server/discover`) gain `resultType: "complete"` and
+`_meta["io.modelcontextprotocol/serverInfo"]`; `tools/list` and `server/discover`
+add `ttlMs` and `cacheScope`. `server/discover` is the version probe and is
+answered even without `_meta`. An object-valued `_meta` is removed from the params of every method
+before dispatch, in both eras, so engine methods are identical in both. The
+server keeps no per-connection protocol state either way.
+
+`scripts/check_mcp_conformance.py` (stdlib plus `jsonschema`, run in CI against the
+release server) is the guard against the schemas drifting from the parsers: its
+generator, its schema-invalid mutations, its drift table (inputs both sides
+reject, inputs only the parser rejects, inputs where the parser is lenient) and its
+sweep fail the run when a gap opens or closes. The sweep takes a fully populated
+valid call of every tool and breaks it at one node at a time (a wrong type, bound,
+enum, key or item count the schema rules out); the server must refuse each break
+except the ones in the script's `SWEEP_LENIENT` table, and the set it accepts must
+equal that table, so a leniency nobody wrote down fails the run. CI runs the script
+against the default release server and against a `vision-cpu` server, which is the
+only one that lists `sensor_capture`.
 
 `EngineServer::new()` uses `ServerLimits::default()`; embedders may supply
 `EngineServer::with_limits(ServerLimits)` or choose a worker count with

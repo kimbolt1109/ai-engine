@@ -7,7 +7,7 @@ use engine_vec::{
 };
 use serde_json::{json, Map, Value};
 
-use crate::server::{action_number, as_object, required_u64, RpcError};
+use crate::server::{action_number, as_object, json_u64, required_u64, RpcError};
 
 pub(crate) const DEFAULT_RETURN: &[&str] = &[
     "reward_sum",
@@ -50,8 +50,7 @@ fn finite(value: &Value) -> Result<f32, RpcError> {
 }
 
 fn entity(value: &Value) -> Result<EntityId, RpcError> {
-    value
-        .as_u64()
+    json_u64(value)
         .and_then(EntityId::from_raw)
         .ok_or_else(|| RpcError::invalid_params("entity must be a nonzero integer"))
 }

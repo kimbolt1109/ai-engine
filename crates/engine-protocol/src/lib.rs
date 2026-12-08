@@ -4,5 +4,6 @@
 mod search;
 /// Server implementation.
 pub mod server;
+mod tools;
 
 pub use server::{run_stdio, EngineServer, RpcError};

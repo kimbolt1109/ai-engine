@@ -37,6 +37,16 @@ impl Client {
         serde_json::from_str(&line).unwrap()
     }
 
+    /// Like `call`, also returning the response line length without its newline.
+    fn call_sized(&mut self, request: Value) -> (Value, usize) {
+        writeln!(self.stdin, "{request}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        let size = line.trim_end().len();
+        (serde_json::from_str(&line).unwrap(), size)
+    }
+
     fn notify(&mut self, request: Value) {
         writeln!(self.stdin, "{request}").unwrap();
         self.stdin.flush().unwrap();
@@ -295,4 +305,104 @@ fn fork_close_churn_is_bounded() {
     let delta = i128::from(rss_after) - i128::from(rss_before);
     println!("fork/close cycles=500 env_count={baseline_count} rss_before={rss_before} rss_after={rss_after} delta={delta}");
     assert!(delta <= 2_000_000, "RSS grew by {delta} bytes");
+}
+
+#[test]
+fn stdio_mcp_negotiates_versions_and_returns_typed_results() {
+    let mut client = Client::spawn();
+    let supported = ["2025-06-18", "2025-11-25"];
+    for (id, requested) in ["1900-01-01", "2024-11-05"].iter().enumerate() {
+        let init = client.call(json!({
+            "jsonrpc": "2.0", "id": id, "method": "initialize",
+            "params": {"protocolVersion": requested, "capabilities": {}}
+        }));
+        let version = result(&init)["protocolVersion"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(supported.contains(&version.as_str()), "echoed {version}");
+        assert_ne!(version, *requested);
+    }
+    let init = client.call(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}}
+    }));
+    assert_eq!(result(&init)["protocolVersion"], "2025-06-18");
+
+    let (listing, size) =
+        client.call_sized(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}));
+    assert!(size <= 16 * 1024, "tools/list is {size} bytes");
+    let (stateless, stateless_size) = client.call_sized(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/list",
+        "params": {"_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }}
+    }));
+    assert_eq!(result(&stateless)["resultType"], "complete");
+    assert!(
+        stateless_size <= 16 * 1024,
+        "stateless tools/list is {stateless_size} bytes"
+    );
+    let tools = result(&listing)["tools"].as_array().unwrap().clone();
+    assert!(tools.len() >= 17);
+    for tool in &tools {
+        for key in ["inputSchema", "outputSchema"] {
+            assert_eq!(tool[key]["type"], "object", "{} {key}", tool["name"]);
+        }
+        assert_ne!(tool["inputSchema"]["additionalProperties"], true);
+        // Anthropic's API rejects a root combinator with a 400 that fails the whole
+        // request, so a client that forwards these schemas would lose every tool.
+        for combinator in ["oneOf", "anyOf", "allOf"] {
+            assert!(
+                tool["inputSchema"].get(combinator).is_none(),
+                "{} has a root {combinator}",
+                tool["name"]
+            );
+        }
+    }
+
+    let created = client.call(json!({
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "env_create", "arguments": {"env_type": "physics_arena_3d", "seed": 5}}
+    }));
+    let created = result(&created);
+    assert_eq!(created["isError"], false);
+    let env_id = created["structuredContent"]["env_id"].as_u64().unwrap();
+    let text: Value =
+        serde_json::from_str(created["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, created["structuredContent"]);
+    assert_eq!(created["structuredContent"]["action_spec"]["dim"], 3);
+
+    let wrong = client.call(json!({
+        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+        "params": {"name": "env_step", "arguments": {"env_id": env_id, "action": [0.0, 0.0]}}
+    }));
+    let wrong = result(&wrong);
+    assert_eq!(wrong["isError"], true);
+    let error: Value = serde_json::from_str(wrong["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(error["data"]["expected"], 3);
+    assert_eq!(error["data"]["got"], 2);
+
+    let unknown = client.call(json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "no_such_tool", "arguments": {}}
+    }));
+    assert_eq!(unknown["error"]["code"], -32602);
+
+    let discover = client.call(json!({"jsonrpc": "2.0", "id": 8, "method": "server/discover"}));
+    assert!(!result(&discover)["supportedVersions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let rejected = client.call(json!({
+        "jsonrpc": "2.0", "id": 9, "method": "server/discover",
+        "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "1900-01-01"}}
+    }));
+    assert_eq!(rejected["error"]["code"], -32022);
+    assert!(!rejected["error"]["data"]["supported"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(client.child.try_wait().unwrap().is_none());
 }

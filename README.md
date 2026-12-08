@@ -69,6 +69,53 @@ Methods: `engine/info`, `env/create`, `env/reset`, `env/step`, `env/step_batch`,
 `sensor/capture` (with `--features vision-cpu`), `env/metrics`.
 MCP clients use `initialize`, `tools/list`, `tools/call`, and `ping`.
 
+### MCP tools: typed schemas, structured results, versions
+
+Every method above is also an MCP tool (`env_step`, `search_rollout`, ...; slashes
+become underscores). `tools/list` returns a hand-written Draft 2020-12
+`inputSchema` and `outputSchema` per tool (15,252 bytes for all 17 tools; 16,173 bytes
+with `--features vision-cpu`; the handshake and the stateless response both stay under 16 KiB), with the action layout, the `until` grammar, the
+per-env `config` options and handle lifetimes described in the schemas. No input
+schema has a root `oneOf`/`anyOf`/`allOf` (Anthropic's API rejects those with a 400
+that fails the whole request), so rules such as "give `action` or `schedule`, not
+both" are in the descriptions and enforced by the server.
+
+- `tools/call` returns `structuredContent` (an object matching the tool's
+  `outputSchema`) plus the same JSON as a text block. A tool failure (bad
+  arguments, unknown env, finished episode, limit) is a result with
+  `isError: true` whose text is the JSON error `{code, message, data}`, for
+  example `data: {expected: 3, got: 2}` for a wrong-length action. An unknown tool
+  name or a missing `name` is still a JSON-RPC `-32602` error. Tool input schemas
+  are closed: an argument they do not declare is rejected (the direct JSON-RPC
+  methods keep ignoring extra top-level keys on `env/step`). Schema validity is
+  necessary, not sufficient: the server also checks what a schema cannot state
+  (action length, exclusive arguments, live handles), so a schema-valid call can
+  still return `isError: true`.
+- `initialize` answers `2025-06-18` or `2025-11-25` when the client asks for one
+  of them, and `2025-11-25` for anything else (it no longer echoes unknown
+  versions). `engine/info` reports `mcp.supported_versions`.
+- The server is also dual-era for MCP `2026-07-28`: `server/discover` lists the
+  supported versions, and a request whose `params._meta` has
+  `io.modelcontextprotocol/protocolVersion` is served statelessly (`resultType`,
+  `ttlMs`/`cacheScope` on `tools/list` and `server/discover`). A `_meta` version the
+  server does not speak gets `-32022` with `data.supported` and `data.requested`.
+- Check it: `cargo build --release -p engine-protocol` then
+  `python -I scripts/check_mcp_conformance.py target/release/engine-server`
+  (needs `pip install jsonschema`; CI runs it on both operating systems, against the
+  default server and a `vision-cpu` one). It also breaks a valid call of every tool
+  one place at a time and requires the server to refuse each break the schema
+  rules out, except the few documented leniencies (INVARIANTS.md I11).
+
+### Protocol changes in P2-M4 (breaking for MCP clients)
+
+- `tools/call` failures are `isError: true` results, no longer JSON-RPC errors
+  (unknown tools stay `-32602`). Tool arguments outside the declared schema are
+  rejected.
+- `initialize` no longer echoes an unsupported `protocolVersion`; it answers
+  `2025-11-25`. `engine/info`'s `mcp.protocol_version` is now `2025-11-25` (was
+  `2024-11-05`) and `mcp.supported_versions` lists the real set.
+- `server/discover` exists and `-32022` reports an unsupported `_meta` version.
+
 ### Protocol changes in P1-M3 (breaking)
 
 - Parameter, limit and finished-episode errors move from `-32603` to
