@@ -427,3 +427,13 @@ Append-only. Newest entry at the bottom.
 - **Needs a decision:** whether the 0.95x libm gate should be re-run on a quiet host (or with more reps) before P1-M4 is marked `[x]`; TASK_BOARD carries `[~]` until the pushed Ubuntu/Windows CI run is green.
 - **Linux:** unverified locally (no WSL distro, Docker daemon down); pending the owner-approved push and its first CI run.
 - **Commit:** not committed (orchestrator commits)
+
+## [2026-12-08] Phase 1 close-out: Linux golden verification and libm A/B
+
+- **Files changed:** `TASK_BOARD.md`, `WORKLOG.md` only; no engine code changed after `e90521b`.
+- **Commands run & exact results:**
+  - Windows, tree at `e90521b`, run sequentially with `CARGO_BUILD_JOBS=4`: `cargo fmt --all -- --check` exit 0; `cargo clippy --workspace --all-targets -- -D warnings` exit 0; the same with `--features vision-cpu` exit 0; `cargo test --workspace` exit 0, 144 passed / 0 failed; `cargo test --workspace --features vision-cpu` exit 0, 149 passed / 0 failed; `python scripts/check_headless_deps.py` exit 0 (83 crates, none banned); `cargo build -p engine-ffi` + `python scripts/test_ffi.py` exit 0; `python scripts/test_bench_gate.py` exit 0.
+  - Linux x86_64, Docker `rust:1.95` (rustc 1.95.0), `--memory 4g --cpus 4`, read-only mount of a worktree at `e90521b`, `CARGO_TARGET_DIR=/tmp/target`: `cargo test --locked -p engine-envs --test golden` -> 4 passed (`golden_trajectories_match_fixtures`, `golden_snapshot_bytes_match_fresh_capture`, `golden_snapshot_replays`, `golden_fixture_is_complete_and_not_degenerate`) against the fixtures generated on Windows; `cargo test --locked --workspace` -> 144 passed / 0 failed.
+  - libm A/B (`--no-write --suite throughput --reps 5`, pre = bench built from `fcba30f`, post = `e90521b`, interleaved pre/post twice): all four runs flagged contended, spreads 0.30-0.91; `st.arena.scripted` ratios 0.854 and 0.975, `st.arena.zero` 1.102 and 0.955; `bench_gate.py` exit 2 (inconclusive) for both pairs. The first pair overlapped a Docker VM that had not fully stopped; the host also carries 20-60% load from unrelated processes.
+- **Key decisions:** cross-OS determinism for x86_64 Windows/Linux is now evidenced locally, so P1-M4 stays `[x]`. The libm cost gate remains inconclusive on this host; the best same-session evidence is the P1-M4 worker's pooled 0.976. `BENCHMARKS.md` and the README numbers still pre-date P1-M2 and will be regenerated once, on a quiet host, after the phase 2 performance milestones. aarch64 and the GitHub-hosted CI run remain unverified (branch not pushed).
+- **Commit:** this commit
