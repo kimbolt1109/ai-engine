@@ -128,7 +128,7 @@ impl HashSink for BatchedHashSink<'_> {
 }
 
 /// One rigid-body description used to build the scene.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BodyDesc {
     pub entity: EntityId,
     pub kind: BodyKind,
@@ -146,6 +146,8 @@ pub struct BodyDesc {
     pub semantic: u16,
     /// Locks rotation around X and Z so an agent can only yaw.
     pub lock_rotation_xz: bool,
+    /// Collision-group membership/filter (default: interacts with all).
+    pub groups: CollisionGroups,
 }
 
 impl BodyDesc {
@@ -166,6 +168,7 @@ impl BodyDesc {
             sensor: false,
             semantic: 0,
             lock_rotation_xz: false,
+            groups: CollisionGroups::ALL,
         }
     }
 
@@ -199,14 +202,52 @@ impl BodyDesc {
         self.friction = friction;
         self
     }
+
+    pub fn with_groups(mut self, groups: CollisionGroups) -> Self {
+        self.groups = groups;
+        self
+    }
 }
 
-/// Rigid body kind. Kinematic bodies are intentionally unsupported: scripted
-/// motion is expressed as forces or explicit pose writes.
+/// Collision-group membership/filter bitmasks (rapier `InteractionGroups`
+/// with the default `TestBoth` mode). Two bodies interact only when each
+/// one's memberships intersect the other's filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CollisionGroups {
+    pub memberships: u32,
+    pub filter: u32,
+}
+
+impl CollisionGroups {
+    pub const ALL: Self = Self {
+        memberships: u32::MAX,
+        filter: u32::MAX,
+    };
+
+    pub const fn new(memberships: u32, filter: u32) -> Self {
+        Self {
+            memberships,
+            filter,
+        }
+    }
+}
+
+impl Default for CollisionGroups {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// Rigid body kind. Kinematic bodies (ADR-010, P4-M3 PR-a) reverse the
+/// earlier "intentionally unsupported" stance: position-based kinematics
+/// follow `set_kinematic_position` targets, velocity-based kinematics
+/// follow their linear/angular velocity. Sleeping stays disabled for all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BodyKind {
     Fixed,
     Dynamic,
+    KinematicPosition,
+    KinematicVelocity,
 }
 
 impl BodyKind {
@@ -214,6 +255,8 @@ impl BodyKind {
         match self {
             Self::Fixed => 0,
             Self::Dynamic => 1,
+            Self::KinematicPosition => 2,
+            Self::KinematicVelocity => 3,
         }
     }
 
@@ -221,17 +264,56 @@ impl BodyKind {
         match self {
             Self::Fixed => "fixed",
             Self::Dynamic => "dynamic",
+            Self::KinematicPosition => "kinematic_position",
+            Self::KinematicVelocity => "kinematic_velocity",
         }
     }
 }
 
-/// Collider shapes supported by the engine. Kept intentionally tiny and
-/// exactly serialisable so the physics scene has a canonical description.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Collider shapes supported by the engine. Kept exactly serialisable so
+/// the physics scene has a canonical description. The v1 shapes (cuboid,
+/// ball, capsule) keep their hash tags 0/1/2; PR-a appends cylinder (3),
+/// convex hull (4), heightfield (5) and half-space (6) without touching
+/// the existing encodings, so existing world hashes are unchanged.
+#[derive(Clone, Debug, PartialEq)]
 pub enum ColliderShape {
-    Cuboid { half_extents: [f32; 3] },
-    Ball { radius: f32 },
-    CapsuleY { half_height: f32, radius: f32 },
+    Cuboid {
+        half_extents: [f32; 3],
+    },
+    Ball {
+        radius: f32,
+    },
+    CapsuleY {
+        half_height: f32,
+        radius: f32,
+    },
+    /// Y-axis cylinder (parry `Cylinder`): `half_height` along Y, `radius`
+    /// in the xz cross-section. Both must be positive.
+    Cylinder {
+        half_height: f32,
+        radius: f32,
+    },
+    /// Convex hull of `vertices` (at most 65,536, all finite, spanning a
+    /// non-degenerate volume). The stored `vertices` after insertion are
+    /// the built hull's own points (canonicalised at insert time), so a
+    /// snapshot round trip hashes identically.
+    ConvexHull {
+        vertices: Vec<[f32; 3]>,
+    },
+    /// Heightfield grid: `heights` in parry `Array2` column-major order
+    /// (`index = z + x * nz`), `nx` columns along x, `nz` rows along z,
+    /// square cells of `cell_size`. At least 2x2 points, all finite.
+    Heightfield {
+        heights: Vec<f32>,
+        nx: u32,
+        nz: u32,
+        cell_size: f32,
+    },
+    /// Half-space solid below the plane through the body origin with the
+    /// given outward `normal` (canonicalised to unit length at insert).
+    HalfSpace {
+        normal: [f32; 3],
+    },
 }
 
 impl ColliderShape {
@@ -252,17 +334,93 @@ impl ColliderShape {
         }
     }
 
-    fn is_valid(self) -> bool {
+    pub fn cylinder(half_height: f32, radius: f32) -> Self {
+        Self::Cylinder {
+            half_height,
+            radius,
+        }
+    }
+
+    pub fn convex_hull(vertices: Vec<[f32; 3]>) -> Self {
+        Self::ConvexHull { vertices }
+    }
+
+    pub fn heightfield(heights: Vec<f32>, nx: u32, nz: u32, cell_size: f32) -> Self {
+        Self::Heightfield {
+            heights,
+            nx,
+            nz,
+            cell_size,
+        }
+    }
+
+    pub fn half_space(normal: [f32; 3]) -> Self {
+        Self::HalfSpace { normal }
+    }
+
+    fn is_valid(&self) -> bool {
         match self {
             Self::Cuboid { half_extents } => half_extents
                 .iter()
                 .all(|value| value.is_finite() && *value > 0.0),
-            Self::Ball { radius } => radius.is_finite() && radius > 0.0,
+            Self::Ball { radius } => radius.is_finite() && *radius > 0.0,
             Self::CapsuleY {
                 half_height,
                 radius,
             } => {
-                half_height.is_finite() && half_height >= 0.0 && radius.is_finite() && radius > 0.0
+                half_height.is_finite()
+                    && *half_height >= 0.0
+                    && radius.is_finite()
+                    && *radius > 0.0
+            }
+            Self::Cylinder {
+                half_height,
+                radius,
+            } => {
+                half_height.is_finite() && *half_height > 0.0 && radius.is_finite() && *radius > 0.0
+            }
+            Self::ConvexHull { vertices } => {
+                // Count/finiteness plus a non-degenerate bounding box on
+                // every axis (rejects collinear/coplanar/duplicate sets
+                // before parry's hull builder ever sees them).
+                if !(4..=65_536).contains(&vertices.len()) {
+                    return false;
+                }
+                let mut lo = [f32::INFINITY; 3];
+                let mut hi = [f32::NEG_INFINITY; 3];
+                for vertex in vertices {
+                    for axis in 0..3 {
+                        let value = vertex[axis];
+                        if !value.is_finite() {
+                            return false;
+                        }
+                        lo[axis] = lo[axis].min(value);
+                        hi[axis] = hi[axis].max(value);
+                    }
+                }
+                (0..3).all(|axis| hi[axis] > lo[axis])
+            }
+            Self::Heightfield {
+                heights,
+                nx,
+                nz,
+                cell_size,
+            } => {
+                *nx >= 2
+                    && *nz >= 2
+                    && cell_size.is_finite()
+                    && *cell_size > 0.0
+                    && heights.len() == (*nx as usize).saturating_mul(*nz as usize)
+                    && heights.iter().all(|value| value.is_finite())
+            }
+            Self::HalfSpace { normal } => {
+                // Bounded components keep the normalisation sums finite.
+                normal
+                    .iter()
+                    .all(|value| value.is_finite() && value.abs() <= 1e6)
+                    && (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+                        .sqrt()
+                        >= 1e-6
             }
         }
     }
@@ -298,7 +456,7 @@ pub struct ContactEvent {
 }
 
 /// Public view of one body's kind and collider.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BodyInfo {
     pub kind: BodyKind,
     pub shape: ColliderShape,
@@ -329,7 +487,7 @@ impl BodyRecord {
     fn info(&self) -> BodyInfo {
         BodyInfo {
             kind: self.kind,
-            shape: self.shape,
+            shape: self.shape.clone(),
             sensor: self.sensor,
             semantic: self.semantic,
         }
@@ -352,6 +510,9 @@ struct SimState {
     soft_bodies: SoftBodySet,
     records: BTreeMap<EntityId, BodyRecord>,
     queries_ready: bool,
+    /// Entities removed in this episode (never reinserted; not persisted
+    /// in snapshot bytes — a restore rewinds the episode timeline).
+    removed: std::collections::BTreeSet<EntityId>,
 }
 
 impl SimState {
@@ -371,6 +532,7 @@ impl SimState {
             soft_bodies: inner.soft_bodies.clone(),
             records: world.records.clone(),
             queries_ready: world.queries_ready,
+            removed: world.removed.clone(),
         }
     }
 
@@ -380,10 +542,12 @@ impl SimState {
             inner,
             records,
             queries_ready,
+            removed,
             ..
         } = world;
         let mut state = Self::from_rapier(inner, records);
         state.queries_ready = queries_ready;
+        state.removed = removed;
         state
     }
 
@@ -414,6 +578,7 @@ impl SimState {
             soft_bodies,
             records,
             queries_ready: false,
+            removed: std::collections::BTreeSet::new(),
         }
     }
 
@@ -452,6 +617,8 @@ pub struct PhysicsWorld {
     /// False until the first `step` builds the broad-phase. Before then,
     /// raycasts use direct per-collider shape casts (the broad phase is empty).
     queries_ready: bool,
+    /// Entities removed by `remove_body` in this episode (never reused).
+    removed: std::collections::BTreeSet<EntityId>,
 }
 
 impl PhysicsWorld {
@@ -474,6 +641,7 @@ impl PhysicsWorld {
             dt: dt_seconds,
             events: Vec::new(),
             queries_ready: false,
+            removed: std::collections::BTreeSet::new(),
         })
     }
 
@@ -572,6 +740,12 @@ impl PhysicsWorld {
         if self.records.contains_key(&desc.entity) {
             return Err(PhysicsError::DuplicateBody(desc.entity));
         }
+        if self.removed.contains(&desc.entity) {
+            return Err(PhysicsError::InvalidData(format!(
+                "entity {} was removed in this episode and cannot be reused",
+                desc.entity.raw()
+            )));
+        }
         if !desc.shape.is_valid() {
             return Err(PhysicsError::InvalidShape);
         }
@@ -591,6 +765,8 @@ impl PhysicsWorld {
         let mut builder = match desc.kind {
             BodyKind::Fixed => RigidBodyBuilder::fixed(),
             BodyKind::Dynamic => RigidBodyBuilder::dynamic(),
+            BodyKind::KinematicPosition => RigidBodyBuilder::kinematic_position_based(),
+            BodyKind::KinematicVelocity => RigidBodyBuilder::kinematic_velocity_based(),
         };
         builder = builder
             .can_sleep(false)
@@ -612,10 +788,16 @@ impl PhysicsWorld {
         }
         let body_handle = self.inner.bodies.insert(builder);
 
-        let collider_builder = collider_builder(desc.shape)?
+        let (collider_builder, canonical_shape) = build_collider(&desc.shape)?;
+        let collider_builder = collider_builder
             .friction(desc.friction.max(0.0))
             .restitution(desc.restitution.clamp(0.0, 1.0))
             .density(desc.density.max(0.0001))
+            .collision_groups(InteractionGroups::new(
+                rapier3d::geometry::Group::from_bits_truncate(desc.groups.memberships),
+                rapier3d::geometry::Group::from_bits_truncate(desc.groups.filter),
+                rapier3d::geometry::InteractionTestMode::And,
+            ))
             .sensor(desc.sensor)
             .active_events(ActiveEvents::COLLISION_EVENTS)
             .user_data(pack_user_data(desc.entity, desc.semantic));
@@ -631,7 +813,7 @@ impl PhysicsWorld {
                 body: body_handle,
                 collider: collider_handle,
                 kind: desc.kind,
-                shape: desc.shape,
+                shape: canonical_shape,
                 sensor: desc.sensor,
                 semantic: desc.semantic,
             },
@@ -993,6 +1175,69 @@ impl PhysicsWorld {
         Ok(())
     }
 
+    /// Removes a body and its collider from the world. The entity id is
+    /// retired for the rest of the episode: reinserting it is an error
+    /// (snapshot restores rewind that history with the rest of the state).
+    /// Rapier handles may be reused internally; canonical records are the
+    /// only iteration order, so reuse is invisible.
+    pub fn remove_body(&mut self, entity: EntityId) -> Result<(), PhysicsError> {
+        let record = self
+            .records
+            .remove(&entity)
+            .ok_or(PhysicsError::UnknownEntity(entity))?;
+        // Removing the body also removes its attached collider.
+        let _ = self.inner.bodies.remove(
+            record.body,
+            &mut self.inner.islands,
+            &mut self.inner.colliders,
+            &mut self.inner.impulse_joints,
+            &mut self.inner.multibody_joints,
+            &mut self.inner.soft_bodies,
+            true,
+        );
+        self.events
+            .retain(|event| event.a != entity && event.b != entity);
+        self.removed.insert(entity);
+        Ok(())
+    }
+
+    /// Sets the target pose a kinematic-position body moves to over the
+    /// next tick (and holds until replaced). The target is part of the
+    /// hashed state. Errors on non-kinematic-position bodies.
+    pub fn set_kinematic_position(
+        &mut self,
+        entity: EntityId,
+        translation: [f32; 3],
+        rotation: [f32; 4],
+    ) -> Result<(), PhysicsError> {
+        if !translation.iter().all(|value| value.is_finite()) {
+            return Err(PhysicsError::InvalidData(
+                "kinematic translation must be finite".to_string(),
+            ));
+        }
+        let rotation = unit_quat(rotation)?;
+        let record = self
+            .records
+            .get(&entity)
+            .ok_or(PhysicsError::UnknownEntity(entity))?;
+        let body = self
+            .inner
+            .bodies
+            .get_mut(record.body)
+            .ok_or(PhysicsError::UnknownEntity(entity))?;
+        if body.body_type() != RigidBodyType::KinematicPositionBased {
+            return Err(PhysicsError::InvalidData(format!(
+                "entity {} is not a kinematic-position body",
+                entity.raw()
+            )));
+        }
+        body.set_next_kinematic_position(Pose::from_parts(
+            Vector::new(translation[0], translation[1], translation[2]),
+            rotation,
+        ));
+        Ok(())
+    }
+
     /// Enables or disables a body's participation in simulation and queries.
     pub fn set_enabled(&mut self, entity: EntityId, enabled: bool) -> Result<(), PhysicsError> {
         let record = self
@@ -1140,24 +1385,55 @@ impl PhysicsWorld {
             hasher.write_u8(record.kind.tag());
             hasher.write_u16(record.semantic);
             hasher.write_bool(record.sensor);
-            match record.shape {
+            match &record.shape {
                 ColliderShape::Cuboid { half_extents } => {
                     hasher.write_u8(0);
                     for value in half_extents {
-                        hasher.write_f32(value);
+                        hasher.write_f32(*value);
                     }
                 }
                 ColliderShape::Ball { radius } => {
                     hasher.write_u8(1);
-                    hasher.write_f32(radius);
+                    hasher.write_f32(*radius);
                 }
                 ColliderShape::CapsuleY {
                     half_height,
                     radius,
                 } => {
                     hasher.write_u8(2);
-                    hasher.write_f32(half_height);
-                    hasher.write_f32(radius);
+                    hasher.write_f32(*half_height);
+                    hasher.write_f32(*radius);
+                }
+                ColliderShape::Cylinder {
+                    half_height,
+                    radius,
+                } => {
+                    hasher.write_u8(3);
+                    hasher.write_f32(*half_height);
+                    hasher.write_f32(*radius);
+                }
+                ColliderShape::ConvexHull { vertices } => {
+                    hasher.write_u8(4);
+                    hasher.write_u32(vertices.len() as u32);
+                    for vertex in vertices {
+                        hasher.write_f32s(vertex);
+                    }
+                }
+                ColliderShape::Heightfield {
+                    heights,
+                    nx,
+                    nz,
+                    cell_size,
+                } => {
+                    hasher.write_u8(5);
+                    hasher.write_u32(*nx);
+                    hasher.write_u32(*nz);
+                    hasher.write_f32(*cell_size);
+                    hasher.write_f32s(heights);
+                }
+                ColliderShape::HalfSpace { normal } => {
+                    hasher.write_u8(6);
+                    hasher.write_f32s(normal);
                 }
             }
             match self.inner.bodies.get(record.body) {
@@ -1204,6 +1480,18 @@ impl PhysicsWorld {
                     }
                 }
                 None => hasher.write_bool(false),
+            }
+            // Extension (PR-a): only kinematic-position bodies, so every
+            // pre-existing body's hash stream is unchanged.
+            if record.kind == BodyKind::KinematicPosition {
+                hasher.write_u8(0xE1);
+                match self.inner.bodies.get(record.body) {
+                    Some(body) => {
+                        hasher.write_bool(true);
+                        hasher.write_f32s(&pose_floats(body.next_position()));
+                    }
+                    None => hasher.write_bool(false),
+                }
             }
         }
     }
@@ -1265,6 +1553,7 @@ impl PhysicsWorld {
             dt: state.integration_parameters.dt,
             events: Vec::new(),
             queries_ready: state.queries_ready,
+            removed: state.removed,
         }
     }
 
@@ -1298,6 +1587,7 @@ impl PhysicsWorld {
         self.inner.multibody_joints = state.multibody_joints;
         self.inner.soft_bodies = state.soft_bodies;
         self.records = state.records;
+        self.removed = state.removed;
         self.events.clear();
         self.queries_ready = state.queries_ready;
         self.inner.ccd_solver.invalidate_fixed_targets_cache();
@@ -1504,6 +1794,18 @@ fn cast_ray_on_collider(
     if let Some(capsule) = shape.as_capsule() {
         return capsule.cast_ray_and_get_normal(pose, ray, max_distance, solid);
     }
+    if let Some(cylinder) = shape.as_cylinder() {
+        return cylinder.cast_ray_and_get_normal(pose, ray, max_distance, solid);
+    }
+    if let Some(hull) = shape.as_convex_polyhedron() {
+        return hull.cast_ray_and_get_normal(pose, ray, max_distance, solid);
+    }
+    if let Some(heightfield) = shape.as_heightfield() {
+        return heightfield.cast_ray_and_get_normal(pose, ray, max_distance, solid);
+    }
+    if let Some(half_space) = shape.as_halfspace() {
+        return half_space.cast_ray_and_get_normal(pose, ray, max_distance, solid);
+    }
     None
 }
 
@@ -1518,6 +1820,18 @@ fn cast_ray_distance_on_collider(collider: &Collider, ray: &Ray, max_distance: f
     }
     if let Some(capsule) = shape.as_capsule() {
         return capsule.cast_ray(pose, ray, max_distance, true);
+    }
+    if let Some(cylinder) = shape.as_cylinder() {
+        return cylinder.cast_ray(pose, ray, max_distance, true);
+    }
+    if let Some(hull) = shape.as_convex_polyhedron() {
+        return hull.cast_ray(pose, ray, max_distance, true);
+    }
+    if let Some(heightfield) = shape.as_heightfield() {
+        return heightfield.cast_ray(pose, ray, max_distance, true);
+    }
+    if let Some(half_space) = shape.as_halfspace() {
+        return half_space.cast_ray(pose, ray, max_distance, true);
     }
     None
 }
@@ -1612,18 +1926,72 @@ impl EventHandler for CollisionCollector {
     fn handle_soft_body_tear_event(&self, _soft_bodies: &SoftBodySet, _event: &SoftBodyTearEvent) {}
 }
 
-fn collider_builder(shape: ColliderShape) -> Result<ColliderBuilder, PhysicsError> {
+/// Builds a collider for `shape` and returns the canonical shape to
+/// record (convex-hull points as stored by parry, half-space normal
+/// normalised), so the record, the hash and snapshot rebuilds all agree.
+/// Callers have already run `shape.is_valid()`, which keeps every parry
+/// constructor below inside its stated preconditions (no panics on
+/// degenerate user input: hull failure is an `InvalidShape` error).
+fn build_collider(shape: &ColliderShape) -> Result<(ColliderBuilder, ColliderShape), PhysicsError> {
     match shape {
-        ColliderShape::Cuboid { half_extents } => Ok(ColliderBuilder::cuboid(
-            half_extents[0],
-            half_extents[1],
-            half_extents[2],
+        ColliderShape::Cuboid { half_extents } => Ok((
+            ColliderBuilder::cuboid(half_extents[0], half_extents[1], half_extents[2]),
+            shape.clone(),
         )),
-        ColliderShape::Ball { radius } => Ok(ColliderBuilder::ball(radius)),
+        ColliderShape::Ball { radius } => Ok((ColliderBuilder::ball(*radius), shape.clone())),
         ColliderShape::CapsuleY {
             half_height,
             radius,
-        } => Ok(ColliderBuilder::capsule_y(half_height, radius)),
+        } => Ok((
+            ColliderBuilder::capsule_y(*half_height, *radius),
+            shape.clone(),
+        )),
+        ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => Ok((
+            ColliderBuilder::cylinder(*half_height, *radius),
+            shape.clone(),
+        )),
+        ColliderShape::ConvexHull { vertices } => {
+            let points: Vec<Vector> = vertices
+                .iter()
+                .map(|vertex| Vector::new(vertex[0], vertex[1], vertex[2]))
+                .collect();
+            let shared = rapier3d::parry::shape::SharedShape::convex_hull(&points)
+                .ok_or(PhysicsError::InvalidShape)?;
+            let hull = shared
+                .as_convex_polyhedron()
+                .ok_or(PhysicsError::InvalidShape)?;
+            let canonical = ColliderShape::ConvexHull {
+                vertices: hull
+                    .points()
+                    .iter()
+                    .map(|point| vector_to_array(*point))
+                    .collect(),
+            };
+            Ok((ColliderBuilder::new(shared), canonical))
+        }
+        ColliderShape::Heightfield {
+            heights,
+            nx,
+            nz,
+            cell_size,
+        } => {
+            let array =
+                rapier3d::geometry::Array2::new(*nz as usize, *nx as usize, heights.clone());
+            Ok((
+                ColliderBuilder::heightfield(array, Vector::new(*cell_size, 1.0, *cell_size)),
+                shape.clone(),
+            ))
+        }
+        ColliderShape::HalfSpace { normal } => {
+            let unit = normalised(Vector::new(normal[0], normal[1], normal[2]));
+            let builder = ColliderBuilder::new(rapier3d::parry::shape::SharedShape::halfspace(
+                Vector::new(unit[0], unit[1], unit[2]),
+            ));
+            Ok((builder, ColliderShape::HalfSpace { normal: unit }))
+        }
     }
 }
 
@@ -1688,6 +2056,42 @@ fn shape_from_dyn(shape: &dyn Shape) -> Result<ColliderShape, PhysicsError> {
             radius: capsule.radius,
         });
     }
+    if let Some(cylinder) = shape.as_cylinder() {
+        return Ok(ColliderShape::Cylinder {
+            half_height: cylinder.half_height,
+            radius: cylinder.radius,
+        });
+    }
+    if let Some(hull) = shape.as_convex_polyhedron() {
+        return Ok(ColliderShape::ConvexHull {
+            vertices: hull
+                .points()
+                .iter()
+                .map(|point| vector_to_array(*point))
+                .collect(),
+        });
+    }
+    if let Some(heightfield) = shape.as_heightfield() {
+        let matrix = heightfield.heights();
+        let (nz, nx) = (matrix.nrows(), matrix.ncols());
+        let mut heights = Vec::with_capacity(matrix.data().len());
+        for row in 0..nz {
+            for col in 0..nx {
+                heights.push(matrix[(row, col)]);
+            }
+        }
+        return Ok(ColliderShape::Heightfield {
+            heights,
+            nx: nx as u32,
+            nz: nz as u32,
+            cell_size: heightfield.scale().x,
+        });
+    }
+    if let Some(half_space) = shape.as_halfspace() {
+        return Ok(ColliderShape::HalfSpace {
+            normal: vector_to_array(half_space.normal),
+        });
+    }
     Err(PhysicsError::UnsupportedShape)
 }
 
@@ -1738,10 +2142,16 @@ fn rebuild_records(inner: &RapierWorld) -> Result<BTreeMap<EntityId, BodyRecord>
             return Err(PhysicsError::InvalidShape);
         }
         require_finite(collider_floats(collider), "collider state")?;
-        let kind = if body.is_dynamic() {
-            BodyKind::Dynamic
-        } else {
-            BodyKind::Fixed
+        let kind = match body.body_type() {
+            RigidBodyType::Dynamic => BodyKind::Dynamic,
+            RigidBodyType::KinematicPositionBased => BodyKind::KinematicPosition,
+            RigidBodyType::KinematicVelocityBased => BodyKind::KinematicVelocity,
+            RigidBodyType::Fixed => BodyKind::Fixed,
+            RigidBodyType::SoftFrame => {
+                return Err(PhysicsError::InvalidData(
+                    "soft-frame bodies are not supported".to_string(),
+                ));
+            }
         };
         records.insert(
             entity,
@@ -2919,5 +3329,312 @@ mod tests {
         }
         assert_eq!(world_hash(&fork), frozen);
         assert_ne!(world_hash(&world), frozen);
+    }
+
+    #[test]
+    fn new_shapes_raycast_and_snapshot_roundtrip() {
+        // (shape, body position, expected hit distance from [0, 5, 0])
+        let cases: Vec<(ColliderShape, [f32; 3], f32)> = vec![
+            (ColliderShape::cylinder(1.0, 0.5), [0.0, 1.0, 0.0], 3.0),
+            (
+                ColliderShape::convex_hull(vec![
+                    [1.0, 0.0, 1.0],
+                    [-1.0, 0.0, 1.0],
+                    [0.0, 0.0, -1.0],
+                    [0.0, 1.5, 0.0],
+                ]),
+                [0.0, 1.0, 0.0],
+                2.5,
+            ),
+            (
+                ColliderShape::heightfield(vec![0.25; 16], 4, 4, 1.0),
+                [0.0, 0.0, 0.0],
+                4.75,
+            ),
+            (
+                ColliderShape::half_space([0.0, 1.0, 0.0]),
+                [0.0, 0.0, 0.0],
+                5.0,
+            ),
+        ];
+        for (shape, at, expected_distance) in cases {
+            // The exact cylinder axis is a degenerate ray for parry's cap
+            // test; offset that one ray inside the cap radius.
+            let ray_origin = if matches!(shape, ColliderShape::Cylinder { .. }) {
+                [0.25, 5.0, 0.0]
+            } else {
+                [0.0, 5.0, 0.0]
+            };
+            let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+            let entity = entity(1);
+            world
+                .insert_body(BodyDesc::new(entity, BodyKind::Fixed, shape.clone()).at(at))
+                .unwrap();
+            // Pre-step (direct-cast) path must hit too.
+            let direct = world
+                .raycast(ray_origin, [0.0, -1.0, 0.0], 20.0, true, None)
+                .unwrap()
+                .unwrap_or_else(|| panic!("direct raycast must hit shape {shape:?}"));
+            assert_eq!(direct.entity, entity);
+            for _ in 0..10 {
+                world.step().unwrap();
+            }
+            let hit = world
+                .raycast(ray_origin, [0.0, -1.0, 0.0], 20.0, true, None)
+                .unwrap()
+                .unwrap_or_else(|| panic!("raycast must hit shape {shape:?} at {at:?}"));
+            assert_eq!(hit.entity, entity);
+            assert!(
+                (hit.distance - expected_distance).abs() < 0.26,
+                "distance {} vs expected ~{expected_distance}",
+                hit.distance
+            );
+            let before = world_hash(&world);
+            let snapshot = world.snapshot().unwrap();
+            world.restore(&snapshot).unwrap();
+            assert_eq!(
+                world_hash(&world),
+                before,
+                "snapshot round trip changed hash"
+            );
+            let fork = world.fork_in_memory();
+            assert_eq!(world_hash(&fork), before, "fork changed hash");
+        }
+    }
+
+    #[test]
+    fn degenerate_shapes_are_rejected_not_panics() {
+        let bad_shapes: Vec<ColliderShape> = vec![
+            ColliderShape::convex_hull(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            ColliderShape::convex_hull(vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+            ]),
+            ColliderShape::convex_hull(vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+            ]),
+            ColliderShape::convex_hull(vec![[1.0, 1.0, 1.0]; 5]),
+            ColliderShape::convex_hull(vec![
+                [0.0, 0.0, 0.0],
+                [1.0, f32::NAN, 0.0],
+                [0.0, 1.0, 1.0],
+                [1.0, 0.0, 1.0],
+            ]),
+            ColliderShape::convex_hull(vec![[0.0, 1.0, 2.0]; 65_537]),
+            ColliderShape::heightfield(vec![0.0; 4], 1, 4, 1.0),
+            ColliderShape::heightfield(vec![0.0; 3], 2, 2, 1.0),
+            ColliderShape::heightfield(vec![0.0, f32::NAN, 0.0, 0.0], 2, 2, 1.0),
+            ColliderShape::heightfield(vec![0.0; 4], 2, 2, 0.0),
+            ColliderShape::heightfield(vec![0.0; 4], 2, 2, -1.0),
+            ColliderShape::cylinder(0.0, 0.5),
+            ColliderShape::cylinder(1.0, -0.5),
+            ColliderShape::half_space([0.0, 0.0, 0.0]),
+            ColliderShape::half_space([f32::NAN, 0.0, 0.0]),
+            ColliderShape::half_space([1e20, 0.0, 0.0]),
+        ];
+        for shape in bad_shapes {
+            let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+            let result = world.insert_body(BodyDesc::new(entity(1), BodyKind::Fixed, shape));
+            assert!(result.is_err(), "degenerate shape must be rejected");
+        }
+    }
+
+    #[test]
+    fn kinematic_bodies_move_and_hash_their_targets() {
+        let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+        let mover = entity(1);
+        world
+            .insert_body(
+                BodyDesc::new(mover, BodyKind::KinematicPosition, ColliderShape::ball(0.5))
+                    .at([0.0, 1.0, 0.0]),
+            )
+            .unwrap();
+        let glider = entity(2);
+        world
+            .insert_body(
+                BodyDesc::new(
+                    glider,
+                    BodyKind::KinematicVelocity,
+                    ColliderShape::ball(0.5),
+                )
+                .at([0.0, 3.0, 0.0])
+                .with_linvel([1.0, 0.0, 0.0]),
+            )
+            .unwrap();
+        for _ in 0..10 {
+            world.step().unwrap();
+        }
+        assert_eq!(
+            world.translation(mover),
+            Some([0.0, 1.0, 0.0]),
+            "no target, no move"
+        );
+        world
+            .set_kinematic_position(mover, [2.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+            .unwrap();
+        let targeted = world_hash(&world);
+        let bumped = [f32::from_bits(2.0f32.to_bits() + 1), 1.0, 0.0];
+        world
+            .set_kinematic_position(mover, bumped, [0.0, 0.0, 0.0, 1.0])
+            .unwrap();
+        assert_ne!(
+            world_hash(&world),
+            targeted,
+            "1-ULP target change must hash differently"
+        );
+        world
+            .set_kinematic_position(mover, [2.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+            .unwrap();
+        assert_eq!(world_hash(&world), targeted);
+        world.step().unwrap();
+        assert_eq!(world.translation(mover), Some([2.0, 1.0, 0.0]));
+        for _ in 0..50 {
+            world.step().unwrap();
+        }
+        let glider_x = world.translation(glider).expect("glider")[0];
+        assert!(
+            glider_x > 0.8,
+            "velocity kinematic body should glide, x={glider_x}"
+        );
+        let before = world_hash(&world);
+        let snapshot = world.snapshot().unwrap();
+        world.restore(&snapshot).unwrap();
+        assert_eq!(world_hash(&world), before);
+        assert_eq!(
+            world.body_info(mover).expect("info").kind,
+            BodyKind::KinematicPosition
+        );
+        assert_eq!(
+            world.body_info(glider).expect("info").kind,
+            BodyKind::KinematicVelocity
+        );
+        let dyn_entity = entity(3);
+        world
+            .insert_body(
+                BodyDesc::new(dyn_entity, BodyKind::Dynamic, ColliderShape::ball(0.5))
+                    .at([0.0, 5.0, 0.0]),
+            )
+            .unwrap();
+        assert!(world
+            .set_kinematic_position(dyn_entity, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+            .is_err());
+    }
+
+    #[test]
+    fn remove_body_is_canonical() {
+        fn build() -> PhysicsWorld {
+            let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+            ground(&mut world, entity(100));
+            for i in 1..=20u64 {
+                world
+                    .insert_body(
+                        BodyDesc::new(entity(i), BodyKind::Dynamic, ColliderShape::ball(0.5)).at([
+                            i as f32 * 2.0 - 21.0,
+                            3.0,
+                            0.0,
+                        ]),
+                    )
+                    .unwrap();
+            }
+            world
+        }
+        let removed = [3u64, 7, 11, 15, 19];
+        let (mut a, mut b) = (build(), build());
+        for _ in 0..50 {
+            a.step().unwrap();
+            b.step().unwrap();
+        }
+        for raw in removed {
+            a.remove_body(entity(raw)).unwrap();
+            b.remove_body(entity(raw)).unwrap();
+        }
+        assert_eq!(a.len(), 16);
+        assert!(
+            a.remove_body(entity(3)).is_err(),
+            "second removal must fail"
+        );
+        assert!(
+            a.remove_body(entity(999)).is_err(),
+            "unknown removal must fail"
+        );
+        assert!(
+            a.insert_body(
+                BodyDesc::new(entity(3), BodyKind::Dynamic, ColliderShape::ball(0.5))
+                    .at([0.0, 5.0, 0.0])
+            )
+            .is_err(),
+            "removed entity id must not be reusable"
+        );
+        for _ in 0..500 {
+            a.step().unwrap();
+            b.step().unwrap();
+        }
+        assert_eq!(
+            world_hash(&a),
+            world_hash(&b),
+            "twins diverged after removals"
+        );
+        for raw in removed {
+            let hit = a
+                .raycast(
+                    [raw as f32 * 2.0 - 21.0, 5.0, 0.0],
+                    [0.0, -1.0, 0.0],
+                    20.0,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert_ne!(
+                hit.map(|hit| hit.entity),
+                Some(entity(raw)),
+                "removed body {raw} still raycastable"
+            );
+        }
+    }
+
+    #[test]
+    fn collision_groups_filter_contacts_and_hash() {
+        fn pair(groups: Option<(CollisionGroups, CollisionGroups)>) -> PhysicsWorld {
+            let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, 0.0, 0.0]).unwrap();
+            for (raw, x) in [(1u64, 0.0f32), (2u64, 0.5f32)] {
+                let mut desc =
+                    BodyDesc::new(entity(raw), BodyKind::Dynamic, ColliderShape::ball(0.5))
+                        .at([x, 0.0, 0.0]);
+                if let Some((first, second)) = groups {
+                    desc = desc.with_groups(if raw == 1 { first } else { second });
+                }
+                world.insert_body(desc).unwrap();
+            }
+            world
+        }
+        let mut interacting = pair(None);
+        let mut contacts = 0usize;
+        for _ in 0..10 {
+            interacting.step().unwrap();
+            contacts += interacting.contact_events().len();
+        }
+        assert!(contacts >= 1, "default groups must interact");
+
+        let mut filtered = pair(Some((
+            CollisionGroups::new(0b001, 0b010),
+            CollisionGroups::new(0b010, 0b100),
+        )));
+        for _ in 0..120 {
+            filtered.step().unwrap();
+            assert!(
+                filtered.contact_events().is_empty(),
+                "non-interacting groups produced a contact"
+            );
+        }
+        assert_ne!(
+            world_hash(&filtered),
+            world_hash(&pair(None)),
+            "collision groups must be hashed"
+        );
     }
 }

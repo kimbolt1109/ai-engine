@@ -257,3 +257,21 @@ stays the reference oracle; the golden fixtures are unchanged.
 | I14 | Named env types are still created/restored only through registry factories. Scene envs are data, not types: `env/create {scene}` builds a validated `SceneEnv` from the inline spec (exclusive with `env_type`/`config`, parser-enforced), and scene snapshots restore through the server's `scene:`-tag fallback to `SceneEnv::from_snapshot`. The checked-in `scene.schema.json` is cross-checked against the spec types | `p4m2_tests::new_env_from_json_only` (push_box, 1,000 executed ticks twin-identical), `p4m2_tests::scene_validate_and_schema_tools`; `schema::schema_covers_spec_fields`; `scripts/check_mcp_conformance.py` (28 tools, drift 25/116/13/37, sweep lenient unchanged at 14/24) |
 | I11 | The two scene tools and the `env_create` `scene` property are covered like the earlier tools (typed schemas, no root combinator, drift rows, sweep bases, no new leniency: `SWEEP_LENIENT` unchanged at 14 entries, 24 under `vision-cpu`). Tool count 28 (29 with `vision-cpu`). `tools/list` stays under the 24,576-byte cap in both eras and builds by trimming description text only (no schema constraint dropped): default 23,347 / 23,495 bytes, `vision-cpu` 24,237 / 24,385 (191 bytes of headroom in the tightest case) | `scripts/check_mcp_conformance.py` (2,994 checks default; vision counts in WORKLOG P4-M2); `server::p2m4_tests::tools_list_stays_within_budget` |
 | D1 / D2 / D12 / S3 | `engine-scene` is inside the hygiene scans (no HashMap/HashSet, no ambient time/entropy, no std transcendentals in sim paths — libm only, no unsafe outside engine-ffi), and its default build pulls no GUI/window/audio/render crate | `engine-envs/tests/hygiene.rs::*` (engine-scene added to all four scans); `python scripts/check_headless_deps.py` |
+
+## P4-M3 PR-a amendments (2026-12-09)
+
+Physics breadth at the `engine-physics` level (ADR-010): cylinder,
+convex-hull, heightfield and half-space shapes; kinematic position and
+velocity bodies; `remove_body` with retired entity ids; collision
+groups. The hash layout for pre-existing bodies is byte-identical
+(new shape tags 3-6, collision groups already hashed from the live
+collider, kinematic targets in an extension block only kinematic
+bodies write), so the golden fixtures and the physics snapshot version
+are unchanged by this PR.
+
+| # | Invariant | Enforced by |
+|---|-----------|-------------|
+| D11 | The world hash covers every collider and kinematic target: new-shape parameters (cylinder dims, hull vertices, heightfield grid/heights/cell, half-space normal), collision-group memberships/filter (already read back from the live collider), and kinematic-position targets (next pose). A 1-ULP target change or a group change alters the hash; default-group fixed/dynamic v1-shape bodies hash exactly as before PR-a | `physics::tests::kinematic_bodies_move_and_hash_their_targets`, `physics::tests::collision_groups_filter_contacts_and_hash`, `physics::tests::new_shapes_raycast_and_snapshot_roundtrip`; golden fixtures byte-identical (`engine-envs/tests/golden.rs::*`, gate 17) |
+| S5 | Degenerate shape input is rejected before any parry constructor runs (hull vertex count/finiteness/bounding volume, heightfield dims/length/finiteness/cell, cylinder positivity, half-space normal length/bounds): a panic on user input is a bug. Snapshot rebuild rejects soft-frame bodies by name | `physics::tests::degenerate_shapes_are_rejected_not_panics` (16 cases) |
+| D8 | Removal is canonical: twin worlds removing the same five bodies at tick 50 stay hash-identical for 500 ticks, removed bodies never raycast again, and removed entity ids cannot be reused or re-removed within the episode. Sleeping stays disabled; no pipeline is shared across worlds | `physics::tests::remove_body_is_canonical` |
+| D13 | Golden fixtures (trajectories and both sealed snapshots) are unchanged by PR-a: no regeneration was needed because the hash extension preserves every existing body's byte stream | `engine-envs/tests/golden.rs::*`; `git diff --exit-code -- crates/engine-envs/tests/golden` |

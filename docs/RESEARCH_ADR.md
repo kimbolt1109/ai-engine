@@ -505,3 +505,77 @@ cannot know a scene), which the protocol's `restore_any` handles.
 Previous-distance state for reward terms beyond the first potential
 term is not persisted in snapshots (it re-derives from current distance
 on load); the arena's single-term case is exact.
+
+## ADR-010 — Kinematic bodies, new shapes, removal and collision groups (P4-M3 PR-a)
+
+**Context.** P4-M2's scene system can only place the three v1 shapes and
+fixed/dynamic bodies. Game-like tasks need cylinders, convex hulls,
+heightfields and half-spaces; kinematic bodies for scripted movers
+(platforms, doors driven kinematically before joints arrive in PR-b);
+body removal for spawning/despawning tasks; and collision groups for
+layered interaction filtering. The physics doc comment said kinematic
+bodies were "intentionally unsupported" — this ADR reverses that stance
+for kinematic position and velocity bodies. Sleeping stays disabled
+everywhere, and no `PhysicsPipeline` is ever shared across worlds.
+
+**Decision.**
+
+1. **Shapes.** `ColliderShape` gains `Cylinder` (Y-axis, positive
+   half-height/radius), `ConvexHull` (4..=65,536 finite vertices spanning
+   a non-degenerate volume), `Heightfield` (at least 2x2 finite heights
+   in parry `Array2` column-major order, positive cell size) and
+   `HalfSpace` (finite non-zero normal, canonicalised to unit length at
+   insert). All validation happens *before* any parry constructor runs:
+   parry constructors assert their preconditions, and degenerate input
+   (collinear/coplanar hulls, NaN, mismatched heightfield lengths) is a
+   typed `InvalidShape` error, never a panic. Insert canonicalises the
+   stored shape (hull points as parry stored them, half-space normal
+   normalised) so records, hashes and snapshot rebuilds agree byte for
+   byte. Direct (pre-first-step) raycasts dispatch to the new shapes too.
+2. **Hash extension without moving existing hashes.** Existing shape tags
+   0/1/2 and their encodings are untouched; new shapes append tags 3-6.
+   Collision groups were already hashed from the live collider, so they
+   needed no layout change. Kinematic-position bodies append one
+   extension block (marker + next-pose floats) that only those bodies
+   write. Result: arenas/forages (default groups, fixed/dynamic, v1
+   shapes) hash identically and the golden fixtures did not move — no
+   regeneration and no snapshot-version bump in this PR (rapier's own
+   bincode carries the new shapes/groups/kinematic types at the same
+   pinned rapier version). PR-b (joints) may still need its one bump.
+3. **Kinematic bodies.** `BodyKind::KinematicPosition` /
+   `KinematicVelocity` map to rapier's builders. Position bodies follow
+   `set_kinematic_position` targets (validated finite; wrong-kind calls
+   error); velocity bodies follow their linvel/angvel through the
+   existing setters. Snapshot rebuild maps `RigidBodyType` back
+   (soft-frame bodies in crafted snapshots are rejected by name).
+4. **Removal.** `remove_body` removes the body through rapier's sets
+   (attached colliders included), clears its pending contact events and
+   retires the `EntityId` for the episode (`PhysicsWorld.removed`):
+   reinsertion is an error, duplicates were already errors. Canonical
+   `BTreeMap` record order is the only iteration order; rapier handle
+   reuse is invisible. The removed set is not persisted in snapshot
+   bytes (a restore rewinds the episode timeline, consistently for all
+   state).
+5. **Collision groups.** `BodyDesc.groups: CollisionGroups{memberships,
+   filter}` (u32 bitmasks, `And` test mode, default ALL) applied at
+   insert and already covered by the hash via the live collider.
+
+**Evidence.** New tests: shape raycasts (direct + BVH paths) and snapshot
+round trips for all four shapes; 16 degenerate-shape rejections with no
+panics; kinematic position/velocity motion, 1-ULP target hash change,
+wrong-kind setter rejection; `remove_body_is_canonical` (twin worlds,
+500 ticks after removing 5 of 20 bodies, identical hashes, removed ids
+never raycastable or reusable); collision-group filtering (0 contacts
+for non-interacting groups over 120 ticks, groups hashed). Golden
+fixtures pass byte-identical (trajectories and both sealed snapshots),
+proving the hash extension left existing layouts untouched. Arena
+single-thread throughput interleaved same-session vs the pre-PR commit:
+scripted 36,306 / 31,149 (current) vs 31,949 (baseline) ticks/s — parity
+within host-load noise (target >= 0.97x), no tick-path regression.
+
+**Consequences.** `BodyDesc`/`BodyInfo`/`ColliderShape` are no longer
+`Copy` (hull/heightfield data is owned). SceneSpec shapes are unchanged
+in this PR (physics-level shapes only; scene terms for the new shapes
+are a later format decision). Kinematic bodies are the building block
+PR-b's joints and PR-c's world edits stand on; edits made through
+future protocol tools will need the same validation-before-parry rule.
