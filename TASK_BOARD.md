@@ -1,6 +1,6 @@
 # Task Board
 
-Status legend: `[ ]` Todo, `[~]` In Progress (max ONE at a time), `[x]` Verified Done, `[!]` Blocked.
+Status legend: `[ ]` Todo, `[~]` Done, awaiting review (several may await review at once; the single in-progress item is PROGRESS.md's Current step), `[x]` Verified Done, `[!]` Blocked.
 
 - [x] P0.1 Environment audit & Cargo workspace init | Verify: `cargo check --workspace`
 - [x] P0.2 ECS spike (hecs vs bevy_ecs vs custom) & ADR-001 | Verify: `grep -c "ADR-001" docs/RESEARCH_ADR.md`

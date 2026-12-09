@@ -10,7 +10,8 @@
                  └──────────────────────┬──────────────────────┘
                                         │ SimEnv / Snapshotable
                  ┌──────────────────────▼──────────────────────┐
-                 │ engine-envs   arena / forage                │
+                 │ engine-envs   arena / forage + registry     │
+                 │ engine-scene  SceneEnv from JSON specs      │
                  │ engine-snapshot  envelope + store           │
                  │ engine-physics   rapier3d wrapper           │
                  │ engine-core      ECS, clock, RNG, hashing   │
@@ -20,7 +21,8 @@
 
 Dependencies point downward only. `engine-core` has no Rapier dependency;
 `engine-physics` depends on Rapier and core; environments compose both; the
-protocol, FFI and vectorizer sit on top. `engine-vision` reads a `PhysicsWorld`
+protocol, FFI and vectorizer sit on top. `engine-bench` sits outside this
+runtime shape (benchmarks and verification only). `engine-vision` reads a `PhysicsWorld`
 and is compiled only with `vision-cpu`.
 
 ## Entity model
@@ -33,7 +35,8 @@ entity order, with the columns themselves ordered by component name, through
 `CanonicalSink` (a writer for snapshots or a hashing adapter); `World::decode`
 is transactional and rejects orphan or unknown components.
 
-`PhysicsWorld` mirrors each entity's single body and collider. Rapier
+`PhysicsWorld` mirrors each entity's body and its collider(s) (compound
+bodies carry several). Rapier
 `user_data` packs `entity_raw | (semantic << 64)`, so query results map back to
 entities without handle tables. Bodies are explicitly non-sleeping to avoid a
 second, hard-to-snapshot activity state.
@@ -163,7 +166,11 @@ The simulation methods are `engine/info`, `env/create`, `env/reset`, `env/step`,
 `world/hash`, `snapshot/create`, `snapshot/restore`, `snapshot/fork`,
 `snapshot/list`, `snapshot/delete`, `snapshot/diff`, `search/rollout`,
 `world/describe`, `world/raycast`, `world/overlap`, `world/nearest`,
-`world/line_of_sight` (P3-M2) and `sensor/capture` (requires `vision-cpu`).
+`world/line_of_sight` (P3-M2), `events/poll`, `trace/start`,
+`trace/export`, `trace/verify` (P3-M3), `scene/validate`, `scene/schema`
+(P4-M2), `world/spawn`, `world/despawn`, `world/set`,
+`world/apply_impulse` (P4-M3 PR-c) and `sensor/capture` (requires
+`vision-cpu`).
 The four lifecycle and listing additions are also available as MCP tools
 `env_close`, `env_list`, `snapshot_list` and `snapshot_delete`.
 
@@ -199,17 +206,22 @@ JSON-RPC method it calls, a title and description, and hand-written Draft 2020-1
 `inputSchema` and `outputSchema` values built with `serde_json::json!` (no schema
 generator and no new dependency). Schemas have no `$schema` keyword; MCP defaults
 to 2020-12. `tools/list` is sent whole, so the schemas are budgeted to 24 KiB (raised from 16 KiB in Phase 3):
-output schemas name the fields clients rely on (all required) and allow extra
+output schemas name the fields clients rely on (required, except
+`env_create`, `env_step` and `sensor_capture`, whose required lists were
+shortened to `partial` in P4-M3 PR-c to fit the budget, and a few others
+that predated it (`world_describe`, `world_raycast`, `world_line_of_sight`,
+`events_poll`, `trace_verify`, `scene_validate`); their properties
+are unchanged) and allow extra
 fields, `env_step` types the whole `until` grammar (four closed condition shapes),
 `search_rollout` types `schedule` but only the outline of `until`, and
 `env_step_batch` types its entries but only the outline of `until` and `schedule`
-(the parsers validate those nested grammars in full). The default build lists 22 tools
-in 20,325 bytes; `vision-cpu` adds `sensor_capture` (21,246 bytes). The bound covers
-both eras: the stateless 2026-07-28 `tools/list` also carries `resultType`, the
-serverInfo `_meta`, `ttlMs` and `cacheScope` (about 148 bytes more: 20,473 and 21,394
-bytes, which leaves 3,182 bytes under `vision-cpu`, of which `tools_list_stays_within_budget`
-reserves 3 KiB for the P3-M3 trace tools), and that test, the stdio test and the
-conformance script measure both.
+(the parsers validate those nested grammars in full). The default build lists 32 tools
+in 23,461 bytes (handshake era); `vision-cpu` adds `sensor_capture` (33 tools, 24,270
+bytes). The bound covers both eras: the stateless 2026-07-28 `tools/list` also
+carries `resultType`, the serverInfo `_meta`, `ttlMs` and `cacheScope` (about 148
+bytes more: 23,609 and 24,418 bytes, which leaves 158 bytes under `vision-cpu`
+stateless - the tightest case, after the P4-M3 PR-c description compaction), and
+that test, the stdio test and the conformance script measure both.
 
 `tools/call` resolves the tool, then runs its method:
 
@@ -227,7 +239,8 @@ conformance script measure both.
 
 Read-only tools (`engine_info`, `env_list`, `world_query`, `world_describe`,
 `world_raycast`, `world_overlap`, `world_nearest`, `world_line_of_sight`,
-`world_hash`, `snapshot_list`, `snapshot_diff`, `sensor_capture`, `env_metrics`) carry
+`world_hash`, `snapshot_list`, `snapshot_diff`, `sensor_capture`, `env_metrics`,
+`events_poll`, `trace_export`, `trace_verify`, `scene_validate`, `scene_schema`) carry
 `annotations.readOnlyHint`. Action layout, handle lifetimes and configuration
 bounds are in the schemas' descriptions; the cross-field configuration rules the
 schemas cannot express (arena `arena_half_extent > wall_thickness + agent_radius`;
@@ -1010,3 +1023,33 @@ server's `scene:`-tag fallback; named env types still restore through the
 registry. Two scenes are checked in: `scenes/physics_arena_3d.scene.json`
 (the arena) and `scenes/push_box.scene.json` (agent + pushable box +
 goal).
+
+## P4-M3 amendments (2026-12-09)
+
+### Physics breadth, sensor forces and runtime edits (ADR-010)
+
+`PhysicsWorld` gained cylinder/convex-hull/heightfield/half-space
+shapes (validated before construction, hulls canonicalised at insert),
+kinematic-position/velocity bodies, canonical `remove_body` (entity ids
+retired for the episode), collision groups, compound multi-collider
+bodies (`BodyDesc.colliders`, each with local pose/material/groups),
+and impulse joints (fixed/revolute/prismatic/spherical/spring, PD
+position motors, limits) canonicalised from the live `GenericJoint`
+data. Hash extensions are written only by features in use (kinematic
+targets, extra colliders, joints), so pre-existing worlds hash
+byte-identically and no golden fixture regenerated. Contact-force
+reporting is opt-in (`set_contact_force_events`); summaries are
+per-pair summed magnitudes sorted by `(a, b)`, empty while disabled.
+
+Runtime edits (`world/spawn`, `world/despawn`, `world/set`,
+`world/apply_impulse`) go through `SimEnv::spawn_body`/`despawn_body`/
+`set_body`/`apply_body_impulse` (default unsupported; `SimCore`
+implements them for arena, forage and scene envs) into recorded
+physics calls. Each recorded edit appends a canonical encoding to a
+per-world digest covered by the hash (extension only when non-empty)
+and to the snapshot as presence-gated trailing bytes, so payloads
+written before P4-M3 still decode and the snapshot version did not
+bump. Internal env teleports/respawns stay unrecorded. Traces record
+successful edits with their full arguments and `trace/verify` replays
+them through the same strict parsers, so edited sessions verify
+bit-exactly (I13).

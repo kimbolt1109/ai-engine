@@ -24,9 +24,11 @@ and snapshots cheap enough for tree search.
 | Crate | Responsibility |
 |---|---|
 | `engine-core` | `EntityId`, typed ECS with canonical `BTreeMap` ordering, `SimClock`, `DeterministicRng` (ChaCha8), canonical `WorldHash`, `SimEnv` traits |
-| `engine-physics` | Rapier 3D with `enhanced-determinism`; entity↔handle sync, raycast/lidar/overlap queries, sorted contact events, binary snapshots |
+| `engine-physics` | Rapier 3D with `enhanced-determinism`; entity↔handle sync, raycast/lidar/overlap queries, sorted contact events, binary snapshots; cylinder/convex-hull/heightfield/half-space shapes, compound bodies, impulse joints, kinematic bodies, collision groups, `remove_body` |
+| `engine-scene` | `SceneSpec` v1 JSON specs: validation, canonical spec hash, and the generic `SceneEnv` built from them |
 | `engine-snapshot` | Checksummed `WorldSnapshot` envelope, bounded `SnapshotStore` and pure entity-state comparison |
-| `engine-envs` | `physics_arena_3d` (16-ray lidar, goal, obstacles) and `multi_agent_forage` (2–8 agents, resources, drop-off) |
+| `engine-envs` | `physics_arena_3d` (16-ray lidar, goal, obstacles) and `multi_agent_forage` (2–8 agents, resources, drop-off; direct-RPC alias
+`multi_agent_forage_3d`); open env registry and the shared `SimCore` |
 | `engine-vec` | Rayon-backed `VecWorld<E>` with flat buffers and child seeds; `BranchRunner<E>` for independent deterministic rollouts |
 | `engine-vision` | Optional `vision-cpu` 64×64 raycast depth/normal/semantic camera (feature-gated, no GPU) |
 | `engine-protocol` | Newline-delimited JSON-RPC 2.0 + MCP tool server (`engine-server`) |
@@ -68,15 +70,17 @@ Methods: `engine/info`, `env/create`, `env/reset`, `env/step`, `env/step_batch`,
 `search/rollout`,
 `world/describe`, `world/raycast`, `world/overlap`, `world/nearest`, `world/line_of_sight`,
 `events/poll`, `trace/start`, `trace/export`, `trace/verify`,
+`scene/validate`, `scene/schema`,
+`world/spawn`, `world/despawn`, `world/set`, `world/apply_impulse`,
 `sensor/capture` (with `--features vision-cpu`), `env/metrics`.
-MCP clients use `initialize`, `tools/list`, `tools/call`, and `ping`.
+MCP clients use `initialize`, `server/discover`, `tools/list`, `tools/call`, `ping` and `notifications/initialized`.
 
 ### MCP tools: typed schemas, structured results, versions
 
 Every method above is also an MCP tool (`env_step`, `search_rollout`, ...; slashes
 become underscores). `tools/list` returns a hand-written Draft 2020-12
-`inputSchema` and `outputSchema` per tool (22,882 bytes for all 26 tools; 23,803 bytes
-with `--features vision-cpu`; the handshake and the stateless response both stay under the 24 KiB cap, 625 bytes of headroom in the tightest `vision-cpu` case), with the action layout, the `until` grammar, the
+`inputSchema` and `outputSchema` per tool (23,461 bytes handshake / 23,609 stateless for all 32 tools; 24,270 / 24,418 bytes
+with `--features vision-cpu` for 33 tools; both eras stay under the 24 KiB cap in both builds, 158 bytes of headroom in the tightest `vision-cpu` stateless case), with the action layout, the `until` grammar, the
 per-env `config` options and handle lifetimes described in the schemas. No input
 schema has a root `oneOf`/`anyOf`/`allOf` (Anthropic's API rejects those with a 400
 that fails the whole request), so rules such as "give `action` or `schedule`, not
@@ -133,7 +137,7 @@ both" are in the descriptions and enforced by the server.
   `world/query` prints each `f32` with the fewest digits that read back exactly,
   whether a client parses the number as an `f32` or as an `f64` and narrows it
   (an arena step result shrinks from about 700 to 523 bytes; the values are identical).
-- The role is part of the world hash and the snapshot payload (version 3): world
+- The role is part of the world hash and the snapshot payload (payload v4 since P4-M1, with the hash layout frozen at its v3 bytes): world
   hashes and the golden fixtures changed once, observations and trajectories did
   not, and old snapshots are rejected with an error that names the version.
 
@@ -145,8 +149,8 @@ both" are in the descriptions and enforced by the server.
 - `events/poll {env_id, after_seq?, max?}` reads the per-env event ring
   (65,536 entries, monotonic `seq` from 1) and reports `dropped_before_seq`
   and `last_seq`.
-- `trace/start {env_id, checkpoint_every?}` records every successful reset and
-  step/schedule call plus a hash checkpoint every `checkpoint_every` ticks
+- `trace/start {env_id, checkpoint_every?}` records every successful reset,
+  step/schedule call and runtime world edit plus a hash checkpoint every `checkpoint_every` ticks
   (default 100, 0 disables); `trace/export` returns the JSON-lines trace;
   `trace/verify {trace}` replays it in a fresh env and answers `ok` or the
   `divergent_tick` where replay first disagrees (INVARIANTS.md I13).
@@ -154,6 +158,35 @@ both" are in the descriptions and enforced by the server.
   drives naive, describe+until and search agents, writes `AGENT_SCORECARD.md`,
   and gates only on replay parity (60/60 in a fresh process) and zero leaked
   envs; calls, bytes, wall time and solve rates are report-only.
+
+### Scenes, physics breadth and runtime world edits (P4)
+
+- `env/create` also takes `{scene}`: a whole `SceneSpec` v1 JSON object
+  (exclusive with `env_type`/`config`) builds a generic `SceneEnv` whose
+  world hash covers every numeric spec leaf (INVARIANTS.md D16);
+  `scene/validate {scene}` checks a spec without building it and
+  `scene/schema` returns the checked-in JSON Schema. Two scenes are
+  checked in under `scenes/` (`physics_arena_3d`, bit-identical to the
+  hand-written arena over 57,600 ticks, and `push_box`).
+- Physics gained cylinder, convex-hull, heightfield and half-space
+  shapes, compound multi-collider bodies, fixed/revolute/prismatic/
+  spherical/spring impulse joints (PD motors on the revolute/prismatic
+axes), kinematic-position
+  and kinematic-velocity bodies, collision groups and canonical
+  `remove_body` (no `EntityId` reuse within an episode). Every collider,
+  joint and kinematic target is covered by the hash; worlds that use
+  none of the new features hash and snapshot exactly as before, so the
+  golden fixtures never moved in P4-M3. `PhysicsWorld` also reports a
+  canonical per-pair contact-force summary, opt-in via
+  `set_contact_force_events` (empty while disabled).
+- `world/spawn {env_id, shape, size, kind?, at?, linvel?, sensor?, semantic?}`,
+  `world/despawn {env_id, entity}`, `world/set {env_id, entity,
+  translation?, rotation?, linvel?, angvel?, enabled?}` (at least one
+  update field) and `world/apply_impulse {env_id, entity, impulse,
+  angular_impulse?}` edit a live world at runtime. Each successful edit
+  is validated before anything changes, recorded in the trace, and
+  folded into the world hash as an edit digest, so an edited session
+  replays bit-exactly through `trace/verify`.
 
 ### Protocol changes in P2-M4 (breaking for MCP clients)
 
@@ -347,16 +380,16 @@ the default build must stay GPU- and window-free.
 <!-- BENCHMARKS:START -->
 ## Benchmarks
 
-Measured on windows (Intel64 Family 6 Model 158 Stepping 13, GenuineIntel, 8 logical CPUs), 7 reps; contended: false.
+Measured on windows (Intel64 Family 6 Model 158 Stepping 13, GenuineIntel, 8 logical CPUs), 7 reps; contended: true.
 
 | Metric | Median |
 |---|---:|
-| Single world, 100 bodies RSS | 5.31 MB |
-| 128 -> 256 env marginal RSS | 66.9 KB/env |
-| `st.arena.zero` ticks/s | 53944 (p10-p90: 53387-54122) |
-| `vec.arena.zero.e64.t8` env-steps/s | 189646 |
-| Snapshot create | 39.6 us |
-| Snapshot restore | 61.3 us |
+| Single world, 100 bodies RSS | 5.35 MB |
+| 128 -> 256 env marginal RSS | 74.2 KB/env |
+| `st.arena.zero` ticks/s | 40180 (p10-p90: 36289-43740) |
+| `vec.arena.zero.e64.t8` env-steps/s | 138827 |
+| Snapshot create | 49.6 us |
+| Snapshot restore | 110.0 us |
 
 Full details, reproduction commands and result JSON: [BENCHMARKS.md](BENCHMARKS.md).
 <!-- BENCHMARKS:END -->
