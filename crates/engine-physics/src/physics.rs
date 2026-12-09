@@ -35,6 +35,19 @@ pub const RAPIER_VERSION: &str = "0.36.1";
 /// Canonical physics hash layout, independent of the snapshot encoding.
 const HASH_LAYOUT_VERSION: u8 = 2;
 
+/// Largest |coordinate| in metres a runtime world edit may place a body at.
+pub const EDIT_MAX_POSITION: f32 = 1.0e6;
+
+/// Largest |component| in m/s (rad/s) a runtime edit may set, or that an
+/// impulse may leave a body with. Finite values far beyond this overflow to
+/// infinity inside the solver within a tick or two.
+pub const EDIT_MAX_VELOCITY: f32 = 1.0e4;
+
+/// Runtime edits (spawn, despawn, set, impulse) accepted per episode. The
+/// edit digest is re-hashed with the world every tick, so this bounds that
+/// cost; a reset starts a fresh world and a fresh budget.
+pub const EDIT_BUDGET: usize = 4096;
+
 trait HashSink {
     fn write_u8(&mut self, value: u8);
     fn write_bool(&mut self, value: bool);
@@ -1157,7 +1170,7 @@ impl PhysicsWorld {
             }
         }
         let mut events = Vec::new();
-        for (first, second, kind) in collector.take_events() {
+        for (first, second, kind, flagged_sensor) in collector.take_events() {
             let Some(a) = self.entity_for_collider(first) else {
                 continue;
             };
@@ -1167,11 +1180,15 @@ impl PhysicsWorld {
             if a == b {
                 continue;
             }
-            let sensor = self
-                .records
-                .get(&a)
-                .map(|record| record.sensor)
-                .unwrap_or(false)
+            // "Either collider is a sensor": rapier's own pair flag covers
+            // non-primary sensor colliders of compound bodies; the per-body
+            // primary flag keeps every single-collider case as it was.
+            let sensor = flagged_sensor
+                || self
+                    .records
+                    .get(&a)
+                    .map(|record| record.sensor)
+                    .unwrap_or(false)
                 || self
                     .records
                     .get(&b)
@@ -1199,7 +1216,9 @@ impl PhysicsWorld {
             let (a, b) = if a < b { (a, b) } else { (b, a) };
             raw_forces.push((a, b, magnitude));
         }
-        raw_forces.sort_by_key(|(a, b, _)| (*a, *b));
+        // The magnitude's bit pattern is the final key, so the f32 sum below
+        // is taken in one canonical order however rapier reported the pair.
+        raw_forces.sort_by_key(|(a, b, magnitude)| (*a, *b, magnitude.to_bits()));
         let mut totals: BTreeMap<(EntityId, EntityId), f32> = BTreeMap::new();
         for (a, b, magnitude) in raw_forces {
             *totals.entry((a, b)).or_insert(0.0) += magnitude;
@@ -1950,9 +1969,36 @@ impl PhysicsWorld {
         self.edits.len()
     }
 
+    /// Refuses a new edit once the episode's [`EDIT_BUDGET`] is spent.
+    fn check_edit_budget(&self) -> Result<(), PhysicsError> {
+        if self.edits.len() >= EDIT_BUDGET {
+            return Err(PhysicsError::InvalidData(format!(
+                "the episode's edit budget of {EDIT_BUDGET} is spent; reset the env to edit again"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The refusals a spawn edit can hit before the body is built (edit
+    /// budget, position and velocity bounds). Callers that allocate an
+    /// entity id first run this before allocating, so a refused spawn leaves
+    /// no trace anywhere.
+    pub fn check_spawn_edit(
+        &self,
+        translation: [f32; 3],
+        linvel: [f32; 3],
+    ) -> Result<(), PhysicsError> {
+        self.check_edit_budget()?;
+        check_within(&translation, EDIT_MAX_POSITION, "spawn position")?;
+        check_within(&linvel, EDIT_MAX_VELOCITY, "spawn linear velocity")
+    }
+
     /// Inserts a body and records the edit in the digest. Everything else
-    /// in the world behaves exactly like [`Self::insert_body`].
+    /// in the world behaves exactly like [`Self::insert_body`], after the
+    /// edit budget and the position/velocity bounds are checked.
     pub fn insert_body_edit(&mut self, desc: BodyDesc) -> Result<(), PhysicsError> {
+        self.check_spawn_edit(desc.translation, desc.linvel)?;
+        check_within(&desc.angvel, EDIT_MAX_VELOCITY, "spawn angular velocity")?;
         let bytes = encode_body_desc_edit(&desc);
         self.insert_body(desc)?;
         self.edits.push(bytes);
@@ -1961,6 +2007,7 @@ impl PhysicsWorld {
 
     /// Removes a body and records the edit in the digest.
     pub fn remove_body_edit(&mut self, entity: EntityId) -> Result<(), PhysicsError> {
+        self.check_edit_budget()?;
         let mut writer = CanonicalWriter::new();
         writer.write_u8(1);
         writer.write_u64(entity.raw());
@@ -1986,12 +2033,15 @@ impl PhysicsWorld {
         angvel: Option<[f32; 3]>,
         enabled: Option<bool>,
     ) -> Result<(), PhysicsError> {
-        for values in [translation, linvel, angvel].into_iter().flatten() {
-            if !values.iter().all(|value| value.is_finite()) {
-                return Err(PhysicsError::InvalidData(
-                    "set values must be finite".to_string(),
-                ));
-            }
+        self.check_edit_budget()?;
+        if let Some(values) = translation {
+            check_within(&values, EDIT_MAX_POSITION, "translation")?;
+        }
+        if let Some(values) = linvel {
+            check_within(&values, EDIT_MAX_VELOCITY, "linear velocity")?;
+        }
+        if let Some(values) = angvel {
+            check_within(&values, EDIT_MAX_VELOCITY, "angular velocity")?;
         }
         let normalised_rotation = match rotation {
             Some(values) => Some(unit_quat(values)?),
@@ -2095,6 +2145,7 @@ impl PhysicsWorld {
         impulse: [f32; 3],
         angular_impulse: Option<[f32; 3]>,
     ) -> Result<(), PhysicsError> {
+        self.check_edit_budget()?;
         if !impulse.iter().all(|component| component.is_finite()) {
             return Err(PhysicsError::InvalidData(
                 "impulse must be finite".to_string(),
@@ -2107,6 +2158,35 @@ impl PhysicsWorld {
                 ));
             }
         }
+        // Apply the impulse to a throwaway copy of the body first: a huge
+        // finite impulse overflows the velocity to infinity, which would
+        // poison the world hash. Checking the copy is exact (same arithmetic)
+        // and leaves the real body, its activation state and the edit digest
+        // untouched when the edit is refused, so trace replay stays valid.
+        let record = self
+            .records
+            .get(&entity)
+            .ok_or(PhysicsError::UnknownEntity(entity))?;
+        let mut probe = self
+            .inner
+            .bodies
+            .get(record.body)
+            .ok_or(PhysicsError::UnknownEntity(entity))?
+            .clone();
+        probe.apply_impulse(Vector::new(impulse[0], impulse[1], impulse[2]), false);
+        if let Some(values) = angular_impulse {
+            probe.apply_torque_impulse(Vector::new(values[0], values[1], values[2]), false);
+        }
+        check_within(
+            &vector_to_array(probe.linvel()),
+            EDIT_MAX_VELOCITY,
+            "linear velocity after the impulse",
+        )?;
+        check_within(
+            &vector_to_array(probe.angvel()),
+            EDIT_MAX_VELOCITY,
+            "angular velocity after the impulse",
+        )?;
         let mut writer = CanonicalWriter::new();
         writer.write_u8(3);
         writer.write_u64(entity.raw());
@@ -2811,7 +2891,9 @@ struct CollisionCollector {
 }
 
 impl CollisionCollector {
-    fn take_events(&self) -> Vec<(ColliderHandle, ColliderHandle, ContactKind)> {
+    /// Raw collision events: the two colliders, the kind, and whether rapier
+    /// flagged the pair as involving a sensor collider.
+    fn take_events(&self) -> Vec<(ColliderHandle, ColliderHandle, ContactKind, bool)> {
         let mut guard = match self.events.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -2820,8 +2902,18 @@ impl CollisionCollector {
         events
             .into_iter()
             .map(|event| match event {
-                CollisionEvent::Started(first, second, ..) => (first, second, ContactKind::Started),
-                CollisionEvent::Stopped(first, second, ..) => (first, second, ContactKind::Stopped),
+                CollisionEvent::Started(first, second, flags) => (
+                    first,
+                    second,
+                    ContactKind::Started,
+                    flags.contains(CollisionEventFlags::SENSOR),
+                ),
+                CollisionEvent::Stopped(first, second, flags) => (
+                    first,
+                    second,
+                    ContactKind::Stopped,
+                    flags.contains(CollisionEventFlags::SENSOR),
+                ),
             })
             .collect()
     }
@@ -3059,6 +3151,20 @@ fn unpack_user_data(data: u128) -> Option<(EntityId, u16)> {
 
 fn vector_to_array(vector: Vector) -> [f32; 3] {
     [vector.x, vector.y, vector.z]
+}
+
+/// Refuses values that are non-finite or exceed `max` in magnitude.
+fn check_within(values: &[f32], max: f32, what: &str) -> Result<(), PhysicsError> {
+    if values
+        .iter()
+        .all(|value| value.is_finite() && value.abs() <= max)
+    {
+        Ok(())
+    } else {
+        Err(PhysicsError::InvalidData(format!(
+            "{what} must be finite with every component within +-{max}"
+        )))
+    }
 }
 
 fn normalised(vector: Vector) -> [f32; 3] {
@@ -4358,6 +4464,123 @@ mod tests {
         assert!(
             large * 2 < small * 5,
             "hash stream grew {small} -> {large} writes for 2x bodies and joints (quadratic)"
+        );
+    }
+
+    #[test]
+    fn extreme_edits_are_refused_without_touching_state() {
+        let (mut world, ball, _) = demo_world();
+        let hash_before = world_hash(&world);
+        let snapshot_before = world.snapshot().unwrap();
+
+        let refused = [
+            world.apply_impulse_edit(ball, [3.0e38, 0.0, 0.0], None),
+            world.apply_impulse_edit(ball, [1.0e30, 0.0, 0.0], None),
+            world.apply_impulse_edit(ball, [0.0; 3], Some([3.0e38, 0.0, 0.0])),
+            world.set_body_edit(ball, Some([3.0e38, 1.0, 0.0]), None, None, None, None),
+            world.set_body_edit(ball, None, None, Some([2.0e4, 0.0, 0.0]), None, None),
+            world.set_body_edit(ball, None, None, None, Some([0.0, 2.0e4, 0.0]), None),
+            world.insert_body_edit(
+                BodyDesc::new(entity(9), BodyKind::Dynamic, ColliderShape::ball(0.3))
+                    .at([3.0e38, 0.0, 0.0]),
+            ),
+            world.insert_body_edit(
+                BodyDesc::new(entity(10), BodyKind::Dynamic, ColliderShape::ball(0.3))
+                    .with_linvel([2.0e4, 0.0, 0.0]),
+            ),
+        ];
+        for (index, result) in refused.iter().enumerate() {
+            assert!(result.is_err(), "extreme edit {index} must be refused");
+        }
+        assert_eq!(world.edit_count(), 0, "a refused edit records nothing");
+        assert_eq!(
+            world_hash(&world),
+            hash_before,
+            "a refused edit changes nothing"
+        );
+        assert_eq!(world.snapshot().unwrap(), snapshot_before);
+
+        // In-range edits at the limits still work, and the world stays finite.
+        world
+            .set_body_edit(
+                ball,
+                Some([EDIT_MAX_POSITION, 1.0, 0.0]),
+                None,
+                Some([EDIT_MAX_VELOCITY, 0.0, 0.0]),
+                None,
+                None,
+            )
+            .unwrap();
+        world.apply_impulse_edit(ball, [0.0; 3], None).unwrap();
+        for _ in 0..30 {
+            world.step().unwrap();
+        }
+        assert!(world
+            .body_state(ball)
+            .unwrap()
+            .translation
+            .iter()
+            .all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn edit_budget_is_enforced_per_episode() {
+        let (mut world, ball, _) = demo_world();
+        for _ in 0..EDIT_BUDGET {
+            world.apply_impulse_edit(ball, [0.0; 3], None).unwrap();
+        }
+        assert_eq!(world.edit_count(), EDIT_BUDGET);
+        let hash_before = world_hash(&world);
+        assert!(world.apply_impulse_edit(ball, [0.0; 3], None).is_err());
+        assert!(world
+            .set_body_edit(ball, None, None, Some([0.0; 3]), None, None)
+            .is_err());
+        assert!(world
+            .insert_body_edit(BodyDesc::new(
+                entity(9),
+                BodyKind::Dynamic,
+                ColliderShape::ball(0.3)
+            ))
+            .is_err());
+        assert!(world.remove_body_edit(ball).is_err());
+        assert_eq!(world.edit_count(), EDIT_BUDGET);
+        assert_eq!(world_hash(&world), hash_before);
+    }
+
+    #[test]
+    fn sensor_flag_covers_non_primary_sensor_colliders() {
+        // A fixed compound whose PRIMARY collider is solid and whose second
+        // collider is a sensor: a body entering that sensor must be reported
+        // as a sensor contact (ContactEvent::sensor is "either collider").
+        let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0; 3]).unwrap();
+        let host = entity(1);
+        world
+            .insert_body(BodyDesc::compound(
+                host,
+                BodyKind::Fixed,
+                vec![
+                    ColliderDesc::new(ColliderShape::ball(0.2)),
+                    ColliderDesc::new(ColliderShape::ball(1.0))
+                        .at([3.0, 0.0, 0.0])
+                        .as_sensor(true),
+                ],
+            ))
+            .unwrap();
+        let visitor = entity(2);
+        world
+            .insert_body(
+                BodyDesc::new(visitor, BodyKind::Dynamic, ColliderShape::ball(0.2))
+                    .at([3.0, 0.0, 0.0]),
+            )
+            .unwrap();
+        world.step().unwrap();
+        let events = world.contact_events();
+        assert!(
+            events.iter().any(|event| event.kind == ContactKind::Started
+                && event.a == host
+                && event.b == visitor
+                && event.sensor),
+            "sensor entry must be flagged as a sensor contact: {events:?}"
         );
     }
 

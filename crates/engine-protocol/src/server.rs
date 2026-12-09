@@ -7421,6 +7421,116 @@ mod p3m3_tests {
     }
 
     #[test]
+    fn hostile_edits_are_typed_errors_and_leave_replay_intact() {
+        let mut server = EngineServer::new();
+        let env_id = create_arena(&mut server, 3);
+        ok(
+            &mut server,
+            "trace/start",
+            json!({"env_id": env_id, "checkpoint_every": 5}),
+        );
+        let first_of = |server: &mut EngineServer, component: &str| -> u64 {
+            ok(
+                server,
+                "world/query",
+                json!({"env_id": env_id, "component": component}),
+            )["entities"][0]["id"]
+                .as_u64()
+                .unwrap()
+        };
+        let agent = first_of(&mut server, "agent");
+        let goal = first_of(&mut server, "goal");
+        let floor = first_of(&mut server, "floor");
+        let wall = first_of(&mut server, "wall");
+        let step = |server: &mut EngineServer, action: [f64; 3], ticks: u64| {
+            ok(
+                server,
+                "env/step",
+                json!({"env_id": env_id, "action": action, "ticks": ticks}),
+            )
+        };
+        step(&mut server, [0.0; 3], 10);
+
+        let code_of = |server: &mut EngineServer, method: &str, args: Value| -> i64 {
+            let mut args = args;
+            args["env_id"] = json!(env_id);
+            let response = rpc(server, method, args);
+            response["error"]["code"]
+                .as_i64()
+                .unwrap_or_else(|| panic!("{method} must fail: {response}"))
+        };
+        // Finite-but-extreme values are caller mistakes (-32602), never a
+        // panic (-32603) that destroys the env.
+        let hostile = [
+            (
+                "world/apply_impulse",
+                json!({"entity": agent, "impulse": [3.0e38, 0.0, 0.0]}),
+            ),
+            (
+                "world/apply_impulse",
+                json!({"entity": agent, "impulse": [1.0e30, 0.0, 0.0]}),
+            ),
+            (
+                "world/set",
+                json!({"entity": agent, "translation": [3.0e38, 1.0, 0.0]}),
+            ),
+            (
+                "world/set",
+                json!({"entity": agent, "linvel": [0.0, 2.0e4, 0.0]}),
+            ),
+            (
+                "world/spawn",
+                json!({"shape": "ball", "size": [0.3], "at": [3.0e38, 1.0, 0.0]}),
+            ),
+            // Unknown entities are caller mistakes too.
+            (
+                "world/set",
+                json!({"entity": 99_999, "linvel": [0.0, 0.0, 0.0]}),
+            ),
+            ("world/despawn", json!({"entity": 99_999})),
+        ];
+        for (method, args) in hostile {
+            assert_eq!(
+                code_of(&mut server, method, args.clone()),
+                -32602,
+                "{method} {args}"
+            );
+        }
+        // The environment owns these entities; removing them would brick the
+        // episode ("agent body missing" on every step).
+        for entity in [agent, goal, floor, wall] {
+            assert_eq!(
+                code_of(&mut server, "world/despawn", json!({"entity": entity})),
+                -32602,
+                "despawn of env-owned entity {entity}"
+            );
+        }
+        // The env survived all of it and still steps.
+        assert_eq!(ok(&mut server, "env/list", Value::Null)["count"], 1);
+        step(&mut server, [0.2, 0.0, 0.0], 10);
+        // A legitimate spawn and its removal still work.
+        let spawned = ok(
+            &mut server,
+            "world/spawn",
+            json!({"env_id": env_id, "shape": "ball", "size": [0.3], "at": [1.0, 2.0, 1.0]}),
+        )["entity"]
+            .as_u64()
+            .unwrap();
+        step(&mut server, [0.0; 3], 5);
+        ok(
+            &mut server,
+            "world/despawn",
+            json!({"env_id": env_id, "entity": spawned}),
+        );
+        step(&mut server, [0.0; 3], 5);
+        // Refused edits left no trace lines, so the recording replays exactly.
+        let exported = ok(&mut server, "trace/export", json!({"env_id": env_id}));
+        let trace = exported["trace"].as_str().unwrap().to_string();
+        let verified = ok(&mut server, "trace/verify", json!({"trace": trace}));
+        assert_eq!(verified["ok"], true, "{verified}");
+    }
+
+    #[test]
     fn edits_are_deterministic() {
         fn next_rand(state: &mut u64) -> u64 {
             *state = state

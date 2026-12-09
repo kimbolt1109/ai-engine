@@ -87,6 +87,12 @@ impl SimCore {
                 "spawn position/velocity must be finite".to_string(),
             ));
         }
+        // Budget and bounds are checked before an entity id is allocated, so
+        // a refused spawn leaves the world, its allocator and the edit digest
+        // exactly as they were.
+        self.physics
+            .check_spawn_edit(desc.at, desc.linvel)
+            .map_err(edit_error)?;
         let entity = self.world.spawn();
         self.world.insert(entity, Role(RoleKind::Obstacle))?;
         let body_desc = BodyDesc::new(entity, kind, shape)
@@ -96,24 +102,28 @@ impl SimCore {
             .with_semantic(desc.semantic);
         if let Err(error) = self.physics.insert_body_edit(body_desc) {
             self.world.despawn(entity);
-            return Err(physics_error(error));
+            return Err(edit_error(error));
         }
         Ok(entity)
     }
 
-    /// Runtime world edit: removes an entity and its body. Entities
-    /// without a role (unknown ids) or without a body are refused before
-    /// anything changes.
+    /// Runtime world edit: removes an obstacle and its body. Unknown ids and
+    /// entities the environment owns (agents, goals, resources, drop sites,
+    /// scores, the floor and walls) are refused before anything changes:
+    /// removing them would leave the episode unable to step.
     pub fn despawn_body(&mut self, entity: EntityId) -> Result<(), EnvError> {
-        if self.world.get::<Role>(entity).is_none() {
-            return Err(EnvError::BadState(format!(
-                "entity {} is not a known world entity",
-                entity.raw()
-            )));
+        match self.world.get::<Role>(entity).map(|role| role.0) {
+            None => return Err(unknown_entity(entity)),
+            Some(RoleKind::Obstacle) => {}
+            Some(other) => {
+                return Err(EnvError::Config(format!(
+                    "entity {} is the environment's `{}`; only obstacles can be despawned",
+                    entity.raw(),
+                    other.label()
+                )));
+            }
         }
-        self.physics
-            .remove_body_edit(entity)
-            .map_err(physics_error)?;
+        self.physics.remove_body_edit(entity).map_err(edit_error)?;
         if !self.world.despawn(entity) {
             return Err(EnvError::BadState(format!(
                 "entity {} vanished during despawn",
@@ -132,10 +142,7 @@ impl SimCore {
             ));
         }
         if self.world.get::<Role>(entity).is_none() {
-            return Err(EnvError::BadState(format!(
-                "entity {} is not a known world entity",
-                entity.raw()
-            )));
+            return Err(unknown_entity(entity));
         }
         self.physics
             .set_body_edit(
@@ -146,7 +153,7 @@ impl SimCore {
                 desc.angvel,
                 desc.enabled,
             )
-            .map_err(physics_error)
+            .map_err(edit_error)
     }
 
     /// Runtime world edit: linear (and optional angular) impulse.
@@ -156,14 +163,11 @@ impl SimCore {
         desc: &ImpulseDesc,
     ) -> Result<(), EnvError> {
         if self.world.get::<Role>(entity).is_none() {
-            return Err(EnvError::BadState(format!(
-                "entity {} is not a known world entity",
-                entity.raw()
-            )));
+            return Err(unknown_entity(entity));
         }
         self.physics
             .apply_impulse_edit(entity, desc.impulse, desc.angular_impulse)
-            .map_err(physics_error)
+            .map_err(edit_error)
     }
 
     pub fn compute_hash(&self) -> WorldHash {
@@ -309,6 +313,26 @@ impl SimCore {
 /// Maps a physics failure onto the env error type (shared by both envs).
 pub fn physics_error(error: PhysicsError) -> EnvError {
     EnvError::Physics(error.to_string())
+}
+
+/// Maps a physics refusal of a world edit onto the env error type. A bad
+/// value, shape, budget or entity is the caller's mistake (`Config`, the
+/// protocol's `-32602`); anything else is a genuine physics failure.
+pub fn edit_error(error: PhysicsError) -> EnvError {
+    match &error {
+        PhysicsError::InvalidData(_)
+        | PhysicsError::InvalidShape
+        | PhysicsError::UnknownEntity(_)
+        | PhysicsError::DuplicateBody(_) => EnvError::Config(error.to_string()),
+        _ => EnvError::Physics(error.to_string()),
+    }
+}
+
+fn unknown_entity(entity: EntityId) -> EnvError {
+    EnvError::Config(format!(
+        "entity {} is not a known world entity",
+        entity.raw()
+    ))
 }
 
 /// Maps a protocol spawn shape/size pair onto a collider shape,
