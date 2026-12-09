@@ -1594,6 +1594,11 @@ impl PhysicsWorld {
             .retain(|event| event.a != entity && event.b != entity);
         self.contact_forces
             .retain(|summary| summary.a != entity && summary.b != entity);
+        // Rapier detached every impulse joint attached to the removed body;
+        // drop the matching canonical records so live, in-memory-fork and
+        // snapshot-restored worlds describe (and hash) the same joints.
+        self.joints
+            .retain(|_, joint| joint.desc.body_a != entity && joint.desc.body_b != entity);
         self.removed.insert(entity);
         Ok(())
     }
@@ -2318,55 +2323,55 @@ impl PhysicsWorld {
                     None => hasher.write_bool(false),
                 }
             }
-
-            // Extension (PR-b): joints, only when present.
-            if !self.joints.is_empty() {
-                hasher.write_u8(0xE3);
-                let mut sorted: Vec<&JointRecord> = self.joints.values().collect();
-                sorted.sort_by_key(|record| joint_sort_key(&record.desc));
-                hasher.write_u64(sorted.len() as u64);
-                for record in sorted {
-                    let desc = &record.desc;
-                    hasher.write_u64(desc.body_a.raw());
-                    hasher.write_u64(desc.body_b.raw());
-                    hasher.write_u8(kind_tag(&desc.kind));
-                    hasher.write_f32s(&desc.anchor_a);
-                    hasher.write_f32s(&desc.anchor_b);
-                    match &desc.kind {
-                        JointKindSpec::Revolute { axis } | JointKindSpec::Prismatic { axis } => {
-                            hasher.write_f32s(axis);
-                        }
-                        JointKindSpec::Spring {
-                            rest_length,
-                            stiffness,
-                            damping,
-                        } => {
-                            hasher.write_f32(*rest_length);
-                            hasher.write_f32(*stiffness);
-                            hasher.write_f32(*damping);
-                        }
-                        _ => {}
+        }
+        // Extension (PR-b): joints, only when present, written once for the
+        // whole world in canonical key order (not once per body).
+        if !self.joints.is_empty() {
+            hasher.write_u8(0xE3);
+            let mut sorted: Vec<&JointRecord> = self.joints.values().collect();
+            sorted.sort_by_key(|record| joint_sort_key(&record.desc));
+            hasher.write_u64(sorted.len() as u64);
+            for record in sorted {
+                let desc = &record.desc;
+                hasher.write_u64(desc.body_a.raw());
+                hasher.write_u64(desc.body_b.raw());
+                hasher.write_u8(kind_tag(&desc.kind));
+                hasher.write_f32s(&desc.anchor_a);
+                hasher.write_f32s(&desc.anchor_b);
+                match &desc.kind {
+                    JointKindSpec::Revolute { axis } | JointKindSpec::Prismatic { axis } => {
+                        hasher.write_f32s(axis);
                     }
-                    match desc.limits {
-                        Some([min, max]) => {
-                            hasher.write_bool(true);
-                            hasher.write_f32(min);
-                            hasher.write_f32(max);
-                        }
-                        None => hasher.write_bool(false),
+                    JointKindSpec::Spring {
+                        rest_length,
+                        stiffness,
+                        damping,
+                    } => {
+                        hasher.write_f32(*rest_length);
+                        hasher.write_f32(*stiffness);
+                        hasher.write_f32(*damping);
                     }
-                    match desc.motor {
-                        Some(motor) => {
-                            hasher.write_bool(true);
-                            hasher.write_f32(motor.target_pos);
-                            hasher.write_f32(motor.stiffness);
-                            hasher.write_f32(motor.damping);
-                            hasher.write_f32(motor.max_force);
-                        }
-                        None => hasher.write_bool(false),
-                    }
-                    hasher.write_bool(desc.contacts_enabled);
+                    _ => {}
                 }
+                match desc.limits {
+                    Some([min, max]) => {
+                        hasher.write_bool(true);
+                        hasher.write_f32(min);
+                        hasher.write_f32(max);
+                    }
+                    None => hasher.write_bool(false),
+                }
+                match desc.motor {
+                    Some(motor) => {
+                        hasher.write_bool(true);
+                        hasher.write_f32(motor.target_pos);
+                        hasher.write_f32(motor.stiffness);
+                        hasher.write_f32(motor.damping);
+                        hasher.write_f32(motor.max_force);
+                    }
+                    None => hasher.write_bool(false),
+                }
+                hasher.write_bool(desc.contacts_enabled);
             }
         }
         // Extension (PR-c): contact-force opt-in, only while enabled, so
@@ -3282,19 +3287,37 @@ fn kind_tag(kind: &JointKindSpec) -> u8 {
     }
 }
 
+/// Slots in a [`JointSortKey`]'s bit array: the fullest descriptor (revolute
+/// or prismatic with 6 anchor floats, 3 axis floats, 2 limits, 4 motor floats
+/// and the contacts flag) needs exactly 16.
+const JOINT_KEY_SLOTS: usize = 16;
+
+/// `(body_a, body_b, kind tag, float bit patterns zero-padded, used length)`.
+/// Comparing the padded array and then the length orders keys exactly like
+/// the lexicographic order of the unpadded bit sequences, without a heap
+/// allocation per comparison.
+type JointSortKey = (u64, u64, u8, [u32; JOINT_KEY_SLOTS], u8);
+
 /// Canonical sort key for joint hashing/rebuild id assignment: the exact
 /// float bit patterns in hash-write order, so live and restored worlds
 /// sort identically.
-fn joint_sort_key(desc: &JointDesc) -> (u64, u64, u8, Vec<u32>) {
-    let mut bits = Vec::new();
-    let mut push = |value: f32| bits.push(value.to_bits());
+fn joint_sort_key(desc: &JointDesc) -> JointSortKey {
+    let mut bits = [0u32; JOINT_KEY_SLOTS];
+    let mut used = 0usize;
+    let mut push = |value: u32| {
+        debug_assert!(used < JOINT_KEY_SLOTS, "joint sort key overflow");
+        if used < JOINT_KEY_SLOTS {
+            bits[used] = value;
+            used += 1;
+        }
+    };
     for value in desc.anchor_a.iter().chain(desc.anchor_b.iter()) {
-        push(*value);
+        push(value.to_bits());
     }
     match &desc.kind {
         JointKindSpec::Revolute { axis } | JointKindSpec::Prismatic { axis } => {
             for value in axis {
-                push(*value);
+                push(value.to_bits());
             }
         }
         JointKindSpec::Spring {
@@ -3302,28 +3325,29 @@ fn joint_sort_key(desc: &JointDesc) -> (u64, u64, u8, Vec<u32>) {
             stiffness,
             damping,
         } => {
-            push(*rest_length);
-            push(*stiffness);
-            push(*damping);
+            push(rest_length.to_bits());
+            push(stiffness.to_bits());
+            push(damping.to_bits());
         }
         _ => {}
     }
     if let Some([min, max]) = desc.limits {
-        push(min);
-        push(max);
+        push(min.to_bits());
+        push(max.to_bits());
     }
     if let Some(motor) = desc.motor {
-        push(motor.target_pos);
-        push(motor.stiffness);
-        push(motor.damping);
-        push(motor.max_force);
+        push(motor.target_pos.to_bits());
+        push(motor.stiffness.to_bits());
+        push(motor.damping.to_bits());
+        push(motor.max_force.to_bits());
     }
-    bits.push(u32::from(desc.contacts_enabled));
+    push(u32::from(desc.contacts_enabled));
     (
         desc.body_a.raw(),
         desc.body_b.raw(),
         kind_tag(&desc.kind),
         bits,
+        used as u8,
     )
 }
 
@@ -4263,6 +4287,116 @@ mod tests {
         restored.restore(&snapshot).unwrap();
         assert_eq!(restored.edit_count(), 1);
         assert_eq!(hash_of(&restored), hash_of(&edited));
+    }
+
+    /// Counts every hash write, so the cost shape of the hash stream is
+    /// asserted without any timing.
+    #[derive(Default)]
+    struct CountingSink(u64);
+
+    impl HashSink for CountingSink {
+        fn write_u8(&mut self, _value: u8) {
+            self.0 += 1;
+        }
+        fn write_bool(&mut self, _value: bool) {
+            self.0 += 1;
+        }
+        fn write_u16(&mut self, _value: u16) {
+            self.0 += 1;
+        }
+        fn write_u32(&mut self, _value: u32) {
+            self.0 += 1;
+        }
+        fn write_u64(&mut self, _value: u64) {
+            self.0 += 1;
+        }
+        fn write_f32(&mut self, _value: f32) {
+            self.0 += 1;
+        }
+    }
+
+    fn chain_world(links: u64) -> PhysicsWorld {
+        let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+        world
+            .insert_body(
+                BodyDesc::new(entity(1), BodyKind::Fixed, ColliderShape::ball(0.2))
+                    .at([0.0, 50.0, 0.0]),
+            )
+            .unwrap();
+        for i in 0..links {
+            world
+                .insert_body(
+                    BodyDesc::new(entity(2 + i), BodyKind::Dynamic, ColliderShape::ball(0.2)).at([
+                        0.5 * (i as f32 + 1.0),
+                        50.0,
+                        0.0,
+                    ]),
+                )
+                .unwrap();
+            world
+                .insert_joint(
+                    JointDesc::new(entity(1 + i), entity(2 + i), JointKindSpec::Spherical)
+                        .anchors([0.0; 3], [0.0, 0.3, 0.0]),
+                )
+                .unwrap();
+        }
+        world
+    }
+
+    fn hash_writes(world: &PhysicsWorld) -> u64 {
+        let mut sink = CountingSink::default();
+        world.emit_hash(&mut sink);
+        sink.0
+    }
+
+    #[test]
+    fn joint_hash_stream_is_linear_in_bodies_and_joints() {
+        let small = hash_writes(&chain_world(40));
+        let large = hash_writes(&chain_world(80));
+        // Doubling bodies and joints doubles the stream (plus a constant). A
+        // joint block written once per body would roughly quadruple it.
+        assert!(
+            large * 2 < small * 5,
+            "hash stream grew {small} -> {large} writes for 2x bodies and joints (quadratic)"
+        );
+    }
+
+    #[test]
+    fn a_full_joint_key_fits_the_fixed_sort_key() {
+        // The fullest descriptor: revolute with axis, limits and motor.
+        let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+        for id in [1, 2] {
+            world
+                .insert_body(BodyDesc::new(
+                    entity(id),
+                    BodyKind::Dynamic,
+                    ColliderShape::ball(0.2),
+                ))
+                .unwrap();
+        }
+        let joint = JointDesc::new(
+            entity(1),
+            entity(2),
+            JointKindSpec::Revolute {
+                axis: [0.0, 1.0, 0.0],
+            },
+        )
+        .anchors([0.1, 0.2, 0.3], [0.4, 0.5, 0.6])
+        .with_limits([-0.5, 0.5])
+        .with_motor(JointMotorSpec {
+            target_pos: 0.1,
+            stiffness: 2.0,
+            damping: 3.0,
+            max_force: 4.0,
+        });
+        world.insert_joint(joint).unwrap();
+        let (id, desc) = world.joints().remove(0);
+        assert_eq!(id.raw(), 1);
+        assert_eq!(
+            usize::from(joint_sort_key(&desc).4),
+            JOINT_KEY_SLOTS,
+            "6 anchors + 3 axis + 2 limits + 4 motor + 1 flag fill the key exactly"
+        );
     }
 
     #[test]

@@ -230,6 +230,34 @@ fn hash_covers_joint_state() {
 }
 
 #[test]
+fn removing_a_jointed_body_prunes_its_joints() {
+    // anchor(1) - link(2) - link(3) - link(4); removing link 3 takes both of
+    // its joints with it and leaves only (1, 2).
+    let mut live = build_chain();
+    for _ in 0..30 {
+        live.step().unwrap();
+    }
+    live.remove_body(entity(3)).unwrap();
+    assert_eq!(live.joints().len(), 1, "only the (1, 2) joint survives");
+
+    let bytes = live.snapshot().unwrap();
+    let mut restored = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+    restored.restore(&bytes).unwrap();
+    let mut fork = live.fork_in_memory();
+    assert_eq!(restored.joints().len(), 1);
+    assert_eq!(hash(&live), hash(&restored), "restore must hash like live");
+    assert_eq!(hash(&live), hash(&fork), "fork must hash like live");
+
+    for _ in 0..60 {
+        live.step().unwrap();
+        restored.step().unwrap();
+        fork.step().unwrap();
+    }
+    assert_eq!(hash(&live), hash(&restored));
+    assert_eq!(hash(&live), hash(&fork));
+}
+
+#[test]
 fn joint_thread_parity() {
     let run = |builder: fn() -> PhysicsWorld| {
         let mut world = builder();
