@@ -13,7 +13,7 @@ pub mod arena;
 /// JSON configuration shared by the protocol and the C ABI.
 pub mod config;
 /// Shared simulation core (world, physics, clock, RNG, snapshot payload).
-pub(crate) mod core;
+pub mod core;
 /// Roles, semantic labels and the `world/describe` templates.
 pub mod describe;
 /// Multi-agent resource collection and drop-off.

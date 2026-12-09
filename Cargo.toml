@@ -36,6 +36,7 @@ engine-physics = { path = "crates/engine-physics", version = "0.1.0" }
 engine-snapshot = { path = "crates/engine-snapshot", version = "0.1.0" }
 engine-vec = { path = "crates/engine-vec", version = "0.1.0" }
 engine-envs = { path = "crates/engine-envs", version = "0.1.0" }
+engine-scene = { path = "crates/engine-scene", version = "0.1.0" }
 engine-vision = { path = "crates/engine-vision", version = "0.1.0" }
 engine-protocol = { path = "crates/engine-protocol", version = "0.1.0" }
 

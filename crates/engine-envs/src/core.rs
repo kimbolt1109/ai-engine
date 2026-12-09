@@ -21,36 +21,32 @@ use crate::util;
 /// Fixed simulation timestep shared by the reference environments.
 pub const FIXED_DT: f32 = 1.0 / 60.0;
 /// Gravity shared by the reference environments.
-pub(crate) const GRAVITY: [f32; 3] = [0.0, -9.81, 0.0];
+pub const GRAVITY: [f32; 3] = [0.0, -9.81, 0.0];
 
 /// The parts of every reference env that snapshot, hash and restore alike.
-pub(crate) struct SimCore {
-    pub(crate) world: World,
-    pub(crate) physics: PhysicsWorld,
-    pub(crate) clock: SimClock,
-    pub(crate) rng: DeterministicRng,
-    pub(crate) done: bool,
-    pub(crate) config_hash: WorldHash,
+pub struct SimCore {
+    pub world: World,
+    pub physics: PhysicsWorld,
+    pub clock: SimClock,
+    pub rng: DeterministicRng,
+    pub done: bool,
+    pub config_hash: WorldHash,
     /// Frozen hash-layout tag byte (see `util::hash_state`).
     hash_tag: u8,
 }
 
 /// One decoded snapshot payload before env-specific reconstruction.
-pub(crate) struct DecodedSnapshot<C> {
-    pub(crate) config: C,
-    pub(crate) clock: SimClock,
-    pub(crate) rng_state: RngState,
-    pub(crate) world_bytes: Vec<u8>,
-    pub(crate) physics_bytes: Vec<u8>,
-    pub(crate) done: bool,
+pub struct DecodedSnapshot<C> {
+    pub config: C,
+    pub clock: SimClock,
+    pub rng_state: RngState,
+    pub world_bytes: Vec<u8>,
+    pub physics_bytes: Vec<u8>,
+    pub done: bool,
 }
 
 impl SimCore {
-    pub(crate) fn new(
-        world: World,
-        hash_tag: u8,
-        config_hash: WorldHash,
-    ) -> Result<Self, EnvError> {
+    pub fn new(world: World, hash_tag: u8, config_hash: WorldHash) -> Result<Self, EnvError> {
         Ok(Self {
             world,
             physics: PhysicsWorld::new(FIXED_DT, GRAVITY)
@@ -64,7 +60,7 @@ impl SimCore {
     }
 
     /// Resets the shared state for a new episode in a fresh `world`.
-    pub(crate) fn reset(&mut self, seed: u64, world: World) -> Result<(), EnvError> {
+    pub fn reset(&mut self, seed: u64, world: World) -> Result<(), EnvError> {
         self.world = world;
         self.physics = PhysicsWorld::new(FIXED_DT, GRAVITY)
             .map_err(|error| EnvError::Physics(error.to_string()))?;
@@ -74,7 +70,7 @@ impl SimCore {
         Ok(())
     }
 
-    pub(crate) fn compute_hash(&self) -> WorldHash {
+    pub fn compute_hash(&self) -> WorldHash {
         util::hash_state(
             self.hash_tag,
             self.config_hash,
@@ -88,7 +84,7 @@ impl SimCore {
 
     /// Seals this state under `tag` (the env's registry name) with the
     /// env-specific config `header`.
-    pub(crate) fn seal_snapshot(
+    pub fn seal_snapshot(
         &self,
         tag: &str,
         header: impl FnOnce(&mut CanonicalWriter),
@@ -108,7 +104,7 @@ impl SimCore {
 
     /// Decodes the shared payload shape: version, string tag, the caller's
     /// config, clock, RNG state, world and physics bytes, and the done flag.
-    pub(crate) fn decode_snapshot<C>(
+    pub fn decode_snapshot<C>(
         payload: &[u8],
         expected_tag: &str,
         decode_config: impl FnOnce(&mut CanonicalReader) -> Result<C, CoreError>,
@@ -150,10 +146,7 @@ impl SimCore {
 
     /// Installs decoded snapshot parts into this (fresh) core. The caller
     /// reconstructs env-specific entities afterwards and hash-checks.
-    pub(crate) fn install_decoded<C>(
-        &mut self,
-        decoded: DecodedSnapshot<C>,
-    ) -> Result<(), CoreError> {
+    pub fn install_decoded<C>(&mut self, decoded: DecodedSnapshot<C>) -> Result<(), CoreError> {
         self.clock = decoded.clock;
         self.rng = DeterministicRng::from_state(decoded.rng_state)?;
         self.world.decode_from_slice(&decoded.world_bytes)?;
@@ -166,7 +159,7 @@ impl SimCore {
 
     /// Independent in-memory copy (fresh Rapier workspaces, no events: the
     /// events vec lives in the env, not the core).
-    pub(crate) fn fork_in_memory(&self) -> Result<Self, CoreError> {
+    pub fn fork_in_memory(&self) -> Result<Self, CoreError> {
         Ok(Self {
             world: self.world.clone(),
             physics: self.physics.fork_in_memory(),
@@ -181,7 +174,7 @@ impl SimCore {
     /// Installs `other` (already validated) into this core, moving its
     /// physics state into this core's existing Rapier pipeline so the solver
     /// workspaces stay warm across restores.
-    pub(crate) fn adopt(&mut self, other: SimCore) {
+    pub fn adopt(&mut self, other: SimCore) {
         self.physics.adopt_state(other.physics);
         self.world = other.world;
         self.clock = other.clock;
@@ -193,7 +186,7 @@ impl SimCore {
 
     /// Adopts another core's state in place, keeping this physics pipeline's
     /// workspaces warm via `adopt_state` where the env does a full restore.
-    pub(crate) fn restore_from(&mut self, source: &SimCore) {
+    pub fn restore_from(&mut self, source: &SimCore) {
         self.world = source.world.clone();
         self.physics.restore_from(&source.physics);
         self.clock = source.clock;
@@ -206,7 +199,7 @@ impl SimCore {
     /// Compares this core's hash with the envelope's, with the env's label
     /// in the message (env-specific reconstruction must already be done,
     /// since the agents/goal re-queries feed the world encode).
-    pub(crate) fn check_hash(&self, expected: WorldHash, label: &str) -> Result<(), CoreError> {
+    pub fn check_hash(&self, expected: WorldHash, label: &str) -> Result<(), CoreError> {
         let computed = self.compute_hash();
         if computed != expected {
             return Err(CoreError::Snapshot(format!(
@@ -218,14 +211,14 @@ impl SimCore {
 }
 
 /// Maps a physics failure onto the env error type (shared by both envs).
-pub(crate) fn physics_error(error: PhysicsError) -> EnvError {
+pub fn physics_error(error: PhysicsError) -> EnvError {
     EnvError::Physics(error.to_string())
 }
 
 /// Builds the shared room: a floor slab and four walls around a square of
 /// half-extent `half`. Entity allocation order (floor, then walls in spec
 /// order) is part of the deterministic scene and must not change.
-pub(crate) fn build_room(
+pub fn build_room(
     world: &mut World,
     physics: &mut PhysicsWorld,
     half: f32,
@@ -286,7 +279,7 @@ pub(crate) fn build_room(
 /// Spawns the shared upright agent capsule (yaw-only rotation lock, the
 /// damping/friction both reference envs tune identically).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_agent_capsule(
+pub fn spawn_agent_capsule(
     physics: &mut PhysicsWorld,
     agent: engine_core::EntityId,
     half_height: f32,
@@ -311,7 +304,7 @@ pub(crate) fn spawn_agent_capsule(
 /// Shared `entity_descriptions` skeleton: walks entities in id order, reads
 /// each role/body/semantic, then lets the env's `per_role` closure supply
 /// flags and the pose triple (`None` skips the entity).
-pub(crate) fn collect_descriptions<F>(
+pub fn collect_descriptions<F>(
     world: &World,
     physics: &PhysicsWorld,
     mut per_role: F,
@@ -352,6 +345,7 @@ where
 /// The `SimEnv` methods both reference envs implement identically (getters
 /// over the shared fields, plus `step` = `advance` + hash). Invoke inside an
 /// env's `SimEnv` impl.
+#[macro_export]
 macro_rules! shared_simenv_getters {
     () => {
         fn observation_spec(&self) -> &ObservationSpec {
@@ -381,7 +375,6 @@ macro_rules! shared_simenv_getters {
         }
     };
 }
-pub(crate) use shared_simenv_getters;
 
 /// One config field write/read dispatch for `config_codec!`.
 macro_rules! config_write {
@@ -441,17 +434,14 @@ macro_rules! config_codec {
 pub(crate) use config_codec;
 
 /// Hash of a config's binary encoding (the `config_hash` both envs store).
-pub(crate) fn config_hash_of(encode: impl FnOnce(&mut CanonicalWriter)) -> WorldHash {
+pub fn config_hash_of(encode: impl FnOnce(&mut CanonicalWriter)) -> WorldHash {
     let mut writer = CanonicalWriter::new();
     encode(&mut writer);
     WorldHash::of_bytes(writer.as_bytes())
 }
 
 /// Camera origin/yaw from an agent body state (shared by both envs).
-pub(crate) fn camera_pose(
-    state: &engine_physics::BodyState,
-    agent_half_height: f32,
-) -> ([f32; 3], f32) {
+pub fn camera_pose(state: &engine_physics::BodyState, agent_half_height: f32) -> ([f32; 3], f32) {
     (
         [
             state.translation[0],
@@ -464,7 +454,7 @@ pub(crate) fn camera_pose(
 
 /// A fresh world with the shared `Role` component registered first, then
 /// the env's own components.
-pub(crate) fn fresh_world_with(register: impl FnOnce(&mut World)) -> World {
+pub fn fresh_world_with(register: impl FnOnce(&mut World)) -> World {
     let mut world = World::new();
     world.register::<Role>();
     register(&mut world);
@@ -472,11 +462,7 @@ pub(crate) fn fresh_world_with(register: impl FnOnce(&mut World)) -> World {
 }
 
 /// Shared `engine/info` entry for a reference env (registry `describe`).
-pub(crate) fn describe_env_entry(
-    name: &str,
-    kind: crate::EnvKind,
-    env: &dyn DynEnv,
-) -> serde_json::Value {
+pub fn describe_env_entry(name: &str, kind: crate::EnvKind, env: &dyn DynEnv) -> serde_json::Value {
     serde_json::json!({
         "env_type": name,
         "observation_spec": env.observation_spec(),
@@ -486,7 +472,7 @@ pub(crate) fn describe_env_entry(
 }
 
 /// Shared registry `create`: parse the JSON config, build the env, box it.
-pub(crate) fn create_boxed<C, T>(
+pub fn create_boxed<C, T>(
     config: &serde_json::Value,
     parse: fn(&serde_json::Value) -> Result<C, crate::config::ConfigError>,
     build: fn(C) -> Result<T, EnvError>,

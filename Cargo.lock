@@ -248,6 +248,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-scene"
+version = "0.1.0"
+dependencies = [
+ "engine-core",
+ "engine-envs",
+ "engine-physics",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "engine-snapshot"
 version = "0.1.0"
 dependencies = [

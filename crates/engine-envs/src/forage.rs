@@ -912,7 +912,7 @@ impl Snapshotable for MultiAgentForage {
 }
 
 impl SimEnv for MultiAgentForage {
-    crate::core::shared_simenv_getters!();
+    crate::shared_simenv_getters!();
     fn kind(&self) -> &'static str {
         "multi_agent_forage"
     }
