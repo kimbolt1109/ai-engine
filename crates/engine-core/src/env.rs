@@ -124,6 +124,66 @@ pub struct StepResult {
     pub events: Vec<SimEvent>,
 }
 
+/// Runtime world-edit description for `world/spawn` (P4-M3 PR-c).
+/// `shape` is one of `ball`/`cuboid`/`capsule`/`cylinder`; `size` carries
+/// `[radius]`, `[hx, hy, hz]`, `[half_height, radius]` or
+/// `[half_height, radius]` respectively. `kind` is one of
+/// `fixed`/`dynamic`/`kinematic_position`/`kinematic_velocity` (default
+/// `dynamic`). Envs validate every field before touching state; a failed
+/// edit changes nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpawnDesc {
+    pub shape: String,
+    pub size: Vec<f32>,
+    pub kind: String,
+    pub at: [f32; 3],
+    pub linvel: [f32; 3],
+    pub sensor: bool,
+    pub semantic: u16,
+}
+
+impl SpawnDesc {
+    pub fn new(shape: &str, size: Vec<f32>) -> Self {
+        Self {
+            shape: shape.to_string(),
+            size,
+            kind: "dynamic".to_string(),
+            at: [0.0; 3],
+            linvel: [0.0; 3],
+            sensor: false,
+            semantic: 0,
+        }
+    }
+}
+
+/// Partial body update for `world/set`: every `Some` field is applied,
+/// every `None` field is left alone. At least one field must be set.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SetDesc {
+    pub translation: Option<[f32; 3]>,
+    pub rotation: Option<[f32; 4]>,
+    pub linvel: Option<[f32; 3]>,
+    pub angvel: Option<[f32; 3]>,
+    pub enabled: Option<bool>,
+}
+
+impl SetDesc {
+    pub fn is_empty(&self) -> bool {
+        self.translation.is_none()
+            && self.rotation.is_none()
+            && self.linvel.is_none()
+            && self.angvel.is_none()
+            && self.enabled.is_none()
+    }
+}
+
+/// Impulse edit for `world/apply_impulse`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImpulseDesc {
+    pub impulse: [f32; 3],
+    pub angular_impulse: Option<[f32; 3]>,
+}
+
 /// Structured simulation events, ordered deterministically.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -214,6 +274,45 @@ pub trait SimEnv: Snapshotable + Send {
             .any(|event| matches!(event, SimEvent::EpisodeEnded { .. }))
     }
 
+    /// Spawns a new body-bearing entity (runtime world edit, P4-M3 PR-c).
+    /// The default refuses: envs whose worlds are fixed scenes never
+    /// override it. A successful edit is hashed (edit digest) and, through
+    /// the protocol, recorded in traces, so replay reproduces it exactly.
+    fn spawn_body(&mut self, _desc: &SpawnDesc) -> Result<EntityId, EnvError> {
+        Err(EnvError::BadState(format!(
+            "{} does not support world/spawn",
+            self.kind()
+        )))
+    }
+
+    /// Removes a body-bearing entity and its body. Default: unsupported.
+    fn despawn_body(&mut self, _entity: EntityId) -> Result<(), EnvError> {
+        Err(EnvError::BadState(format!(
+            "{} does not support world/despawn",
+            self.kind()
+        )))
+    }
+
+    /// Applies a partial pose/velocity/enabled update. Default: unsupported.
+    fn set_body(&mut self, _entity: EntityId, _desc: &SetDesc) -> Result<(), EnvError> {
+        Err(EnvError::BadState(format!(
+            "{} does not support world/set",
+            self.kind()
+        )))
+    }
+
+    /// Applies a linear (and optional angular) impulse. Default: unsupported.
+    fn apply_body_impulse(
+        &mut self,
+        _entity: EntityId,
+        _desc: &ImpulseDesc,
+    ) -> Result<(), EnvError> {
+        Err(EnvError::BadState(format!(
+            "{} does not support world/apply_impulse",
+            self.kind()
+        )))
+    }
+
     /// Read-only position lookup used by branch stopping conditions: the
     /// rigid-body translation, or the marker's own position for entities that
     /// have none (the arena goal, the forage drop site). `None` only when the
@@ -292,6 +391,10 @@ pub trait DynEnv: Send + Sync + Any {
     fn world_hash(&self) -> WorldHash;
     fn snapshot(&self) -> Result<Vec<u8>, CoreError>;
     fn restore(&mut self, bytes: &[u8]) -> Result<(), CoreError>;
+    fn spawn_body(&mut self, desc: &SpawnDesc) -> Result<EntityId, EnvError>;
+    fn despawn_body(&mut self, entity: EntityId) -> Result<(), EnvError>;
+    fn set_body(&mut self, entity: EntityId, desc: &SetDesc) -> Result<(), EnvError>;
+    fn apply_body_impulse(&mut self, entity: EntityId, desc: &ImpulseDesc) -> Result<(), EnvError>;
 
     /// Independent boxed copy at the current tick (the concrete type's
     /// in-memory fork).
@@ -366,6 +469,18 @@ where
     fn restore(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
         <T as Snapshotable>::restore(self, bytes)
     }
+    fn spawn_body(&mut self, desc: &SpawnDesc) -> Result<EntityId, EnvError> {
+        <T as SimEnv>::spawn_body(self, desc)
+    }
+    fn despawn_body(&mut self, entity: EntityId) -> Result<(), EnvError> {
+        <T as SimEnv>::despawn_body(self, entity)
+    }
+    fn set_body(&mut self, entity: EntityId, desc: &SetDesc) -> Result<(), EnvError> {
+        <T as SimEnv>::set_body(self, entity, desc)
+    }
+    fn apply_body_impulse(&mut self, entity: EntityId, desc: &ImpulseDesc) -> Result<(), EnvError> {
+        <T as SimEnv>::apply_body_impulse(self, entity, desc)
+    }
     fn fork_box(&self) -> Result<Box<dyn DynEnv>, CoreError> {
         Ok(Box::new(<T as Snapshotable>::fork_in_memory(self)?))
     }
@@ -429,6 +544,18 @@ impl SimEnv for Box<dyn DynEnv> {
     }
     fn world_hash(&self) -> WorldHash {
         (**self).world_hash()
+    }
+    fn spawn_body(&mut self, desc: &SpawnDesc) -> Result<EntityId, EnvError> {
+        (**self).spawn_body(desc)
+    }
+    fn despawn_body(&mut self, entity: EntityId) -> Result<(), EnvError> {
+        (**self).despawn_body(entity)
+    }
+    fn set_body(&mut self, entity: EntityId, desc: &SetDesc) -> Result<(), EnvError> {
+        (**self).set_body(entity, desc)
+    }
+    fn apply_body_impulse(&mut self, entity: EntityId, desc: &ImpulseDesc) -> Result<(), EnvError> {
+        (**self).apply_body_impulse(entity, desc)
     }
 }
 

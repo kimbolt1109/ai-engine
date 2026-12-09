@@ -603,3 +603,27 @@ no joints hash byte-identically to PR-a, so no golden regeneration and
 no snapshot bump were needed in PR-b either. The physics module split
 remains deferred (compounds/joints landed in the single file behind the
 same wrapper API).
+
+**PR-c addendum (sensor force summaries and runtime edits).** Contact
+forces are opt-in per world (`set_contact_force_events`): enabling sets
+rapier's `CONTACT_FORCE_EVENTS` active event (threshold included) on
+every collider, and each step then reports a canonical summary - raw
+rapier reports sorted by entity pair and summed per pair - through
+`contact_force_summary()`. Disabled worlds collect nothing and their
+hashes/snapshots are byte-identical to PR-b (the opt-in writes hash
+extension 0xE4 only while enabled). Runtime edits go through recorded
+physics APIs (`insert_body_edit`, `remove_body_edit`, `set_body_edit`,
+`apply_impulse_edit`): each appends a canonical encoding of the edit
+(spawn desc / entity / present set-fields with the normalised rotation
+actually applied / impulses) to an in-world digest that the hash covers
+(extension 0xE5, only when non-empty) and that snapshots append as
+presence-gated trailing bytes after the rapier payload, so payloads
+written before PR-c still decode and unedited snapshots are unchanged -
+no version bump and no golden regeneration in PR-c either. Only
+protocol edits are recorded: the `SimEnv` edit surface
+(`spawn_body`/`despawn_body`/`set_body`/`apply_body_impulse`, default
+"unsupported") is implemented once in `SimCore` for arena, forage and
+scene envs, while env-internal teleports, respawns and action forces
+keep using the unrecorded physics calls. Traces record each successful
+edit with its full arguments and replay it through the same strict
+parsers, which is what makes an edited session verify bit-exactly.

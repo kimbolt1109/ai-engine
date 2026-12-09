@@ -8,6 +8,6 @@ pub mod physics;
 
 pub use physics::{
     BodyDesc, BodyInfo, BodyKind, BodyState, ColliderDesc, ColliderShape, CollisionGroups,
-    ContactEvent, ContactKind, JointDesc, JointId, JointKindSpec, JointMotorSpec, PhysicsError,
-    PhysicsWorld, RayHit, RAPIER_VERSION, SNAPSHOT_VERSION,
+    ContactEvent, ContactForceSummary, ContactKind, JointDesc, JointId, JointKindSpec,
+    JointMotorSpec, PhysicsError, PhysicsWorld, RayHit, RAPIER_VERSION, SNAPSHOT_VERSION,
 };

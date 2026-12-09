@@ -626,6 +626,18 @@ pub struct ContactEvent {
     pub kind: ContactKind,
 }
 
+/// Canonical contact-force summary for one entity pair from the last step:
+/// the summed force magnitudes rapier reported for that pair, with
+/// `a < b`. Only populated when contact-force events are enabled on the
+/// world ([`PhysicsWorld::set_contact_force_events`]); empty otherwise,
+/// so default worlds step and hash exactly as before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContactForceSummary {
+    pub a: EntityId,
+    pub b: EntityId,
+    pub total_magnitude: f32,
+}
+
 /// Public view of one body's kind and collider.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BodyInfo {
@@ -696,6 +708,12 @@ struct SimState {
     removed: std::collections::BTreeSet<EntityId>,
     joints: BTreeMap<JointId, JointRecord>,
     next_joint_id: u64,
+    /// Canonical bytes of every recorded runtime edit (PR-c), in apply
+    /// order. Empty for worlds that were never edited through the
+    /// `*_edit` APIs, which keeps their snapshot bytes unchanged.
+    edits: Vec<Vec<u8>>,
+    contact_force_enabled: bool,
+    contact_force_threshold: f32,
 }
 
 impl SimState {
@@ -718,6 +736,9 @@ impl SimState {
             removed: world.removed.clone(),
             joints: world.joints.clone(),
             next_joint_id: world.next_joint_id,
+            edits: world.edits.clone(),
+            contact_force_enabled: world.contact_force_enabled,
+            contact_force_threshold: world.contact_force_threshold,
         }
     }
 
@@ -730,6 +751,9 @@ impl SimState {
             removed,
             joints,
             next_joint_id,
+            edits,
+            contact_force_enabled,
+            contact_force_threshold,
             ..
         } = world;
         let mut state = Self::from_rapier(inner, records);
@@ -737,6 +761,9 @@ impl SimState {
         state.removed = removed;
         state.joints = joints;
         state.next_joint_id = next_joint_id;
+        state.edits = edits;
+        state.contact_force_enabled = contact_force_enabled;
+        state.contact_force_threshold = contact_force_threshold;
         state
     }
 
@@ -771,6 +798,9 @@ impl SimState {
             removed: std::collections::BTreeSet::new(),
             joints,
             next_joint_id,
+            edits: Vec::new(),
+            contact_force_enabled: false,
+            contact_force_threshold: 0.0,
         }
     }
 
@@ -790,12 +820,39 @@ impl SimState {
         }
         let queries_ready = reader.read_bool()?;
         let encoded = reader.read_bytes()?;
-        reader.ensure_end()?;
+        // Optional trailing extension (PR-c): present only when the
+        // snapshot carries recorded edits or contact-force events were
+        // enabled, so pre-PR-c payloads decode unchanged.
+        let (edits, contact_force_enabled, contact_force_threshold) = if reader.remaining() > 0 {
+            let marker = reader.read_u8()?;
+            if marker != 1 {
+                return Err(PhysicsError::SnapshotDecode(format!(
+                    "unknown physics snapshot extension marker {marker}"
+                )));
+            }
+            let count = reader.read_u64()?;
+            let mut recorded = Vec::new();
+            for _ in 0..count {
+                recorded.push(reader.read_bytes()?.to_vec());
+            }
+            let enabled = reader.read_bool()?;
+            let threshold = reader.read_f32()?;
+            if !threshold.is_finite() || threshold < 0.0 {
+                return Err(PhysicsError::NonFiniteSnapshot("contact force threshold"));
+            }
+            reader.ensure_end()?;
+            (recorded, enabled, threshold)
+        } else {
+            (Vec::new(), false, 0.0)
+        };
         let inner: RapierWorld = bincode::deserialize(encoded)
             .map_err(|error| PhysicsError::SnapshotDecode(error.to_string()))?;
         let records = rebuild_records(&inner)?;
         let mut state = Self::from_rapier(inner, records);
         state.queries_ready = queries_ready;
+        state.edits = edits;
+        state.contact_force_enabled = contact_force_enabled;
+        state.contact_force_threshold = contact_force_threshold;
         Ok(state)
     }
 }
@@ -813,6 +870,13 @@ pub struct PhysicsWorld {
     removed: std::collections::BTreeSet<EntityId>,
     joints: BTreeMap<JointId, JointRecord>,
     next_joint_id: u64,
+    /// Last step's canonical contact-force summaries (empty unless
+    /// contact-force events are enabled).
+    contact_forces: Vec<ContactForceSummary>,
+    /// Canonical encoding of every recorded runtime edit, in apply order.
+    edits: Vec<Vec<u8>>,
+    contact_force_enabled: bool,
+    contact_force_threshold: f32,
 }
 
 impl PhysicsWorld {
@@ -838,6 +902,10 @@ impl PhysicsWorld {
             removed: std::collections::BTreeSet::new(),
             joints: BTreeMap::new(),
             next_joint_id: 1,
+            contact_forces: Vec::new(),
+            edits: Vec::new(),
+            contact_force_enabled: false,
+            contact_force_threshold: 0.0,
         })
     }
 
@@ -1115,6 +1183,35 @@ impl PhysicsWorld {
         events.sort_unstable();
         events.dedup();
         self.events = events;
+        // Canonical contact-force summary (empty unless enabled): sort the
+        // raw reports by entity pair, then sum per pair in that order.
+        let mut raw_forces: Vec<(EntityId, EntityId, f32)> = Vec::new();
+        for (first, second, magnitude) in collector.take_forces() {
+            let (Some(a), Some(b)) = (
+                self.entity_for_collider(first),
+                self.entity_for_collider(second),
+            ) else {
+                continue;
+            };
+            if a == b {
+                continue;
+            }
+            let (a, b) = if a < b { (a, b) } else { (b, a) };
+            raw_forces.push((a, b, magnitude));
+        }
+        raw_forces.sort_by_key(|(a, b, _)| (*a, *b));
+        let mut totals: BTreeMap<(EntityId, EntityId), f32> = BTreeMap::new();
+        for (a, b, magnitude) in raw_forces {
+            *totals.entry((a, b)).or_insert(0.0) += magnitude;
+        }
+        self.contact_forces = totals
+            .into_iter()
+            .map(|((a, b), total_magnitude)| ContactForceSummary {
+                a,
+                b,
+                total_magnitude,
+            })
+            .collect();
         self.queries_ready = true;
         Ok(())
     }
@@ -1123,6 +1220,49 @@ impl PhysicsWorld {
     /// `(a, b, kind)`.
     pub fn contact_events(&self) -> &[ContactEvent] {
         &self.events
+    }
+
+    /// Per-pair contact-force summaries from the last step, sorted by
+    /// `(a, b)`. Empty unless contact-force events are enabled.
+    pub fn contact_force_summary(&self) -> &[ContactForceSummary] {
+        &self.contact_forces
+    }
+
+    /// Opts this world into (or out of) rapier contact-force events.
+    /// Enabling sets `CONTACT_FORCE_EVENTS` on every collider with the
+    /// given magnitude threshold; summaries are then reported by
+    /// [`Self::contact_force_summary`] after each step. The flag and
+    /// threshold are hashed and snapshotted only while enabled, so
+    /// default worlds are byte-identical to before.
+    pub fn set_contact_force_events(
+        &mut self,
+        enabled: bool,
+        threshold: f32,
+    ) -> Result<(), PhysicsError> {
+        if !threshold.is_finite() || threshold < 0.0 {
+            return Err(PhysicsError::InvalidData(
+                "contact force threshold must be finite and >= 0".to_string(),
+            ));
+        }
+        let mut handles = Vec::new();
+        for record in self.records.values() {
+            for collider in &record.colliders {
+                handles.push(collider.handle);
+            }
+        }
+        for handle in handles {
+            if let Some(collider) = self.inner.colliders.get_mut(handle) {
+                collider.set_active_events(if enabled {
+                    ActiveEvents::COLLISION_EVENTS | ActiveEvents::CONTACT_FORCE_EVENTS
+                } else {
+                    ActiveEvents::COLLISION_EVENTS
+                });
+                collider.set_contact_force_event_threshold(if enabled { threshold } else { 0.0 });
+            }
+        }
+        self.contact_force_enabled = enabled;
+        self.contact_force_threshold = if enabled { threshold } else { 0.0 };
+        Ok(())
     }
 
     /// First hit along a normalised ray, excluding the observer if present.
@@ -1452,6 +1592,8 @@ impl PhysicsWorld {
         );
         self.events
             .retain(|event| event.a != entity && event.b != entity);
+        self.contact_forces
+            .retain(|summary| summary.a != entity && summary.b != entity);
         self.removed.insert(entity);
         Ok(())
     }
@@ -1770,6 +1912,220 @@ impl PhysicsWorld {
         Ok(())
     }
 
+    /// Applies an angular impulse (the rotational analogue of
+    /// [`Self::apply_impulse`]).
+    pub fn apply_torque_impulse(
+        &mut self,
+        entity: EntityId,
+        torque_impulse: [f32; 3],
+    ) -> Result<(), PhysicsError> {
+        if !torque_impulse.iter().all(|component| component.is_finite()) {
+            return Err(PhysicsError::InvalidData(
+                "torque impulse must be finite".to_string(),
+            ));
+        }
+        let record = self
+            .records
+            .get(&entity)
+            .ok_or(PhysicsError::UnknownEntity(entity))?;
+        let body = self
+            .inner
+            .bodies
+            .get_mut(record.body)
+            .ok_or(PhysicsError::UnknownEntity(entity))?;
+        body.apply_torque_impulse(
+            Vector::new(torque_impulse[0], torque_impulse[1], torque_impulse[2]),
+            true,
+        );
+        Ok(())
+    }
+
+    /// Number of recorded runtime edits (the edit digest length).
+    pub fn edit_count(&self) -> usize {
+        self.edits.len()
+    }
+
+    /// Inserts a body and records the edit in the digest. Everything else
+    /// in the world behaves exactly like [`Self::insert_body`].
+    pub fn insert_body_edit(&mut self, desc: BodyDesc) -> Result<(), PhysicsError> {
+        let bytes = encode_body_desc_edit(&desc);
+        self.insert_body(desc)?;
+        self.edits.push(bytes);
+        Ok(())
+    }
+
+    /// Removes a body and records the edit in the digest.
+    pub fn remove_body_edit(&mut self, entity: EntityId) -> Result<(), PhysicsError> {
+        let mut writer = CanonicalWriter::new();
+        writer.write_u8(1);
+        writer.write_u64(entity.raw());
+        let bytes = writer.into_bytes();
+        self.remove_body(entity)?;
+        self.edits.push(bytes);
+        Ok(())
+    }
+
+    /// Applies the present fields of a partial body update and records
+    /// the edit. All values are validated before anything is mutated, so
+    /// a rejected update leaves the body untouched. For
+    /// kinematic-position bodies a translation/rotation field sets the
+    /// kinematic target (the missing pose component keeps its current
+    /// value); for every other kind it teleports the current pose.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_body_edit(
+        &mut self,
+        entity: EntityId,
+        translation: Option<[f32; 3]>,
+        rotation: Option<[f32; 4]>,
+        linvel: Option<[f32; 3]>,
+        angvel: Option<[f32; 3]>,
+        enabled: Option<bool>,
+    ) -> Result<(), PhysicsError> {
+        for values in [translation, linvel, angvel].into_iter().flatten() {
+            if !values.iter().all(|value| value.is_finite()) {
+                return Err(PhysicsError::InvalidData(
+                    "set values must be finite".to_string(),
+                ));
+            }
+        }
+        let normalised_rotation = match rotation {
+            Some(values) => Some(unit_quat(values)?),
+            None => None,
+        };
+        let record = self
+            .records
+            .get(&entity)
+            .ok_or(PhysicsError::UnknownEntity(entity))?;
+        let body = self
+            .inner
+            .bodies
+            .get_mut(record.body)
+            .ok_or(PhysicsError::UnknownEntity(entity))?;
+        if body.body_type() == RigidBodyType::KinematicPositionBased
+            && (translation.is_some() || normalised_rotation.is_some())
+        {
+            let target_translation = match translation {
+                Some(values) => Vector::new(values[0], values[1], values[2]),
+                None => body.translation(),
+            };
+            let target_rotation = match normalised_rotation {
+                Some(value) => value,
+                None => *body.rotation(),
+            };
+            body.set_next_kinematic_position(Pose::from_parts(target_translation, target_rotation));
+        } else {
+            if let Some(values) = translation {
+                body.set_translation(Vector::new(values[0], values[1], values[2]), true);
+            }
+            if let Some(value) = normalised_rotation {
+                body.set_rotation(value, true);
+            }
+        }
+        if let Some(values) = linvel {
+            body.set_linvel(Vector::new(values[0], values[1], values[2]), true);
+        }
+        if let Some(values) = angvel {
+            body.set_angvel(Vector::new(values[0], values[1], values[2]), true);
+        }
+        if let Some(value) = enabled {
+            body.set_enabled(value);
+        }
+        // Record after applying: the digest encodes the normalised
+        // rotation actually applied, so replay is bit-identical.
+        let mut writer = CanonicalWriter::new();
+        writer.write_u8(2);
+        writer.write_u64(entity.raw());
+        match translation {
+            Some(values) => {
+                writer.write_bool(true);
+                for value in values {
+                    writer.write_f32(value);
+                }
+            }
+            None => writer.write_bool(false),
+        }
+        match rotation {
+            Some(values) => {
+                writer.write_bool(true);
+                let unit = unit_quat(values)?;
+                for value in [unit.x, unit.y, unit.z, unit.w] {
+                    writer.write_f32(value);
+                }
+            }
+            None => writer.write_bool(false),
+        }
+        match linvel {
+            Some(values) => {
+                writer.write_bool(true);
+                for value in values {
+                    writer.write_f32(value);
+                }
+            }
+            None => writer.write_bool(false),
+        }
+        match angvel {
+            Some(values) => {
+                writer.write_bool(true);
+                for value in values {
+                    writer.write_f32(value);
+                }
+            }
+            None => writer.write_bool(false),
+        }
+        match enabled {
+            Some(value) => {
+                writer.write_bool(true);
+                writer.write_bool(value);
+            }
+            None => writer.write_bool(false),
+        }
+        self.edits.push(writer.into_bytes());
+        Ok(())
+    }
+
+    /// Applies a linear (and optional angular) impulse and records the edit.
+    pub fn apply_impulse_edit(
+        &mut self,
+        entity: EntityId,
+        impulse: [f32; 3],
+        angular_impulse: Option<[f32; 3]>,
+    ) -> Result<(), PhysicsError> {
+        if !impulse.iter().all(|component| component.is_finite()) {
+            return Err(PhysicsError::InvalidData(
+                "impulse must be finite".to_string(),
+            ));
+        }
+        if let Some(values) = angular_impulse {
+            if !values.iter().all(|component| component.is_finite()) {
+                return Err(PhysicsError::InvalidData(
+                    "angular impulse must be finite".to_string(),
+                ));
+            }
+        }
+        let mut writer = CanonicalWriter::new();
+        writer.write_u8(3);
+        writer.write_u64(entity.raw());
+        for value in impulse {
+            writer.write_f32(value);
+        }
+        match angular_impulse {
+            Some(values) => {
+                writer.write_bool(true);
+                for value in values {
+                    writer.write_f32(value);
+                }
+            }
+            None => writer.write_bool(false),
+        }
+        let bytes = writer.into_bytes();
+        self.apply_impulse(entity, impulse)?;
+        if let Some(values) = angular_impulse {
+            self.apply_torque_impulse(entity, values)?;
+        }
+        self.edits.push(bytes);
+        Ok(())
+    }
+
     /// Canonical description of the physics state, in entity order.
     pub fn hash_into(&self, hasher: &mut CanonicalHasher) {
         let mut sink = BatchedHashSink::new(hasher);
@@ -2013,6 +2369,24 @@ impl PhysicsWorld {
                 }
             }
         }
+        // Extension (PR-c): contact-force opt-in, only while enabled, so
+        // default worlds hash exactly as before.
+        if self.contact_force_enabled {
+            hasher.write_u8(0xE4);
+            hasher.write_f32(self.contact_force_threshold);
+        }
+        // Extension (PR-c): the recorded edit digest, only when edits
+        // were applied, so unedited worlds hash exactly as before.
+        if !self.edits.is_empty() {
+            hasher.write_u8(0xE5);
+            hasher.write_u64(self.edits.len() as u64);
+            for edit in &self.edits {
+                hasher.write_u64(edit.len() as u64);
+                for byte in edit {
+                    hasher.write_u8(*byte);
+                }
+            }
+        }
     }
 
     /// Full physics snapshot payload.
@@ -2028,6 +2402,15 @@ impl PhysicsWorld {
         writer.write_str(rapier_version);
         writer.write_bool(self.queries_ready);
         writer.write_bytes(&encoded);
+        if !self.edits.is_empty() || self.contact_force_enabled {
+            writer.write_u8(1);
+            writer.write_u64(self.edits.len() as u64);
+            for edit in &self.edits {
+                writer.write_bytes(edit);
+            }
+            writer.write_bool(self.contact_force_enabled);
+            writer.write_f32(self.contact_force_threshold);
+        }
         Ok(writer.into_bytes())
     }
 
@@ -2075,6 +2458,10 @@ impl PhysicsWorld {
             removed: state.removed,
             joints: state.joints,
             next_joint_id: state.next_joint_id,
+            contact_forces: Vec::new(),
+            edits: state.edits,
+            contact_force_enabled: state.contact_force_enabled,
+            contact_force_threshold: state.contact_force_threshold,
         }
     }
 
@@ -2111,7 +2498,11 @@ impl PhysicsWorld {
         self.removed = state.removed;
         self.joints = state.joints;
         self.next_joint_id = state.next_joint_id;
+        self.edits = state.edits;
+        self.contact_force_enabled = state.contact_force_enabled;
+        self.contact_force_threshold = state.contact_force_threshold;
         self.events.clear();
+        self.contact_forces.clear();
         self.queries_ready = state.queries_ready;
         self.inner.ccd_solver.invalidate_fixed_targets_cache();
         if has_joints {
@@ -2411,6 +2802,7 @@ pub enum PhysicsError {
 #[derive(Default)]
 struct CollisionCollector {
     events: Mutex<Vec<CollisionEvent>>,
+    forces: Mutex<Vec<(ColliderHandle, ColliderHandle, f32)>>,
 }
 
 impl CollisionCollector {
@@ -2427,6 +2819,14 @@ impl CollisionCollector {
                 CollisionEvent::Stopped(first, second, ..) => (first, second, ContactKind::Stopped),
             })
             .collect()
+    }
+
+    fn take_forces(&self) -> Vec<(ColliderHandle, ColliderHandle, f32)> {
+        let mut guard = match self.forces.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::mem::take(&mut *guard)
     }
 }
 
@@ -2448,12 +2848,129 @@ impl EventHandler for CollisionCollector {
         _dt: Real,
         _bodies: &RigidBodySet,
         _colliders: &ColliderSet,
-        _contact_pair: &ContactPair,
-        _total_force_magnitude: Real,
+        contact_pair: &ContactPair,
+        total_force_magnitude: Real,
     ) {
+        if let Ok(mut guard) = self.forces.lock() {
+            guard.push((
+                contact_pair.collider1,
+                contact_pair.collider2,
+                total_force_magnitude,
+            ));
+        }
     }
 
     fn handle_soft_body_tear_event(&self, _soft_bodies: &SoftBodySet, _event: &SoftBodyTearEvent) {}
+}
+
+/// Canonical shape encoding for the edit digest (same tags and field
+/// order as the shape hash, over a plain writer).
+fn encode_shape_canonical(writer: &mut CanonicalWriter, shape: &ColliderShape) {
+    match shape {
+        ColliderShape::Cuboid { half_extents } => {
+            writer.write_u8(0);
+            for value in half_extents {
+                writer.write_f32(*value);
+            }
+        }
+        ColliderShape::Ball { radius } => {
+            writer.write_u8(1);
+            writer.write_f32(*radius);
+        }
+        ColliderShape::CapsuleY {
+            half_height,
+            radius,
+        } => {
+            writer.write_u8(2);
+            writer.write_f32(*half_height);
+            writer.write_f32(*radius);
+        }
+        ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => {
+            writer.write_u8(3);
+            writer.write_f32(*half_height);
+            writer.write_f32(*radius);
+        }
+        ColliderShape::ConvexHull { vertices } => {
+            writer.write_u8(4);
+            writer.write_u32(vertices.len() as u32);
+            for vertex in vertices {
+                for value in vertex {
+                    writer.write_f32(*value);
+                }
+            }
+        }
+        ColliderShape::Heightfield {
+            heights,
+            nx,
+            nz,
+            cell_size,
+        } => {
+            writer.write_u8(5);
+            writer.write_u32(*nx);
+            writer.write_u32(*nz);
+            writer.write_f32(*cell_size);
+            for value in heights {
+                writer.write_f32(*value);
+            }
+        }
+        ColliderShape::HalfSpace { normal } => {
+            writer.write_u8(6);
+            for value in normal {
+                writer.write_f32(*value);
+            }
+        }
+    }
+}
+
+/// Canonical encoding of a spawn edit (kind 0): the full body desc, so
+/// replaying the same protocol arguments reproduces the same bytes.
+fn encode_body_desc_edit(desc: &BodyDesc) -> Vec<u8> {
+    let mut writer = CanonicalWriter::with_capacity(128);
+    writer.write_u8(0);
+    writer.write_u64(desc.entity.raw());
+    writer.write_u8(desc.kind.tag());
+    encode_shape_canonical(&mut writer, &desc.shape);
+    for value in desc
+        .translation
+        .iter()
+        .chain(desc.rotation.iter())
+        .chain(desc.linvel.iter())
+        .chain(desc.angvel.iter())
+    {
+        writer.write_f32(*value);
+    }
+    for value in [
+        desc.friction,
+        desc.restitution,
+        desc.density,
+        desc.linear_damping,
+        desc.angular_damping,
+    ] {
+        writer.write_f32(value);
+    }
+    writer.write_bool(desc.sensor);
+    writer.write_u16(desc.semantic);
+    writer.write_bool(desc.lock_rotation_xz);
+    writer.write_u32(desc.groups.memberships);
+    writer.write_u32(desc.groups.filter);
+    writer.write_u64(desc.colliders.len() as u64);
+    for collider in &desc.colliders {
+        encode_shape_canonical(&mut writer, &collider.shape);
+        for value in collider.translation.iter().chain(collider.rotation.iter()) {
+            writer.write_f32(*value);
+        }
+        for value in [collider.friction, collider.restitution, collider.density] {
+            writer.write_f32(value);
+        }
+        writer.write_bool(collider.sensor);
+        writer.write_u16(collider.semantic);
+        writer.write_u32(collider.groups.memberships);
+        writer.write_u32(collider.groups.filter);
+    }
+    writer.into_bytes()
 }
 
 /// Builds a collider for `shape` and returns the canonical shape to
@@ -3603,6 +4120,149 @@ mod tests {
         }
         assert_eq!(starts, 1, "ball should enter the sensor exactly once");
         assert_eq!(stops, 1, "ball should leave the sensor exactly once");
+    }
+
+    #[test]
+    fn sensor_enter_exit_events() {
+        let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+        let sensor = entity(1);
+        world
+            .insert_body(
+                BodyDesc::new(
+                    sensor,
+                    BodyKind::Fixed,
+                    ColliderShape::cuboid(1.0, 0.5, 1.0),
+                )
+                .at([0.0, 2.0, 0.0])
+                .as_sensor(true),
+            )
+            .unwrap();
+        let ball = entity(2);
+        world
+            .insert_body(
+                BodyDesc::new(ball, BodyKind::Dynamic, ColliderShape::ball(0.25))
+                    .at([0.0, 4.0, 0.0]),
+            )
+            .unwrap();
+        let mut seen: Vec<(u64, EntityId, EntityId, ContactKind)> = Vec::new();
+        for tick in 1..=300u64 {
+            world.step().unwrap();
+            for event in world.contact_events() {
+                seen.push((tick, event.a, event.b, event.kind));
+            }
+        }
+        assert_eq!(seen.len(), 2, "exactly one enter and one exit: {seen:?}");
+        assert_eq!(seen[0], (seen[0].0, sensor, ball, ContactKind::Started));
+        assert_eq!(seen[1].3, ContactKind::Stopped);
+        assert!(seen[0].0 < seen[1].0, "enter must precede exit: {seen:?}");
+        let mut ordered = seen.clone();
+        ordered.sort();
+        assert_eq!(seen, ordered, "events ordered by (tick, a, b)");
+    }
+
+    #[test]
+    fn contact_force_summary_reports_loaded_pair() {
+        fn build() -> (PhysicsWorld, EntityId, EntityId) {
+            let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+            let floor = entity(1);
+            ground(&mut world, floor);
+            let ball = entity(2);
+            world
+                .insert_body(
+                    BodyDesc::new(ball, BodyKind::Dynamic, ColliderShape::ball(0.5))
+                        .at([0.0, 0.6, 0.0]),
+                )
+                .unwrap();
+            (world, floor, ball)
+        }
+        fn hash_of(world: &PhysicsWorld) -> engine_core::WorldHash {
+            let mut hasher = CanonicalHasher::new();
+            world.hash_into(&mut hasher);
+            hasher.finish()
+        }
+        let (mut world, floor, ball) = build();
+        for _ in 0..10 {
+            world.step().unwrap();
+        }
+        assert!(
+            world.contact_force_summary().is_empty(),
+            "no summaries while contact-force events are disabled"
+        );
+        let disabled_hash = hash_of(&world);
+        world.set_contact_force_events(true, 0.0).unwrap();
+        assert_ne!(hash_of(&world), disabled_hash, "opt-in flag is hashed");
+        let (mut other, _, _) = build();
+        for _ in 0..10 {
+            other.step().unwrap();
+        }
+        other.set_contact_force_events(true, 1.0).unwrap();
+        assert_ne!(
+            hash_of(&other),
+            hash_of(&world),
+            "threshold is hashed while enabled"
+        );
+        let mut saw_load = false;
+        for _ in 0..180 {
+            world.step().unwrap();
+            let summaries = world.contact_force_summary();
+            assert!(
+                summaries
+                    .windows(2)
+                    .all(|pair| (pair[0].a, pair[0].b) < (pair[1].a, pair[1].b)),
+                "summaries sorted by (a, b)"
+            );
+            for summary in summaries {
+                assert_eq!((summary.a, summary.b), (floor, ball));
+                if summary.total_magnitude > 0.0 {
+                    saw_load = true;
+                }
+            }
+        }
+        assert!(saw_load, "resting ball must report a positive force");
+    }
+
+    #[test]
+    fn edit_digest_changes_hash_and_survives_snapshot() {
+        fn build() -> (PhysicsWorld, EntityId) {
+            let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+            let floor = entity(1);
+            ground(&mut world, floor);
+            let ball = entity(2);
+            world
+                .insert_body(
+                    BodyDesc::new(ball, BodyKind::Dynamic, ColliderShape::ball(0.5))
+                        .at([0.0, 2.0, 0.0]),
+                )
+                .unwrap();
+            (world, ball)
+        }
+        fn hash_of(world: &PhysicsWorld) -> engine_core::WorldHash {
+            let mut hasher = CanonicalHasher::new();
+            world.hash_into(&mut hasher);
+            hasher.finish()
+        }
+        let (mut edited, ball) = build();
+        let (plain, _) = build();
+        // Setting the velocity the ball already has changes no physics
+        // state, so only the edit digest can move the hash.
+        edited
+            .set_body_edit(ball, None, None, Some([0.0, 0.0, 0.0]), None, None)
+            .unwrap();
+        assert_eq!(edited.edit_count(), 1);
+        assert_ne!(hash_of(&edited), hash_of(&plain), "edit digest hashed");
+        // Invalid edits are refused before anything is recorded.
+        assert!(edited
+            .set_body_edit(ball, Some([f32::NAN, 0.0, 0.0]), None, None, None, None)
+            .is_err());
+        assert!(edited
+            .set_body_edit(entity(999), None, None, Some([0.0; 3]), None, None)
+            .is_err());
+        assert_eq!(edited.edit_count(), 1);
+        let snapshot = edited.snapshot().unwrap();
+        let (mut restored, _) = build();
+        restored.restore(&snapshot).unwrap();
+        assert_eq!(restored.edit_count(), 1);
+        assert_eq!(hash_of(&restored), hash_of(&edited));
     }
 
     #[test]

@@ -411,6 +411,29 @@ impl SimEnv for AnyEnv {
     fn world_hash(&self) -> WorldHash {
         self.dyn_env().world_hash()
     }
+    fn spawn_body(
+        &mut self,
+        desc: &engine_core::SpawnDesc,
+    ) -> Result<engine_core::EntityId, EnvError> {
+        self.dyn_env_mut().spawn_body(desc)
+    }
+    fn despawn_body(&mut self, entity: engine_core::EntityId) -> Result<(), EnvError> {
+        self.dyn_env_mut().despawn_body(entity)
+    }
+    fn set_body(
+        &mut self,
+        entity: engine_core::EntityId,
+        desc: &engine_core::SetDesc,
+    ) -> Result<(), EnvError> {
+        self.dyn_env_mut().set_body(entity, desc)
+    }
+    fn apply_body_impulse(
+        &mut self,
+        entity: engine_core::EntityId,
+        desc: &engine_core::ImpulseDesc,
+    ) -> Result<(), EnvError> {
+        self.dyn_env_mut().apply_body_impulse(entity, desc)
+    }
 }
 
 /// Creators used by vectorized worlds, the protocol and the FFI layer.

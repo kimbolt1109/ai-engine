@@ -182,6 +182,27 @@ impl TraceRecorder {
         self.lines.extend(checkpoints.iter().cloned());
     }
 
+    /// Appends one successful runtime world edit (P4-M3 PR-c) with the
+    /// call's full arguments, so replay re-applies it through the same
+    /// strict parsers the live call used.
+    pub(crate) fn record_edit(
+        &mut self,
+        method: &str,
+        arguments: Value,
+        tick: u64,
+        world_hash: &str,
+        entity: engine_core::EntityId,
+    ) {
+        self.lines.push(json!({
+            "kind": "edit",
+            "method": method,
+            "arguments": arguments,
+            "tick": tick,
+            "world_hash": world_hash,
+            "entity": entity.raw(),
+        }));
+    }
+
     pub(crate) fn export(&self) -> String {
         let mut text = String::new();
         for line in &self.lines {
@@ -460,6 +481,68 @@ pub(crate) fn verify_trace(text: &str, registry: &Registry) -> Value {
                     return fail(Some(tick_before), error, ticks, calls, &hashes);
                 }
                 index = next;
+            }
+            "edit" => {
+                let Some(arguments) = line.get("arguments").and_then(Value::as_object) else {
+                    return fail(
+                        Some(tick_before),
+                        format!("trace line {} has no edit arguments object", index + 1),
+                        ticks,
+                        calls,
+                        &hashes,
+                    );
+                };
+                let method = line
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                calls += 1;
+                let edit_error: Option<String> = match method {
+                    "world/spawn" => crate::server::parse_spawn(arguments)
+                        .and_then(|desc| {
+                            env.spawn_body(&desc).map(|_| ()).map_err(|error| {
+                                crate::server::RpcError::invalid_params(error.to_string())
+                            })
+                        })
+                        .err()
+                        .map(|error| error.message),
+                    "world/despawn" => crate::server::parse_entity(arguments, "entity")
+                        .and_then(|entity| {
+                            env.despawn_body(entity).map_err(|error| {
+                                crate::server::RpcError::invalid_params(error.to_string())
+                            })
+                        })
+                        .err()
+                        .map(|error| error.message),
+                    "world/set" => crate::server::parse_set(arguments)
+                        .and_then(|(entity, desc)| {
+                            env.set_body(entity, &desc).map_err(|error| {
+                                crate::server::RpcError::invalid_params(error.to_string())
+                            })
+                        })
+                        .err()
+                        .map(|error| error.message),
+                    "world/apply_impulse" => crate::server::parse_entity(arguments, "entity")
+                        .and_then(|entity| {
+                            crate::server::parse_impulse_desc(arguments).and_then(|desc| {
+                                env.apply_body_impulse(entity, &desc).map_err(|error| {
+                                    crate::server::RpcError::invalid_params(error.to_string())
+                                })
+                            })
+                        })
+                        .err()
+                        .map(|error| error.message),
+                    other => Some(format!("unknown edit method `{other}`")),
+                };
+                if let Some(error) = edit_error {
+                    return fail(Some(tick_before), error, ticks, calls, &hashes);
+                }
+                if let Err(error) =
+                    compare(line, env.tick(), &env.world_hash().to_hex(), &mut hashes)
+                {
+                    return fail(Some(tick_before), error, ticks, calls, &hashes);
+                }
+                index += 1;
             }
             "checkpoint" => {
                 return fail(

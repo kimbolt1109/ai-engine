@@ -9,8 +9,8 @@
 //! as a string while the hash layout stays at its frozen v3 bytes.
 
 use engine_core::{
-    CanonicalReader, CanonicalWriter, CoreError, DeterministicRng, DynEnv, EnvError, RngState,
-    SimClock, World, WorldHash,
+    CanonicalReader, CanonicalWriter, CoreError, DeterministicRng, DynEnv, EntityId, EnvError,
+    ImpulseDesc, RngState, SetDesc, SimClock, World, WorldHash,
 };
 use engine_physics::{BodyDesc, BodyKind, ColliderShape, PhysicsError, PhysicsWorld};
 
@@ -68,6 +68,102 @@ impl SimCore {
         self.rng.reseed_u64(seed);
         self.done = false;
         Ok(())
+    }
+
+    /// Runtime world edit (P4-M3 PR-c): spawns a body-bearing entity with
+    /// the shared `Obstacle` role. Every field is validated before any
+    /// state changes; on failure the half-spawned entity is rolled back
+    /// and nothing is recorded in the edit digest.
+    pub fn spawn_body(&mut self, desc: &engine_core::SpawnDesc) -> Result<EntityId, EnvError> {
+        let shape = spawn_shape(&desc.shape, &desc.size)?;
+        let kind = spawn_kind(&desc.kind)?;
+        if !desc
+            .at
+            .iter()
+            .chain(desc.linvel.iter())
+            .all(|value| value.is_finite())
+        {
+            return Err(EnvError::Config(
+                "spawn position/velocity must be finite".to_string(),
+            ));
+        }
+        let entity = self.world.spawn();
+        self.world.insert(entity, Role(RoleKind::Obstacle))?;
+        let body_desc = BodyDesc::new(entity, kind, shape)
+            .at(desc.at)
+            .with_linvel(desc.linvel)
+            .as_sensor(desc.sensor)
+            .with_semantic(desc.semantic);
+        if let Err(error) = self.physics.insert_body_edit(body_desc) {
+            self.world.despawn(entity);
+            return Err(physics_error(error));
+        }
+        Ok(entity)
+    }
+
+    /// Runtime world edit: removes an entity and its body. Entities
+    /// without a role (unknown ids) or without a body are refused before
+    /// anything changes.
+    pub fn despawn_body(&mut self, entity: EntityId) -> Result<(), EnvError> {
+        if self.world.get::<Role>(entity).is_none() {
+            return Err(EnvError::BadState(format!(
+                "entity {} is not a known world entity",
+                entity.raw()
+            )));
+        }
+        self.physics
+            .remove_body_edit(entity)
+            .map_err(physics_error)?;
+        if !self.world.despawn(entity) {
+            return Err(EnvError::BadState(format!(
+                "entity {} vanished during despawn",
+                entity.raw()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Runtime world edit: partial pose/velocity/enabled update.
+    pub fn set_body(&mut self, entity: EntityId, desc: &SetDesc) -> Result<(), EnvError> {
+        if desc.is_empty() {
+            return Err(EnvError::Config(
+                "world/set needs at least one of translation, rotation, linvel, angvel, enabled"
+                    .to_string(),
+            ));
+        }
+        if self.world.get::<Role>(entity).is_none() {
+            return Err(EnvError::BadState(format!(
+                "entity {} is not a known world entity",
+                entity.raw()
+            )));
+        }
+        self.physics
+            .set_body_edit(
+                entity,
+                desc.translation,
+                desc.rotation,
+                desc.linvel,
+                desc.angvel,
+                desc.enabled,
+            )
+            .map_err(physics_error)
+    }
+
+    /// Runtime world edit: linear (and optional angular) impulse.
+    pub fn apply_body_impulse(
+        &mut self,
+        entity: EntityId,
+        desc: &ImpulseDesc,
+    ) -> Result<(), EnvError> {
+        if self.world.get::<Role>(entity).is_none() {
+            return Err(EnvError::BadState(format!(
+                "entity {} is not a known world entity",
+                entity.raw()
+            )));
+        }
+        self.physics
+            .apply_impulse_edit(entity, desc.impulse, desc.angular_impulse)
+            .map_err(physics_error)
     }
 
     pub fn compute_hash(&self) -> WorldHash {
@@ -213,6 +309,44 @@ impl SimCore {
 /// Maps a physics failure onto the env error type (shared by both envs).
 pub fn physics_error(error: PhysicsError) -> EnvError {
     EnvError::Physics(error.to_string())
+}
+
+/// Maps a protocol spawn shape/size pair onto a collider shape,
+/// validating the per-shape sizes (finite, positive, bounded) first.
+fn spawn_shape(shape: &str, size: &[f32]) -> Result<ColliderShape, EnvError> {
+    let bad = |message: &str| EnvError::Config(message.to_string());
+    let arity = match shape {
+        "ball" => 1,
+        "cuboid" => 3,
+        "capsule" | "cylinder" => 2,
+        other => return Err(bad(&format!("unknown spawn shape `{other}`"))),
+    };
+    if size.len() != arity {
+        return Err(bad("spawn size has the wrong length for the shape"));
+    }
+    if !size
+        .iter()
+        .all(|value| value.is_finite() && *value > 0.0 && *value <= 1.0e6)
+    {
+        return Err(bad("spawn size values must be finite and in (0, 1e6]"));
+    }
+    let shape = match shape {
+        "ball" => ColliderShape::ball(size[0]),
+        "cuboid" => ColliderShape::cuboid(size[0], size[1], size[2]),
+        "capsule" => ColliderShape::capsule_y(size[0], size[1]),
+        _ => ColliderShape::cylinder(size[0], size[1]),
+    };
+    Ok(shape)
+}
+
+fn spawn_kind(kind: &str) -> Result<BodyKind, EnvError> {
+    match kind {
+        "fixed" => Ok(BodyKind::Fixed),
+        "dynamic" => Ok(BodyKind::Dynamic),
+        "kinematic_position" => Ok(BodyKind::KinematicPosition),
+        "kinematic_velocity" => Ok(BodyKind::KinematicVelocity),
+        other => Err(EnvError::Config(format!("unknown spawn kind `{other}`"))),
+    }
 }
 
 /// Builds the shared room: a floor slab and four walls around a square of
@@ -372,6 +506,29 @@ macro_rules! shared_simenv_getters {
         }
         fn world_hash(&self) -> WorldHash {
             self.compute_hash()
+        }
+        fn spawn_body(
+            &mut self,
+            desc: &engine_core::SpawnDesc,
+        ) -> Result<engine_core::EntityId, EnvError> {
+            self.core.spawn_body(desc)
+        }
+        fn despawn_body(&mut self, entity: engine_core::EntityId) -> Result<(), EnvError> {
+            self.core.despawn_body(entity)
+        }
+        fn set_body(
+            &mut self,
+            entity: engine_core::EntityId,
+            desc: &engine_core::SetDesc,
+        ) -> Result<(), EnvError> {
+            self.core.set_body(entity, desc)
+        }
+        fn apply_body_impulse(
+            &mut self,
+            entity: engine_core::EntityId,
+            desc: &engine_core::ImpulseDesc,
+        ) -> Result<(), EnvError> {
+            self.core.apply_body_impulse(entity, desc)
         }
     };
 }

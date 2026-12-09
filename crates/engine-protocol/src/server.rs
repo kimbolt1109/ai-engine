@@ -410,6 +410,10 @@ impl EngineServer {
             "world/nearest" => self.world_tool(params, world::nearest),
             "world/line_of_sight" => self.world_tool(params, world::line_of_sight),
             "world/hash" => self.world_hash(params),
+            "world/spawn" => self.world_spawn(params),
+            "world/despawn" => self.world_despawn(params),
+            "world/set" => self.world_set(params),
+            "world/apply_impulse" => self.world_apply_impulse(params),
             "snapshot/create" => self.snapshot_create(params),
             "snapshot/restore" => self.snapshot_restore(params),
             "snapshot/fork" => self.snapshot_fork(params),
@@ -512,7 +516,8 @@ impl EngineServer {
                 "snapshot/list", "snapshot/delete", "search/rollout", "snapshot/diff",
                 "world/describe", "world/raycast", "world/overlap", "world/nearest",
                 "world/line_of_sight", "events/poll", "trace/start", "trace/export",
-                "trace/verify", "scene/validate", "scene/schema"
+                "trace/verify", "scene/validate", "scene/schema",
+                "world/spawn", "world/despawn", "world/set", "world/apply_impulse"
             ],
             "mcp": {
                 "supported_versions": tools::SUPPORTED_VERSIONS,
@@ -1194,6 +1199,63 @@ impl EngineServer {
             "tick": slot.env.tick(),
             "world_hash": slot.env.world_hash().to_hex(),
         }))
+    }
+
+    fn world_spawn(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let map = as_object(params)?;
+        let env_id = required_u64(map, "env_id")?;
+        let desc = parse_spawn(map)?;
+        let slot = self.slot_mut(env_id)?;
+        let entity = slot.env.spawn_body(&desc)?;
+        let tick = slot.env.tick();
+        let hash = slot.env.world_hash().to_hex();
+        if let Some(recorder) = slot.trace.as_mut() {
+            recorder.record_edit("world/spawn", params.clone(), tick, &hash, entity);
+        }
+        Ok(json!({"entity": entity.raw()}))
+    }
+
+    fn world_despawn(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let map = as_object(params)?;
+        let env_id = required_u64(map, "env_id")?;
+        let entity = parse_entity(map, "entity")?;
+        let slot = self.slot_mut(env_id)?;
+        slot.env.despawn_body(entity)?;
+        let tick = slot.env.tick();
+        let hash = slot.env.world_hash().to_hex();
+        if let Some(recorder) = slot.trace.as_mut() {
+            recorder.record_edit("world/despawn", params.clone(), tick, &hash, entity);
+        }
+        Ok(json!({"entity": entity.raw()}))
+    }
+
+    fn world_set(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let map = as_object(params)?;
+        let env_id = required_u64(map, "env_id")?;
+        let (entity, desc) = parse_set(map)?;
+        let slot = self.slot_mut(env_id)?;
+        slot.env.set_body(entity, &desc)?;
+        let tick = slot.env.tick();
+        let hash = slot.env.world_hash().to_hex();
+        if let Some(recorder) = slot.trace.as_mut() {
+            recorder.record_edit("world/set", params.clone(), tick, &hash, entity);
+        }
+        Ok(json!({"entity": entity.raw()}))
+    }
+
+    fn world_apply_impulse(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let map = as_object(params)?;
+        let env_id = required_u64(map, "env_id")?;
+        let entity = parse_entity(map, "entity")?;
+        let desc = parse_impulse_desc(map)?;
+        let slot = self.slot_mut(env_id)?;
+        slot.env.apply_body_impulse(entity, &desc)?;
+        let tick = slot.env.tick();
+        let hash = slot.env.world_hash().to_hex();
+        if let Some(recorder) = slot.trace.as_mut() {
+            recorder.record_edit("world/apply_impulse", params.clone(), tick, &hash, entity);
+        }
+        Ok(json!({"entity": entity.raw()}))
     }
 
     fn snapshot_create(&mut self, params: &Value) -> Result<Value, RpcError> {
@@ -1964,6 +2026,138 @@ fn optional_u64_strict(map: &Map<String, Value>, key: &str) -> Result<Option<u64
                 .with_data(json!({"expected": "non-negative integer", "got": value}))
         }),
     }
+}
+
+/// Strict finite-`f32` array parse for the world-edit tools: `null` is
+/// refused (never "absent"), item counts are exact, and every value must
+/// survive the `f64 -> f32` narrowing finite.
+fn strict_f32s(
+    map: &Map<String, Value>,
+    key: &str,
+    exact_len: Option<usize>,
+) -> Result<Option<Vec<f32>>, RpcError> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let array = value.as_array().ok_or_else(|| {
+                RpcError::invalid_params(format!("`{key}` must be an array of numbers"))
+            })?;
+            if let Some(len) = exact_len {
+                if array.len() != len {
+                    return Err(RpcError::invalid_params(format!(
+                        "`{key}` must have exactly {len} numbers, got {}",
+                        array.len()
+                    )));
+                }
+            }
+            let mut out = Vec::with_capacity(array.len());
+            for (index, item) in array.iter().enumerate() {
+                let number = item
+                    .as_f64()
+                    .map(|number| number as f32)
+                    .filter(|number| number.is_finite())
+                    .ok_or_else(|| {
+                        RpcError::invalid_params(format!("`{key}[{index}]` must be a finite f32"))
+                    })?;
+                out.push(number);
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+fn strict_vec3(map: &Map<String, Value>, key: &str) -> Result<Option<[f32; 3]>, RpcError> {
+    Ok(strict_f32s(map, key, Some(3))?.map(|values| [values[0], values[1], values[2]]))
+}
+
+fn strict_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, RpcError> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(value) => Err(
+            RpcError::invalid_params(format!("`{key}` must be a string"))
+                .with_data(json!({"expected": "string", "got": value})),
+        ),
+    }
+}
+
+fn strict_bool(map: &Map<String, Value>, key: &str) -> Result<Option<bool>, RpcError> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(value) => Err(
+            RpcError::invalid_params(format!("`{key}` must be a boolean"))
+                .with_data(json!({"expected": "boolean", "got": value})),
+        ),
+    }
+}
+
+/// An entity id argument: a non-negative integer that is not the
+/// reserved zero handle.
+pub(crate) fn parse_entity(
+    map: &Map<String, Value>,
+    key: &str,
+) -> Result<engine_core::EntityId, RpcError> {
+    let raw = required_u64(map, key)?;
+    engine_core::EntityId::from_raw(raw)
+        .ok_or_else(|| RpcError::invalid_params(format!("`{key}` must be a positive entity id")))
+}
+
+pub(crate) fn parse_spawn(map: &Map<String, Value>) -> Result<engine_core::SpawnDesc, RpcError> {
+    let shape = strict_string(map, "shape")?
+        .ok_or_else(|| RpcError::invalid_params("`shape` must be a string"))?;
+    let size = strict_f32s(map, "size", None)?
+        .ok_or_else(|| RpcError::invalid_params("`size` must be an array of numbers"))?;
+    if size.is_empty() || size.len() > 3 {
+        return Err(RpcError::invalid_params(
+            "`size` must have between 1 and 3 numbers",
+        ));
+    }
+    let semantic = match optional_u64_strict(map, "semantic")? {
+        Some(value) => u16::try_from(value)
+            .map_err(|_| RpcError::invalid_params("`semantic` must be in [0, 65535]"))?,
+        None => 0,
+    };
+    Ok(engine_core::SpawnDesc {
+        shape,
+        size,
+        kind: strict_string(map, "kind")?.unwrap_or_else(|| "dynamic".to_string()),
+        at: strict_vec3(map, "at")?.unwrap_or([0.0; 3]),
+        linvel: strict_vec3(map, "linvel")?.unwrap_or([0.0; 3]),
+        sensor: strict_bool(map, "sensor")?.unwrap_or(false),
+        semantic,
+    })
+}
+
+pub(crate) fn parse_set(
+    map: &Map<String, Value>,
+) -> Result<(engine_core::EntityId, engine_core::SetDesc), RpcError> {
+    let entity = parse_entity(map, "entity")?;
+    let desc = engine_core::SetDesc {
+        translation: strict_vec3(map, "translation")?,
+        rotation: strict_f32s(map, "rotation", Some(4))?
+            .map(|values| [values[0], values[1], values[2], values[3]]),
+        linvel: strict_vec3(map, "linvel")?,
+        angvel: strict_vec3(map, "angvel")?,
+        enabled: strict_bool(map, "enabled")?,
+    };
+    if desc.is_empty() {
+        return Err(RpcError::invalid_params(
+            "world/set needs at least one of translation, rotation, linvel, angvel, enabled",
+        ));
+    }
+    Ok((entity, desc))
+}
+
+pub(crate) fn parse_impulse_desc(
+    map: &Map<String, Value>,
+) -> Result<engine_core::ImpulseDesc, RpcError> {
+    let impulse = strict_vec3(map, "impulse")?
+        .ok_or_else(|| RpcError::invalid_params("`impulse` must be an array of 3 numbers"))?;
+    Ok(engine_core::ImpulseDesc {
+        impulse,
+        angular_impulse: strict_vec3(map, "angular_impulse")?,
+    })
 }
 
 fn number_field(map: &Map<String, Value>, key: &str) -> Result<Option<f64>, RpcError> {
@@ -7224,6 +7418,147 @@ mod p3m3_tests {
             index + 1,
             rejected["error"]
         );
+    }
+
+    #[test]
+    fn edits_are_deterministic() {
+        fn next_rand(state: &mut u64) -> u64 {
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *state >> 33
+        }
+        fn coord(state: &mut u64) -> f32 {
+            ((next_rand(state) % 2000) as f32) / 100.0 - 10.0
+        }
+        let mut server = EngineServer::new();
+        let create_long = |server: &mut EngineServer| {
+            ok(
+                server,
+                "env/create",
+                json!({
+                    "env_type": "physics_arena_3d", "seed": 7,
+                    "config": {"max_episode_ticks": 1200},
+                }),
+            )["env_id"]
+                .as_u64()
+                .unwrap()
+        };
+        let a = create_long(&mut server);
+        let b = create_long(&mut server);
+        for env_id in [a, b] {
+            ok(
+                &mut server,
+                "trace/start",
+                json!({"env_id": env_id, "checkpoint_every": 10}),
+            );
+        }
+        let agent = ok(
+            &mut server,
+            "world/query",
+            json!({"env_id": a, "component": "agent"}),
+        )["entities"][0]["id"]
+            .as_u64()
+            .unwrap();
+        let apply = |server: &mut EngineServer, env_id: u64, method: &str, args: Value| {
+            let mut args = args;
+            args["env_id"] = json!(env_id);
+            ok(server, method, args)
+        };
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        let mut spawned: Vec<u64> = Vec::new();
+        let mut edits = 0u64;
+        for tick in 0..1000u64 {
+            if tick % 20 == 19 {
+                edits += 1;
+                match next_rand(&mut rng) % 5 {
+                    0 => {
+                        let args = json!({
+                            "shape": "ball", "size": [0.3], "kind": "dynamic",
+                            "at": [coord(&mut rng), 3.0, coord(&mut rng)],
+                        });
+                        let ea = apply(&mut server, a, "world/spawn", args.clone())["entity"]
+                            .as_u64()
+                            .unwrap();
+                        let eb = apply(&mut server, b, "world/spawn", args)["entity"]
+                            .as_u64()
+                            .unwrap();
+                        assert_eq!(ea, eb, "spawned ids diverged");
+                        spawned.push(ea);
+                    }
+                    1 => {
+                        let args = match spawned.last() {
+                            Some(entity) => json!({
+                                "entity": entity,
+                                "translation": [coord(&mut rng), 2.5, coord(&mut rng)],
+                            }),
+                            None => json!({"entity": agent, "linvel": [0.0, 0.0, 0.0]}),
+                        };
+                        apply(&mut server, a, "world/set", args.clone());
+                        apply(&mut server, b, "world/set", args);
+                    }
+                    2 => {
+                        let args = json!({
+                            "entity": agent, "impulse": [0.5, 1.0, 0.0],
+                            "angular_impulse": [0.0, 0.25, 0.0],
+                        });
+                        apply(&mut server, a, "world/apply_impulse", args.clone());
+                        apply(&mut server, b, "world/apply_impulse", args);
+                    }
+                    3 => {
+                        let args = match spawned.last() {
+                            Some(entity) => {
+                                json!({"entity": entity, "linvel": [0.0, 0.5, 0.0]})
+                            }
+                            None => json!({"entity": agent, "angvel": [0.0, 0.0, 0.0]}),
+                        };
+                        apply(&mut server, a, "world/set", args.clone());
+                        apply(&mut server, b, "world/set", args);
+                    }
+                    _ => {
+                        let args = match spawned.pop() {
+                            Some(entity) => json!({"entity": entity}),
+                            None => json!({"entity": agent, "enabled": true}),
+                        };
+                        let method = if args.get("enabled").is_some() {
+                            "world/set"
+                        } else {
+                            "world/despawn"
+                        };
+                        apply(&mut server, a, method, args.clone());
+                        apply(&mut server, b, method, args);
+                    }
+                }
+            }
+            let ha = ok(
+                &mut server,
+                "env/step",
+                json!({"env_id": a, "action": [0.0, 0.0, 0.0]}),
+            )["world_hash"]
+                .clone();
+            let hb = ok(
+                &mut server,
+                "env/step",
+                json!({"env_id": b, "action": [0.0, 0.0, 0.0]}),
+            )["world_hash"]
+                .clone();
+            assert_eq!(ha, hb, "edited twins diverged after tick {}", tick + 1);
+        }
+        assert_eq!(edits, 50);
+        let exported = ok(&mut server, "trace/export", json!({"env_id": a}));
+        let trace = exported["trace"].as_str().unwrap();
+        let edit_lines = trace
+            .lines()
+            .filter(|line| line.contains("\"kind\":\"edit\""))
+            .count();
+        assert_eq!(edit_lines, 50, "every edit recorded exactly once");
+        let verified = ok(&mut server, "trace/verify", json!({"trace": trace}));
+        assert_eq!(
+            verified["ok"], true,
+            "edited trace did not verify: {verified}"
+        );
+        assert_eq!(verified["ticks"], 1000);
+        println!("edits_are_deterministic edits=50 ticks=1000 edit_lines={edit_lines}");
     }
 
     #[test]

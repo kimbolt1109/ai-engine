@@ -94,6 +94,7 @@ ARENA_SCENE = json.loads(
 CALL_SHAPES = {
     "env_step": [["action"], ["schedule"]],
     "search_rollout": [["env_id"], ["snapshot_id"]],
+    "world_set": [["translation"], ["rotation"], ["linvel"], ["angvel"], ["enabled"]],
 }
 
 
@@ -337,7 +338,7 @@ BAD_VALUES = (
 )
 SWEEP_ITEMS = 8  # array items broken one by one, per array
 # Tools whose success uses up a handle: each mutation gets a fresh one.
-CONSUMING = {"env_close", "snapshot_delete"}
+CONSUMING = {"env_close", "snapshot_delete", "world_despawn"}
 # Optional scalars where `null` means absent (the structured arguments until,
 # schedule, action, center, gamma, return and keep refuse null).
 NULL_MEANS_ABSENT = {
@@ -711,7 +712,8 @@ class Conformance:
         order = [
             "engine_info", "env_create", "env_list", "env_reset", "env_step", "env_step_batch",
             "world_query", "world_describe", "world_raycast", "world_overlap", "world_nearest",
-            "world_line_of_sight", "world_hash", "snapshot_create", "snapshot_list", "snapshot_restore",
+            "world_line_of_sight", "world_hash", "world_spawn", "world_set",
+            "world_apply_impulse", "world_despawn", "snapshot_create", "snapshot_list", "snapshot_restore",
             "snapshot_fork", "snapshot_diff", "search_rollout", "sensor_capture", "env_metrics",
             "events_poll", "trace_start", "trace_export", "trace_verify", "scene_validate", "scene_schema",
             "snapshot_delete", "env_close",
@@ -1428,6 +1430,57 @@ class Conformance:
             self.report.check(out["ticks_executed"] == 2, "both accept: ticks 2.0 runs 2 ticks", str(out["ticks_executed"]))
         self.accepted("env_step", step(**until({"event": "collision", "entity": float(e1)}, {"tick": 999999.0})), "float until")
         self.accepted("env_step_batch", {"batch": [{"env_id": float(env_id), "action": action, "ticks": 2.0}]}, "float batch")
+        # Runtime world edits (P4-M3 PR-c): strict like the P3-M2/P3-M3
+        # tools, so null is never absent and every schema bound is a
+        # parser bound. A spawned body can be set, impulsed and despawned.
+        spawned = self.accepted("world_spawn", {
+            "env_id": env_id, "shape": "ball", "size": [0.3], "kind": "dynamic",
+            "at": [0.0, 3.0, 0.0], "linvel": [0.0, 0.0, 0.0], "sensor": False, "semantic": 1,
+        }, "all options")
+        if spawned:
+            new_entity = spawned["entity"]
+            self.accepted("world_set", {"env_id": env_id, "entity": new_entity,
+                                        "translation": [0.5, 3.0, 0.0], "linvel": [0.0, 0.0, 0.0],
+                                        "enabled": True}, "set spawned")
+            self.accepted("world_apply_impulse", {"env_id": env_id, "entity": new_entity,
+                                                  "impulse": [0.0, 1.0, 0.0],
+                                                  "angular_impulse": [0.0, 0.0, 0.0]}, "impulse spawned")
+            self.accepted("world_despawn", {"env_id": env_id, "entity": new_entity}, "despawn spawned")
+        for label, name, arguments in (
+            ("spawn without shape", "world_spawn", {"env_id": env_id, "size": [1.0]}),
+            ("spawn shape bogus", "world_spawn", {"env_id": env_id, "shape": "bogus", "size": [1.0]}),
+            ("spawn size empty", "world_spawn", {"env_id": env_id, "shape": "ball", "size": []}),
+            ("spawn size four items", "world_spawn", {"env_id": env_id, "shape": "cuboid", "size": [1, 1, 1, 1]}),
+            ("spawn size zero", "world_spawn", {"env_id": env_id, "shape": "ball", "size": [0]}),
+            ("spawn size above maximum", "world_spawn", {"env_id": env_id, "shape": "ball", "size": [1000001]}),
+            ("spawn size beyond f32", "world_spawn", {"env_id": env_id, "shape": "ball", "size": [1e39]}),
+            ("spawn kind bogus", "world_spawn", {"env_id": env_id, "shape": "ball", "size": [1.0], "kind": "bogus"}),
+            ("spawn semantic above maximum", "world_spawn", {"env_id": env_id, "shape": "ball", "size": [1.0], "semantic": 65536}),
+            ("spawn at null", "world_spawn", {"env_id": env_id, "shape": "ball", "size": [1.0], "at": None}),
+            ("spawn unknown key", "world_spawn", {"env_id": env_id, "shape": "ball", "size": [1.0], "x": 1}),
+            ("spawn negative env_id", "world_spawn", {"env_id": -1, "shape": "ball", "size": [1.0]}),
+            ("despawn entity 0", "world_despawn", {"env_id": env_id, "entity": 0}),
+            ("despawn entity null", "world_despawn", {"env_id": env_id, "entity": None}),
+            ("set entity 0", "world_set", {"env_id": env_id, "entity": 0, "linvel": [0, 0, 0]}),
+            ("set translation of two numbers", "world_set", {"env_id": env_id, "entity": e1, "translation": [0, 1]}),
+            ("set rotation of three numbers", "world_set", {"env_id": env_id, "entity": e1, "rotation": [0, 0, 1]}),
+            ("set enabled a string", "world_set", {"env_id": env_id, "entity": e1, "enabled": "yes"}),
+            ("impulse without impulse", "world_apply_impulse", {"env_id": env_id, "entity": e1}),
+            ("impulse null", "world_apply_impulse", {"env_id": env_id, "entity": e1, "impulse": None}),
+            ("impulse of two numbers", "world_apply_impulse", {"env_id": env_id, "entity": e1, "impulse": [1, 2]}),
+        ):
+            self.drift("both reject", label, name, arguments)
+        for label, name, arguments in (
+            ("spawn size wrong count for shape", "world_spawn", {"env_id": env_id, "shape": "ball", "size": [1.0, 2.0]}),
+            ("spawn at beyond f32", "world_spawn", {"env_id": env_id, "shape": "ball", "size": [1.0], "at": [1e39, 0, 0]}),
+            ("despawn unknown entity", "world_despawn", {"env_id": env_id, "entity": 987654}),
+            ("set with no fields", "world_set", {"env_id": env_id, "entity": e1}),
+            ("set unknown entity", "world_set", {"env_id": env_id, "entity": 987654, "linvel": [0, 0, 0]}),
+            ("set translation beyond f32", "world_set", {"env_id": env_id, "entity": e1, "translation": [1e39, 0, 0]}),
+            ("set zero rotation", "world_set", {"env_id": env_id, "entity": e1, "rotation": [0, 0, 0, 0]}),
+            ("impulse unknown entity", "world_apply_impulse", {"env_id": env_id, "entity": 987654, "impulse": [1, 0, 0]}),
+        ):
+            self.drift("parser only", label, name, arguments)
         # Created above by the "lenient" and "parser only" probes that the server accepted.
         for created in self.call("env_list", {}).get("result", {}).get("structuredContent", {}).get("envs", []):
             if created["env_id"] != env_id:
@@ -1554,6 +1607,20 @@ class Conformance:
                 ("entities", lambda: {"env_id": a["id"], "from": e1, "to": e2}),
                 ("points", lambda: {"env_id": a["id"], "from": [0.0, 2.0, 0.0], "to": [1.0, 2.0, 0.0]}),
             ],
+            "world_spawn": [("all options", lambda: {
+                "env_id": a["id"], "shape": "cuboid", "size": [0.5, 0.5, 0.5], "kind": "dynamic",
+                "at": [0.0, 3.0, 0.0], "linvel": [0.0, 0.0, 0.0], "sensor": False, "semantic": 1,
+            })],
+            "world_despawn": [("entity", lambda: {"env_id": a["id"], "entity": e1})],
+            "world_set": [("all options", lambda: {
+                "env_id": a["id"], "entity": e1, "translation": [0.0, 1.0, 0.0],
+                "rotation": [0.0, 0.0, 0.0, 1.0], "linvel": [0.0, 0.0, 0.0],
+                "angvel": [0.0, 0.0, 0.0], "enabled": True,
+            })],
+            "world_apply_impulse": [("all options", lambda: {
+                "env_id": a["id"], "entity": e1, "impulse": [0.0, 1.0, 0.0],
+                "angular_impulse": [0.0, 0.0, 0.0],
+            })],
             "world_hash": [("env", lambda: {"env_id": a["id"]})],
             "snapshot_create": [("env", lambda: {"env_id": a["id"]})],
             "snapshot_restore": [("own env", lambda: {"snapshot_id": s2, "env_id": a["id"]})],

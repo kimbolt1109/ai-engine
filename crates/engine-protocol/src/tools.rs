@@ -204,11 +204,11 @@ fn handle(text: &str) -> Value {
 }
 
 fn env_id() -> Value {
-    handle("Env handle.")
+    handle("Env id.")
 }
 
 fn snapshot_id() -> Value {
-    handle("Snapshot handle.")
+    handle("Snapshot id.")
 }
 
 /// A non-negative integer: input handles, seeds, indices.
@@ -254,15 +254,12 @@ fn float_format() -> Value {
 }
 
 fn float_format_described() -> Value {
-    described(float_format(), "f32: shortest exact f32 digits, smaller.")
+    described(float_format(), "f32: shorter.")
 }
 
 // ---- stepping grammar -------------------------------------------------------
 
-const ACTION_TEXT: &str =
-    "Length action_spec.dim. physics_arena_3d: [forward, strafe, yaw_torque], \
-each clamped to [-1, 1], scaled by 12 N, 10 N, 3 N*m, applied for one tick only. \
-multi_agent_forage: that triple per agent, scaled by 10 N, 8 N, 3 N*m.";
+const ACTION_TEXT: &str = "Length action_spec.dim; units in engine/info specs.";
 
 fn schedule_schema() -> Value {
     json!({
@@ -327,7 +324,7 @@ fn until_schema() -> Value {
             }}),
             &["any_of"],
         ),
-        "Stop at the first tick where any condition holds.",
+        "Stop when any condition holds.",
     )
 }
 
@@ -337,7 +334,7 @@ fn until_reference() -> Value {
             "type": "object", "required": ["any_of"],
             "properties": {"any_of": {"type": "array", "minItems": 1, "maxItems": 64}},
         }),
-        "Same grammar as env_step until.",
+        "As env_step until.",
     )
 }
 
@@ -354,7 +351,7 @@ fn step_input() -> Value {
             "env_id": uint(),
             "action": described(list_of(num()), ACTION_TEXT),
             "ticks": json!({"type": "integer", "minimum": 1, "maximum": 100000, "default": 1}),
-            "schedule": described(schedule_schema(), "Exclusive with action and ticks."),
+            "schedule": schedule_schema(),
             "until": until_schema(),
             "float_format": float_format_described(),
         }),
@@ -383,7 +380,7 @@ fn batch_input() -> Value {
                     },
                 },
             }),
-            "Distinct env_ids, each with env_step arguments; total ticks capped at 100000.",
+            "env_step args per env.",
         ), "float_format": float_format()}),
         &["batch"],
     )
@@ -396,7 +393,7 @@ fn rollout_input() -> Value {
                 "schedule": schedule_schema(),
                 "actions": described(
                     json!({"type": "array", "minItems": 1, "items": list_of(num())}),
-                    "One action vector per tick.",
+                    "Action per tick.",
                 ),
                 "until": until_reference(),
             }),
@@ -407,30 +404,21 @@ fn rollout_input() -> Value {
     );
     closed(
         json!({
-            "env_id": handle("Root: a live env, left unchanged. Give exactly one root."),
-            "snapshot_id": handle("Root: a stored snapshot."),
+            "env_id": handle("Root env."),
+            "snapshot_id": snapshot_id(),
             "branches": described(
                 json!({"type": "array", "minItems": 1, "maxItems": 4096, "items": branch}),
-                "Action sequences run from the root; results keep this order for any thread count.",
+                "Sequences from root; order kept.",
             ),
-            "gamma": described(
-                json!({"type": "number", "minimum": 0, "maximum": 1, "default": 1}),
-                "Per-tick discount.",
-            ),
-            "return": described(
-                json!({
-                    "type": "array", "maxItems": 10, "uniqueItems": true,
-                    "items": {"enum": [
-                        "reward_sum", "discounted_return", "steps", "tick", "terminated",
-                        "truncated", "stop_reason", "final_hash", "events", "final_obs"
-                    ]},
-                }),
-                "Result fields; default all but events and final_obs.",
-            ),
-            "keep": described(
-                json!({"type": "array", "uniqueItems": true, "items": uint()}),
-                "Branch indices to store as snapshots (see kept).",
-            ),
+            "gamma": json!({"type": "number", "minimum": 0, "maximum": 1, "default": 1}),
+            "return": json!({
+                "type": "array", "maxItems": 10, "uniqueItems": true,
+                "items": {"enum": [
+                    "reward_sum", "discounted_return", "steps", "tick", "terminated",
+                    "truncated", "stop_reason", "final_hash", "events", "final_obs"
+                ]},
+            }),
+            "keep": json!({"type": "array", "uniqueItems": true, "items": uint()}),
         }),
         &["branches"],
     )
@@ -491,14 +479,11 @@ fn create_input() -> Value {
     with(
         closed(
             json!({
-                "env_type": described(
-                    json!({"enum": ["physics_arena_3d", "multi_agent_forage"]}),
-                    "Environment family.",
-                ),
-                "seed": described(uint(), "First-episode seed; default 1."),
+                "env_type": json!({"enum": ["physics_arena_3d", "multi_agent_forage"]}),
+                "seed": uint(),
                 "config": described(
                     json!({"anyOf": [{"$ref": "#/$defs/arena"}, {"$ref": "#/$defs/forage"}]}),
-                    "Metres; omitted keys use defaults. First schema: physics_arena_3d, second: multi_agent_forage; the other's keys are rejected.",
+                    "Metres; defaults if omitted. Wrong-family keys rejected.",
                 ),
                 "scene": object(),
             }),
@@ -526,23 +511,17 @@ fn query_input() -> Value {
                 "env_id": env_id(),
                 "entity_id": uint(),
                 "component": json!({"enum": components}),
-                "semantic": described(
-                    json!({"enum": SEMANTIC_LABELS}),
-                    "Keep entities whose physics body has this semantic label (none: no body).",
-                ),
+                "semantic": json!({"enum": SEMANTIC_LABELS}),
                 "center": json!({"type": "array", "minItems": 3, "maxItems": 3, "items": num()}),
                 "radius": {"type": "number", "minimum": 0},
-                "sort_by_distance_from": described(
-                    spot(),
-                    "Order by distance to an entity or point; ties by id.",
-                ),
+                "sort_by_distance_from": spot(),
                 "limit": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 256},
                 "fields": described(
                     json!({
                         "type": "array", "minItems": 1, "maxItems": 9, "uniqueItems": true,
                         "items": {"enum": fields},
                     }),
-                    "Keys to return; id always.",
+                    "Keys to return.",
                 ),
                 "float_format": float_format_described(),
             }),
@@ -562,7 +541,7 @@ fn capture_input() -> Value {
             "height": {"type": "integer", "minimum": 1, "maximum": 256},
             "fov_degrees": num(),
             "max_distance": num(),
-            "pitch": described(num(), "Radians; positive looks down."),
+            "pitch": described(num(), "Radians; + looks down."),
         }),
         &["env_id"],
     )
@@ -578,7 +557,7 @@ fn build() -> Vec<Tool> {
             "engine/info",
             "Engine info",
             ReadOnly,
-            "Engine version, env types and specs, MCP versions. Call first.",
+            "Version, envs/specs, MCP versions. Call first.",
             no_args(),
             core(json!({
                 "name": text(), "version": text(),
@@ -590,14 +569,17 @@ fn build() -> Vec<Tool> {
             "env/create",
             "Create env",
             Mutating,
-            "Creates/resets a deterministic env (same seed+config replay identically); env_id valid until env_close, max 1024 envs. Give env_type+config, or scene instead.",
+            "Deterministic env; max 1024. env_type+config, or scene.",
             create_input(),
-            core(json!({
-                "env_id": int(), "env_type": text(), "tick": int(),
-                "observation": observation(), "world_hash": text(),
-                "observation_spec": object(),
-                "action_spec": core(json!({"dim": int()})),
-            })),
+            partial(
+                &["env_id"],
+                json!({
+                    "env_id": int(), "env_type": text(), "tick": int(),
+                    "observation": observation(), "world_hash": text(),
+                    "observation_spec": object(),
+                    "action_spec": core(json!({"dim": int()})),
+                }),
+            ),
         ),
         tool(
             "env_close",
@@ -622,10 +604,10 @@ fn build() -> Vec<Tool> {
             "env/reset",
             "Reset env",
             Mutating,
-            "Starts a new episode (derived seed when omitted).",
+            "New episode (derived seed if omitted).",
             closed(
                 json!({
-                    "env_id": uint(), "seed": described(uint(), "Explicit seed."),
+                    "env_id": env_id(), "seed": uint(),
                     "float_format": float_format(),
                 }),
                 &["env_id"],
@@ -640,25 +622,28 @@ fn build() -> Vec<Tool> {
             "env/step",
             "Step env",
             Mutating,
-            "Steps one env: give action (repeated for ticks) or schedule, never both; stops early at episode end or when until holds.",
+            "action xor schedule; stops at until/end.",
             step_input(),
-            core(json!({
-                "env_id": int(), "tick": int(), "ticks_executed": int(),
-                "observation": observation(), "reward": num(),
-                "terminated": flag(), "truncated": flag(),
-                "stop_reason": {"enum": [
-                    "until_event", "until_distance", "until_reward_sum", "until_tick",
-                    "terminated", "truncated", "ticks_exhausted"
-                ]},
-                "world_hash": text(), "events": {"type": "array"},
-            })),
+            partial(
+                &["env_id", "tick"],
+                json!({
+                    "env_id": int(), "tick": int(), "ticks_executed": int(),
+                    "observation": observation(), "reward": num(),
+                    "terminated": flag(), "truncated": flag(),
+                    "stop_reason": {"enum": [
+                        "until_event", "until_distance", "until_reward_sum", "until_tick",
+                        "terminated", "truncated", "ticks_exhausted"
+                    ]},
+                    "world_hash": text(), "events": {"type": "array"},
+                }),
+            ),
         ),
         tool(
             "env_step_batch",
             "env/step_batch",
             "Step envs",
             Mutating,
-            "Steps distinct envs in parallel (validated first, order kept).",
+            "Distinct envs in parallel (validated first).",
             batch_input(),
             core(json!({"results": array()})),
         ),
@@ -667,7 +652,7 @@ fn build() -> Vec<Tool> {
             "search/rollout",
             "Branch search",
             Mutating,
-            "Runs action sequences from one root in parallel; root unchanged, no env created. keep stores snapshots.",
+            "Sequences from one root in parallel.",
             rollout_input(),
             core(json!({"results": array(), "kept": array()})),
         ),
@@ -676,7 +661,7 @@ fn build() -> Vec<Tool> {
             "world/query",
             "Query world",
             ReadOnly,
-            "Entities by role/pose/flags; filter id/role/semantic/sphere, sort by distance, project fields.",
+            "Entities by role/pose; filter/sort/project.",
             query_input(),
             core(json!({"tick": int(), "count": int(), "entities": array()})),
         ),
@@ -685,17 +670,14 @@ fn build() -> Vec<Tool> {
             "world/describe",
             "Describe world",
             ReadOnly,
-            "Planner summary: pose, goal/drop site, k nearest, ahead.",
+            "Summary: pose, goal/drop, nearest, ahead.",
             closed(
                 json!({
                     "env_id": env_id(),
-                    "format": described(
-                        json!({"enum": ["json", "text"]}),
-                        "Bearings: json rad, text deg.",
-                    ),
+                    "format": json!({"enum": ["json", "text"]}),
                     "frame": described(
                         json!({"enum": ["world", "agent"]}),
-                        "agent: offsets [right, up, forward], bearing + is right.",
+                        "agent: [right, up, forward].",
                     ),
                     "agent_index": uint(),
                     "k": {"type": "integer", "minimum": 0, "maximum": 16},
@@ -712,12 +694,12 @@ fn build() -> Vec<Tool> {
             "world/raycast",
             "Raycast",
             ReadOnly,
-            "First solid hit along a ray in metres; exclude skips one entity (the observer). A miss is hit false.",
+            "First hit along a ray; miss = hit false.",
             closed(
                 json!({
                     "env_id": env_id(),
-                    "origin": described(vec3(), "Ray start."),
-                    "direction": described(vec3(), "Non-zero; normalised."),
+                    "origin": vec3(),
+                    "direction": described(vec3(), "Non-zero."),
                     "max_distance": {"type": "number", "exclusiveMinimum": 0, "maximum": 10000},
                     "exclude": {"type": "integer", "minimum": 1},
                 }),
@@ -733,11 +715,11 @@ fn build() -> Vec<Tool> {
             "world/overlap",
             "Overlap query",
             ReadOnly,
-            "Entities overlapping a sphere, or an upright capsule with half_height. Floor and walls count.",
+            "Entities in sphere/capsule. Floor/walls count.",
             closed(
                 json!({
                     "env_id": env_id(),
-                    "center": described(vec3(), "Shape centre."),
+                    "center": vec3(),
                     "radius": {"type": "number", "exclusiveMinimum": 0, "maximum": 10000},
                     "half_height": {"type": "number", "minimum": 0, "maximum": 10000},
                     "exclude": {"type": "integer", "minimum": 1},
@@ -752,11 +734,11 @@ fn build() -> Vec<Tool> {
             "world/nearest",
             "Nearest entities",
             ReadOnly,
-            "k nearest entities to a point/entity, never itself, optional role.",
+            "k nearest to entity/point, optional role.",
             closed(
                 json!({
                     "env_id": env_id(),
-                    "from": described(spot(), "Entity id or [x, y, z]."),
+                    "from": spot(),
                     "component": {"enum": role_labels()},
                     "k": {"type": "integer", "minimum": 1, "maximum": 64},
                 }),
@@ -769,12 +751,12 @@ fn build() -> Vec<Tool> {
             "world/line_of_sight",
             "Line of sight",
             ReadOnly,
-            "Whether a line between entities/points is clear, else first blocker.",
+            "Line clear? Else first blocker.",
             closed(
                 json!({
                     "env_id": env_id(),
-                    "from": described(spot(), "Entity id or [x, y, z]."),
-                    "to": described(spot(), "Entity id or [x, y, z]."),
+                    "from": spot(),
+                    "to": spot(),
                 }),
                 &["env_id", "from", "to"],
             ),
@@ -788,7 +770,7 @@ fn build() -> Vec<Tool> {
             "world/hash",
             "World hash",
             ReadOnly,
-            "Complete-state hash; equal hashes mean identical futures.",
+            "Full-state hash; equal = identical futures.",
             env_only(),
             core(json!({
                 "tick": int(),
@@ -796,11 +778,87 @@ fn build() -> Vec<Tool> {
             })),
         ),
         tool(
+            "world_spawn",
+            "world/spawn",
+            "Spawn body",
+            Mutating,
+            "Spawn hashed/traced body.",
+            closed(
+                json!({
+                    "env_id": env_id(),
+                    "shape": described(
+                        json!({"enum": ["ball", "cuboid", "capsule", "cylinder"]}),
+                        "Shape.",
+                    ),
+                    "size": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000000}},
+                    "kind": {"enum": ["fixed", "dynamic", "kinematic_position", "kinematic_velocity"]},
+                    "at": vec3(),
+                    "linvel": vec3(),
+                    "sensor": flag(),
+                    "semantic": {"type": "integer", "minimum": 0, "maximum": 65535},
+                }),
+                &["env_id", "shape", "size"],
+            ),
+            core(json!({"entity": int()})),
+        ),
+        tool(
+            "world_despawn",
+            "world/despawn",
+            "Despawn body",
+            Mutating,
+            "Remove entity+body; hashed/traced.",
+            closed(
+                json!({
+                    "env_id": env_id(),
+                    "entity": json!({"type": "integer", "minimum": 1}),
+                }),
+                &["env_id", "entity"],
+            ),
+            core(json!({"entity": int()})),
+        ),
+        tool(
+            "world_set",
+            "world/set",
+            "Set body",
+            Mutating,
+            "Update body fields; hashed/traced.",
+            closed(
+                json!({
+                    "env_id": env_id(),
+                    "entity": {"type": "integer", "minimum": 1},
+                    "translation": described(vec3(), "One field required."),
+                    "rotation": {"type": "array", "minItems": 4, "maxItems": 4, "items": num()},
+                    "linvel": vec3(),
+                    "angvel": vec3(),
+                    "enabled": flag(),
+                }),
+                &["env_id", "entity"],
+            ),
+            core(json!({"entity": int()})),
+        ),
+        tool(
+            "world_apply_impulse",
+            "world/apply_impulse",
+            "Apply impulse",
+            Mutating,
+            "Impulse (+angular) now; hashed/traced.",
+            closed(
+                json!({
+                    "env_id": env_id(),
+                    "entity": {"type": "integer", "minimum": 1},
+                    "impulse": vec3(),
+                    "angular_impulse": vec3(),
+                }),
+                &["env_id", "entity", "impulse"],
+            ),
+            core(json!({"entity": int()})),
+        ),
+        tool(
             "snapshot_create",
             "snapshot/create",
             "Create snapshot",
             Mutating,
-            "Stores full env state; valid until snapshot_delete, FIFO past 64/env, or env_close.",
+            "Full state; FIFO past 64/env.",
             env_only(),
             core(json!({"snapshot_id": int(), "tick": int(), "world_hash": text()})),
         ),
@@ -809,9 +867,9 @@ fn build() -> Vec<Tool> {
             "snapshot/restore",
             "Restore snapshot",
             Mutating,
-            "Rewinds the snapshot's env to stored state; snapshot stays valid.",
+            "Rewind env to snapshot; snapshot stays.",
             closed(
-                json!({"snapshot_id": snapshot_id(), "env_id": handle("Optional; must own the snapshot.")}),
+                json!({"snapshot_id": snapshot_id(), "env_id": handle("Optional.")}),
                 &["snapshot_id"],
             ),
             core(json!({"tick": int(), "observation": observation(), "world_hash": text()})),
@@ -821,7 +879,7 @@ fn build() -> Vec<Tool> {
             "snapshot/fork",
             "Fork snapshot",
             Mutating,
-            "Creates a new independent env from a snapshot; new_env_id stays valid until env_close.",
+            "Independent env from snapshot.",
             closed(json!({"snapshot_id": snapshot_id()}), &["snapshot_id"]),
             core(json!({
                 "new_env_id": int(), "tick": int(), "observation": observation(), "world_hash": text(),
@@ -832,7 +890,7 @@ fn build() -> Vec<Tool> {
             "snapshot/list",
             "List snapshots",
             ReadOnly,
-            "Lists snapshots by id, optionally for one env.",
+            "Snapshots by id (optionally one env).",
             closed(json!({"env_id": env_id()}), &[]),
             core(json!({"count": int(), "snapshots": array()})),
         ),
@@ -850,7 +908,7 @@ fn build() -> Vec<Tool> {
             "snapshot/diff",
             "Diff snapshots",
             ReadOnly,
-            "Entity diff of two snapshots: moved/spawned/despawned/velocity-changed.",
+            "Moved/spawned/despawned/velocity-changed.",
             closed(
                 json!({"snapshot_a": handle("Earlier snapshot."), "snapshot_b": handle("Later snapshot.")}),
                 &["snapshot_a", "snapshot_b"],
@@ -866,20 +924,23 @@ fn build() -> Vec<Tool> {
             "sensor/capture",
             "Capture frame",
             ReadOnly,
-            "CPU depth+semantic frame from an agent, excluding it.",
+            "Depth+semantic frame (agent excluded).",
             capture_input(),
-            core(json!({
-                "width": int(), "height": int(),
-                "depth_base64": described(text(), "width*height f32le."),
-                "semantic_base64": described(text(), "width*height u16le."),
-            })),
+            partial(
+                &["width", "height"],
+                json!({
+                    "width": int(), "height": int(),
+                    "depth_base64": described(text(), "f32le."),
+                    "semantic_base64": described(text(), "u16le."),
+                }),
+            ),
         ),
         tool(
             "events_poll",
             "events/poll",
             "Poll events",
             ReadOnly,
-            "Events with seq > after_seq (default 0), oldest first, max 4096 (default 1024). Ring holds last 65536.",
+            "Events after seq (max 4096); ring 65536.",
             closed(
                 json!({
                     "env_id": env_id(),
@@ -901,7 +962,7 @@ fn build() -> Vec<Tool> {
             "trace/start",
             "Start trace",
             Mutating,
-            "Record reset/step calls; hash checkpoint every checkpoint_every ticks (default 100, 0 off). Start at tick 0 to verify.",
+            "Record reset/step from tick 0.",
             closed(
                 json!({
                     "env_id": env_id(),
@@ -919,7 +980,7 @@ fn build() -> Vec<Tool> {
             "trace/export",
             "Export trace",
             ReadOnly,
-            "Export the recording as JSON lines; recording continues.",
+            "Export recording as JSON lines.",
             env_only(),
             core(json!({"env_id": int(), "trace": text(), "lines": int()})),
         ),
@@ -928,9 +989,9 @@ fn build() -> Vec<Tool> {
             "trace/verify",
             "Verify trace",
             ReadOnly,
-            "Replay a trace in a fresh env (none is created here). ok false: divergent_tick is the divergent call's first tick.",
+            "Replay trace fresh; false gives divergent_tick.",
             closed(
-                json!({"trace": described(text(), "JSON lines from trace_export.")}),
+                json!({"trace": described(text(), "Trace JSON lines.")}),
                 &["trace"],
             ),
             partial(
@@ -947,7 +1008,7 @@ fn build() -> Vec<Tool> {
             "scene/validate",
             "Validate scene",
             ReadOnly,
-            "Validates a SceneSpec without building it; errors carry JSON pointers.",
+            "Validate SceneSpec; errors carry pointers.",
             closed(
                 json!({"scene": described(object(), "SceneSpec object.")}),
                 &["scene"],
@@ -962,7 +1023,7 @@ fn build() -> Vec<Tool> {
             "scene/schema",
             "Scene schema",
             ReadOnly,
-            "The checked-in SceneSpec JSON Schema (ai-engine/scene@1).",
+            "SceneSpec JSON Schema (ai-engine/scene@1).",
             no_args(),
             core(json!({"schema": object()})),
         ),
@@ -971,7 +1032,7 @@ fn build() -> Vec<Tool> {
             "env/metrics",
             "Metrics",
             ReadOnly,
-            "Process memory, uptime, limits, snapshot totals, per-env steps.",
+            "Memory, uptime, limits, snapshot/step totals.",
             closed(json!({"env_id": env_id()}), &[]),
             core(json!({
                 "env_count": int(), "snapshot_count": int(), "total_steps": int(),
