@@ -11,6 +11,19 @@ cargo run -p engine-protocol --bin engine-server   # JSON-RPC / MCP on stdio
 cargo run --release -p engine-bench    # real RSS, throughput and latency
 ```
 
+## Use it from an AI agent
+
+Hand an AI agent this repository's link and ask it to use the engine: it finds
+[AGENTS.md](AGENTS.md), installs the MCP server, connects to it and drives it. The short version:
+
+```bash
+cargo install --git https://github.com/kimbolt1109/ai-engine --locked engine-protocol   # installs `engine-server`
+claude mcp add ai-engine -- engine-server     # or any MCP host: command `engine-server`, stdio, no arguments
+```
+
+From a clone, `python scripts/install.py` builds the server, verifies it over MCP (two identical runs must end on
+the same world hash) and prints the exact settings to paste. Needs a Rust toolchain ([rustup.rs](https://rustup.rs)).
+
 ## Why this exists
 
 Unreal-scale memory comes from human-facing tooling: the editor, Slate, UObject

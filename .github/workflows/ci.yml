@@ -64,6 +64,8 @@ jobs:
           python -I scripts/check_mcp_conformance.py target/release/engine-server${{ matrix.exe }}
       - name: Agent scorecard replay gate
         run: python -I scripts/agent_eval.py target/release/engine-server${{ matrix.exe }} --seeds 20
+      - name: Installer (the path an AI agent takes from the repository link)
+        run: python scripts/install.py
       - name: MCP conformance (vision-cpu server)
         run: |
           cargo build -p engine-protocol --features vision-cpu --bin engine-server

@@ -1850,6 +1850,9 @@ pub fn serve<R: BufRead, W: Write>(server: &mut EngineServer, mut reader: R, mut
     let limit = server.limits.max_line_bytes;
     let mut line = Vec::with_capacity(limit.min(8_192));
     let mut oversized = false;
+    // Windows PowerShell writes a UTF-8 byte-order mark before whatever it pipes
+    // into a program; accept it at the very start of the stream, nowhere else.
+    let mut first_line = true;
     loop {
         let available = match reader.fill_buf() {
             Ok(bytes) => bytes,
@@ -1886,7 +1889,12 @@ pub fn serve<R: BufRead, W: Write>(server: &mut EngineServer, mut reader: R, mut
                     .with_data(json!({"limit": limit})),
             ))
         } else {
-            match std::str::from_utf8(&line) {
+            let bytes: &[u8] = if first_line {
+                line.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&line)
+            } else {
+                &line
+            };
+            match std::str::from_utf8(bytes) {
                 Ok(line) => server.handle_line(line),
                 Err(error) => Some(error_response(
                     Value::Null,
@@ -1896,6 +1904,7 @@ pub fn serve<R: BufRead, W: Write>(server: &mut EngineServer, mut reader: R, mut
         };
         line.clear();
         oversized = false;
+        first_line = false;
         if let Some(response) = response {
             if writeln!(writer, "{response}").is_err() || writer.flush().is_err() {
                 return 1;
@@ -3443,6 +3452,36 @@ mod tests {
         assert_eq!(responses[2]["id"], 7);
         assert!(responses[2].get("result").is_some());
         println!("serve responses=3; oversized=-32600; invalid_utf8=-32700; EOF exit=0");
+    }
+
+    #[test]
+    fn a_utf8_byte_order_mark_is_tolerated_on_the_first_line_only() {
+        // Windows PowerShell prepends EF BB BF (and ends lines with CRLF) when
+        // it pipes text to a program, which is how a Windows agent will try
+        // the one-line check from AGENTS.md. A later line with a BOM is still
+        // garbage, and so is a BOM inside the JSON.
+        let request: &[u8] = br#"{"jsonrpc":"2.0","id":3,"method":"engine/info"}"#;
+        let mut input = vec![0xEF, 0xBB, 0xBF];
+        input.extend_from_slice(request);
+        input.extend_from_slice(b"\r\n");
+        input.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        input.extend_from_slice(request);
+        input.push(b'\n');
+        let mut server = EngineServer::new();
+        let mut output = Vec::new();
+        assert_eq!(
+            serve(&mut server, std::io::Cursor::new(input), &mut output),
+            0
+        );
+        let responses: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["id"], 3);
+        assert!(responses[0].get("result").is_some(), "{}", responses[0]);
+        assert_eq!(responses[1]["error"]["code"], -32700, "{}", responses[1]);
     }
 
     #[test]
