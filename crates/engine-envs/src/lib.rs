@@ -18,7 +18,7 @@ pub mod core;
 pub mod describe;
 /// Multi-agent resource collection and drop-off.
 pub mod forage;
-pub(crate) mod util;
+pub mod util;
 
 pub use arena::{ArenaConfig, PhysicsArena};
 pub use config::{ConfigError, EnvConfig};

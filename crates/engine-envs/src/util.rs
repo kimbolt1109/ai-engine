@@ -14,7 +14,7 @@ use engine_snapshot::envelope::WorldSnapshot;
 /// the environment tag as a string (`"physics_arena_3d"`, …) instead of the
 /// u8 tag, so third-party envs register by name; version 3 payloads are
 /// rejected by name and never misread.
-pub(crate) const PAYLOAD_VERSION: u8 = 4;
+pub const PAYLOAD_VERSION: u8 = 4;
 /// Frozen hash-layout version written by `hash_state`. The world hash must
 /// not move when the payload encoding does (P4-M1), so this stays 3 and the
 /// hash keeps the u8 tag bytes below.

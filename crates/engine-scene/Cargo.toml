@@ -9,6 +9,8 @@ description = "SceneSpec v1 and the generic SceneEnv built from it"
 engine-core.workspace = true
 engine-envs.workspace = true
 engine-physics.workspace = true
+engine-snapshot.workspace = true
+libm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

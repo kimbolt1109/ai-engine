@@ -1,0 +1,143 @@
+{
+  "format": "ai-engine/scene@1",
+  "name": "push_box",
+  "dt": 0.016666668,
+  "gravity": [
+    0.0,
+    -9.81,
+    0.0
+  ],
+  "room": {
+    "half_extent": 8.0,
+    "wall_height": 1.2,
+    "wall_thickness": 0.4
+  },
+  "agents": [
+    {
+      "shape": {
+        "kind": "capsule_y",
+        "half_height": 0.5,
+        "radius": 0.35
+      },
+      "spawn": {
+        "kind": "fixed",
+        "position": [
+          0.0,
+          0.9000000357627869,
+          -3.0
+        ]
+      },
+      "controller": {
+        "kind": "yaw_force",
+        "forward_force": 12.0,
+        "strafe_force": 10.0,
+        "yaw_torque": 3.0
+      },
+      "semantic": 4,
+      "friction": 0.6,
+      "damping": [
+        0.5,
+        2.0
+      ],
+      "lock_rotation_xz": true
+    }
+  ],
+  "spawners": [
+    {
+      "name": "box",
+      "role": "resource",
+      "shape": {
+        "kind": "cuboid",
+        "half_extents": [
+          0.5,
+          0.5,
+          0.5
+        ]
+      },
+      "body": {
+        "kind": "dynamic",
+        "friction": 0.8,
+        "damping": [
+          0.1,
+          0.5
+        ],
+        "semantic": 5
+      },
+      "placement": {
+        "kind": "fixed",
+        "position": [
+          0.0,
+          0.55,
+          -1.0
+        ]
+      },
+      "count": 1
+    },
+    {
+      "name": "goal",
+      "role": "goal",
+      "placement": {
+        "kind": "fixed",
+        "position": [
+          0.0,
+          0.0,
+          3.0
+        ]
+      },
+      "marker_radius": 1.0
+    }
+  ],
+  "observations": [
+    {
+      "kind": "ego_pose"
+    },
+    {
+      "kind": "linvel"
+    },
+    {
+      "kind": "yaw_sincos"
+    },
+    {
+      "kind": "relative_vector",
+      "target_role": "resource"
+    },
+    {
+      "kind": "relative_vector",
+      "target_role": "goal"
+    }
+  ],
+  "rewards": [
+    {
+      "kind": "distance_potential",
+      "target_role": "resource",
+      "scale": 2.0
+    },
+    {
+      "kind": "per_tick",
+      "reward": -0.01
+    },
+    {
+      "kind": "contact_penalty",
+      "amount": -0.5
+    },
+    {
+      "kind": "reach_bonus",
+      "amount": 10.0
+    }
+  ],
+  "terminations": [
+    {
+      "kind": "within_distance",
+      "target_role": "goal",
+      "margin": 0.35
+    },
+    {
+      "kind": "tick_limit",
+      "ticks": 600
+    },
+    {
+      "kind": "below_height",
+      "height": -2.0
+    }
+  ]
+}

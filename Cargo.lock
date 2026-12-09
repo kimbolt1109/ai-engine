@@ -254,6 +254,8 @@ dependencies = [
  "engine-core",
  "engine-envs",
  "engine-physics",
+ "engine-snapshot",
+ "libm",
  "serde",
  "serde_json",
 ]

@@ -7,12 +7,20 @@
 //! `build`/`terms` and the `SceneEnv` itself; stage 3 wires it into the
 //! registry and protocol. The term set is closed — see `spec.rs`.
 
+/// Scene construction from a spec (internal).
+pub(crate) mod build;
 /// Canonical spec bytes and hash.
 pub mod canonical;
+/// The generic `SceneEnv`.
+pub mod env;
 /// SceneSpec v1 types.
 pub mod spec;
+/// Closed term implementations (placement, controllers, observations).
+pub(crate) mod terms;
 /// Spec validation with JSON pointers.
 pub mod validate;
+
+pub use env::SceneEnv;
 
 pub use canonical::{canonical_bytes, spec_hash};
 pub use spec::{

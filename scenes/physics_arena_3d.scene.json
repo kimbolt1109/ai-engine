@@ -1,0 +1,232 @@
+{
+  "format": "ai-engine/scene@1",
+  "name": "physics_arena_3d",
+  "dt": 0.016666668,
+  "gravity": [
+    0.0,
+    -9.81,
+    0.0
+  ],
+  "room": {
+    "half_extent": 9.0,
+    "wall_height": 1.2,
+    "wall_thickness": 0.4
+  },
+  "agents": [
+    {
+      "shape": {
+        "kind": "capsule_y",
+        "half_height": 0.5,
+        "radius": 0.35
+      },
+      "spawn": {
+        "kind": "fixed",
+        "position": [
+          0.0,
+          0.9000000357627869,
+          0.0
+        ]
+      },
+      "controller": {
+        "kind": "yaw_force",
+        "forward_force": 12.0,
+        "strafe_force": 10.0,
+        "yaw_torque": 3.0
+      },
+      "semantic": 4,
+      "friction": 0.6,
+      "damping": [
+        0.5,
+        2.0
+      ],
+      "lock_rotation_xz": true
+    }
+  ],
+  "spawners": [
+    {
+      "name": "goal",
+      "role": "goal",
+      "placement": {
+        "kind": "rejection",
+        "min": [
+          -7.0,
+          -7.0
+        ],
+        "max": [
+          7.0,
+          7.0
+        ],
+        "avoid": {
+          "kind": "origin_distance",
+          "min_distance": 4.0
+        },
+        "attempts": 64,
+        "fallback": {
+          "kind": "point",
+          "position": [
+            4.5,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "marker_radius": 1.2
+    },
+    {
+      "name": "static_obstacles",
+      "role": "obstacle",
+      "shape": {
+        "kind": "cuboid",
+        "half_extents": [
+          0.7,
+          0.8,
+          0.7
+        ]
+      },
+      "body": {
+        "kind": "fixed",
+        "friction": 0.7,
+        "semantic": 2
+      },
+      "placement": {
+        "kind": "rejection",
+        "min": [
+          -8.0,
+          -8.0
+        ],
+        "max": [
+          8.0,
+          8.0
+        ],
+        "avoid": {
+          "kind": "occupied",
+          "clearance_sq": 9.0
+        },
+        "attempts": 64,
+        "fallback": {
+          "kind": "spiral",
+          "angle_per_index": 2.3999632,
+          "angle_offset": 0.0,
+          "radius": {
+            "kind": "half_minus",
+            "amount": 1.5
+          }
+        }
+      },
+      "count": 8,
+      "size_random": {
+        "kind": "cuboid_half_extents",
+        "min": [
+          0.4,
+          0.4,
+          0.4
+        ],
+        "max": [
+          1.0,
+          1.2,
+          1.0
+        ]
+      }
+    },
+    {
+      "name": "dynamic_obstacles",
+      "role": "obstacle",
+      "shape": {
+        "kind": "ball",
+        "radius": 0.45
+      },
+      "body": {
+        "kind": "dynamic",
+        "friction": 0.5,
+        "damping": [
+          0.2,
+          0.5
+        ],
+        "semantic": 3
+      },
+      "placement": {
+        "kind": "rejection",
+        "min": [
+          -8.0,
+          -8.0
+        ],
+        "max": [
+          8.0,
+          8.0
+        ],
+        "avoid": {
+          "kind": "occupied",
+          "clearance_sq": 9.0
+        },
+        "attempts": 64,
+        "fallback": {
+          "kind": "spiral",
+          "angle_per_index": 1.7,
+          "angle_offset": 0.4,
+          "radius": {
+            "kind": "half_scale",
+            "scale": 0.6
+          }
+        }
+      },
+      "count": 4,
+      "size_random": {
+        "kind": "ball_radius",
+        "radius_min": 0.3,
+        "radius_max": 0.6,
+        "height_min": 0.8,
+        "height_max": 2.5
+      }
+    }
+  ],
+  "observations": [
+    {
+      "kind": "lidar_rings",
+      "rays": 16,
+      "max_distance": 20.0,
+      "ring_elevation_step": 0.35,
+      "origin_height_offset": 0.25
+    },
+    {
+      "kind": "ego_pose"
+    },
+    {
+      "kind": "relative_vector",
+      "target_role": "goal"
+    }
+  ],
+  "rewards": [
+    {
+      "kind": "distance_potential",
+      "target_role": "goal",
+      "scale": 5.0
+    },
+    {
+      "kind": "per_tick",
+      "reward": -0.01
+    },
+    {
+      "kind": "contact_penalty",
+      "amount": -0.5
+    },
+    {
+      "kind": "reach_bonus",
+      "amount": 10.0
+    }
+  ],
+  "terminations": [
+    {
+      "kind": "within_distance",
+      "target_role": "goal",
+      "margin": 0.35
+    },
+    {
+      "kind": "tick_limit",
+      "ticks": 900
+    },
+    {
+      "kind": "below_height",
+      "height": -2.0
+    }
+  ]
+}

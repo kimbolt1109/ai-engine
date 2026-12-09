@@ -369,8 +369,8 @@ pub fn validate(spec: &SceneSpec) -> Result<(), SpecError> {
             return Err(err(format!("{base}/name"), "duplicate spawner name"));
         }
         seen_names.push(&spawner.name);
-        if spawner.count == 0 {
-            return Err(err(format!("{base}/count"), "count must be at least 1"));
+        if spawner.count == 0 || spawner.count > 4096 {
+            return Err(err(format!("{base}/count"), "count must be in [1, 4096]"));
         }
         validate_spawner_shape_body(spawner, &base)?;
         validate_placement(&spawner.placement, &format!("{base}/placement"))?;
