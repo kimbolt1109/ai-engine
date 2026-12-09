@@ -134,6 +134,30 @@ pub enum SimEvent {
         entity: EntityId,
         other: EntityId,
     },
+    /// A solid contact that ended this tick (was `Collision` when it started).
+    ContactStopped {
+        entity: EntityId,
+        other: EntityId,
+    },
+    /// A body entered a sensor collider this tick.
+    SensorEnter {
+        entity: EntityId,
+        other: EntityId,
+    },
+    /// A body left a sensor collider this tick.
+    SensorExit {
+        entity: EntityId,
+        other: EntityId,
+    },
+    /// An environment-defined event. `entity` is the primary entity,
+    /// `other` the secondary one when there is one, and `values` are
+    /// event-specific payload numbers in the emitting env's own order.
+    Custom {
+        name: String,
+        entity: EntityId,
+        other: Option<EntityId>,
+        values: Vec<f32>,
+    },
     ResourceCollected {
         agent: EntityId,
         resource: EntityId,

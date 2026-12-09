@@ -27,6 +27,7 @@ use serde_json::{json, Map, Value};
 
 use crate::search;
 use crate::tools::{self, Tool};
+use crate::trace::{EventRing, TraceRecorder};
 use crate::world::{self, FloatFormat};
 
 /// JSON-RPC / server error.
@@ -142,9 +143,16 @@ struct EnvSlot {
     env: AnyEnv,
     store: SnapshotStore,
     base_seed: u64,
+    /// Seed of the current episode (create seed, then each reset's seed):
+    /// the seed a trace header must record to replay from tick 0.
+    episode_seed: u64,
     resets: u64,
     steps: u64,
     micros: u128,
+    env_type: String,
+    config: Value,
+    ring: EventRing,
+    trace: Option<TraceRecorder>,
     #[cfg(test)]
     panic_after_advance: bool,
 }
@@ -366,6 +374,10 @@ impl EngineServer {
             "snapshot/diff" => self.snapshot_diff(params),
             "sensor/capture" => self.sensor_capture(params),
             "env/metrics" => self.env_metrics(params),
+            "events/poll" => self.events_poll(params),
+            "trace/start" => self.trace_start(params),
+            "trace/export" => self.trace_export(params),
+            "trace/verify" => self.trace_verify(params),
             #[cfg(test)]
             "test/panic" => {
                 let env_id = required_u64(as_object(params)?, "env_id")?;
@@ -467,7 +479,8 @@ impl EngineServer {
                 "snapshot/fork", "sensor/capture", "env/metrics", "env/close", "env/list",
                 "snapshot/list", "snapshot/delete", "search/rollout", "snapshot/diff",
                 "world/describe", "world/raycast", "world/overlap", "world/nearest",
-                "world/line_of_sight"
+                "world/line_of_sight", "events/poll", "trace/start", "trace/export",
+                "trace/verify"
             ],
             "mcp": {
                 "supported_versions": tools::SUPPORTED_VERSIONS,
@@ -513,15 +526,24 @@ impl EngineServer {
             "observation": env.observation(),
             "world_hash": env.world_hash().to_hex(),
         });
+        let mut ring = EventRing::new();
+        for event in env.events() {
+            ring.push(env.tick(), event.clone());
+        }
         self.envs.insert(
             env_id,
             EnvSlot {
                 env,
                 store: SnapshotStore::new(64),
                 base_seed: seed,
+                episode_seed: seed,
                 resets: 1,
                 steps: 0,
                 micros: 0,
+                env_type: kind.label().to_string(),
+                config: if config.is_null() { json!({}) } else { config },
+                ring,
+                trace: None,
                 #[cfg(test)]
                 panic_after_advance: false,
             },
@@ -586,7 +608,21 @@ impl EngineServer {
                 seed
             }
         };
+        let tick_before = slot.env.tick();
         let outcome = slot.env.reset(seed)?;
+        slot.episode_seed = seed;
+        let emitted = slot.env.events().to_vec();
+        for event in emitted {
+            slot.ring.push(outcome.tick, event);
+        }
+        if let Some(recorder) = slot.trace.as_mut() {
+            recorder.record_reset(
+                seed,
+                tick_before,
+                outcome.tick,
+                &outcome.world_hash.to_hex(),
+            );
+        }
         Ok(format.apply(json!({
             "env_id": env_id,
             "seed": seed,
@@ -1232,15 +1268,24 @@ impl EngineServer {
             "action_spec": env.action_spec(),
             "world_hash": env.world_hash().to_hex(),
         });
+        let (env_type, config) = {
+            let source = self.slot(reference.env_id)?;
+            (source.env_type.clone(), source.config.clone())
+        };
         self.envs.insert(
             env_id,
             EnvSlot {
                 env,
                 store: SnapshotStore::new(64),
                 base_seed: 0,
+                episode_seed: 0,
                 resets: 0,
                 steps: 0,
                 micros: 0,
+                env_type,
+                config,
+                ring: EventRing::new(),
+                trace: None,
                 #[cfg(test)]
                 panic_after_advance: false,
             },
@@ -1366,6 +1411,86 @@ impl EngineServer {
         }))
     }
 
+    fn events_poll(&self, params: &Value) -> Result<Value, RpcError> {
+        let map = as_object(params)?;
+        let env_id = required_u64(map, "env_id")?;
+        let after_seq = optional_u64_strict(map, "after_seq")?.unwrap_or(0);
+        let max = optional_u64_strict(map, "max")?.unwrap_or(1024);
+        if !(1..=4096).contains(&max) {
+            return Err(RpcError::invalid_params("`max` must be between 1 and 4096")
+                .with_data(json!({"expected": "1..=4096", "got": max})));
+        }
+        let slot = self.slot(env_id)?;
+        let (events, dropped_before_seq, last_seq) = slot.ring.poll(after_seq, max as usize);
+        Ok(json!({
+            "env_id": env_id,
+            "events": events,
+            "dropped_before_seq": dropped_before_seq,
+            "last_seq": last_seq,
+        }))
+    }
+
+    fn trace_start(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let map = as_object(params)?;
+        let env_id = required_u64(map, "env_id")?;
+        let checkpoint_every = optional_u64_strict(map, "checkpoint_every")?.unwrap_or(100);
+        if checkpoint_every > 1_000_000 {
+            return Err(
+                RpcError::invalid_params("`checkpoint_every` must be at most 1000000")
+                    .with_data(json!({"expected": "<= 1000000", "got": checkpoint_every})),
+            );
+        }
+        let slot = self.slot_mut(env_id)?;
+        let tick = slot.env.tick();
+        let world_hash = slot.env.world_hash().to_hex();
+        let env_type = slot.env_type.clone();
+        let config = slot.config.clone();
+        // Starting again replaces the previous recorder.
+        slot.trace = Some(TraceRecorder::new(
+            &env_type,
+            config,
+            slot.episode_seed,
+            tick,
+            &world_hash,
+            checkpoint_every,
+        ));
+        Ok(json!({
+            "env_id": env_id,
+            "tick": tick,
+            "world_hash": world_hash,
+            "checkpoint_every": checkpoint_every,
+        }))
+    }
+
+    fn trace_export(&self, params: &Value) -> Result<Value, RpcError> {
+        let map = as_object(params)?;
+        let env_id = required_u64(map, "env_id")?;
+        let slot = self.slot(env_id)?;
+        let recorder = slot.trace.as_ref().ok_or_else(|| {
+            RpcError::invalid_params(format!(
+                "no active trace for env {env_id}; call trace/start first"
+            ))
+            .with_data(json!({"expected": "trace/start first", "got": Value::Null}))
+        })?;
+        Ok(json!({
+            "env_id": env_id,
+            "trace": recorder.export(),
+            "lines": recorder.lines(),
+        }))
+    }
+
+    fn trace_verify(&self, params: &Value) -> Result<Value, RpcError> {
+        let map = as_object(params)?;
+        let text = map
+            .get("trace")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RpcError::invalid_params("`trace` must be a string")
+                    .with_data(json!({"expected": "string", "got": map.get("trace").cloned().unwrap_or(Value::Null)}))
+            })?;
+        Ok(crate::trace::verify_trace(text))
+    }
+
     fn slot(&self, env_id: u64) -> Result<&EnvSlot, RpcError> {
         let slot = self
             .envs
@@ -1401,6 +1526,8 @@ fn execute_step(
     let mut executed = 0u64;
     let mut outcome = None;
     let mut stop_reason = StopReason::TicksExhausted;
+    let tick_before = slot.env.tick();
+    let mut checkpoints: Vec<Value> = Vec::new();
     let mut segment_results = Vec::with_capacity(segments.len());
     'segments: for segment in segments {
         let mut segment_reward = 0.0f32;
@@ -1419,10 +1546,14 @@ fn execute_step(
                     *sum += *reward;
                 }
             }
-            for event in slot.env.events() {
+            // The ring keeps every event even when the response cap drops
+            // it; `events_truncated` still reports the response omission.
+            let emitted = slot.env.events().to_vec();
+            for event in &emitted {
+                slot.ring.push(step.tick, event.clone());
                 if events.len() >= max_events {
                     events_truncated = true;
-                    break;
+                    continue;
                 }
                 let mut event = serde_json::to_value(event)
                     .map_err(|error| RpcError::internal(error.to_string()))?;
@@ -1430,6 +1561,17 @@ fn execute_step(
                     map.insert("tick".to_string(), json!(step.tick));
                 }
                 events.push(event);
+            }
+            let checkpoint_every = slot
+                .trace
+                .as_ref()
+                .map_or(0, TraceRecorder::checkpoint_every);
+            if checkpoint_every > 0 && step.tick % checkpoint_every == 0 {
+                checkpoints.push(json!({
+                    "kind": "checkpoint",
+                    "tick": step.tick,
+                    "world_hash": slot.env.world_hash().to_hex(),
+                }));
             }
             executed += 1;
             segment_ticks += 1;
@@ -1466,6 +1608,20 @@ fn execute_step(
     }
     let outcome = outcome.ok_or_else(|| RpcError::internal("step produced no outcome"))?;
     let hash = slot.env.world_hash();
+    if let Some(recorder) = slot.trace.as_mut() {
+        let executed_segments: Vec<u64> = segment_results
+            .iter()
+            .map(|result| result["ticks_executed"].as_u64().unwrap_or(0))
+            .collect();
+        recorder.record_step(
+            tick_before,
+            outcome.tick,
+            &hash.to_hex(),
+            segments,
+            &executed_segments,
+            &checkpoints,
+        );
+    }
     let elapsed = started.elapsed().as_micros();
     slot.steps = slot.steps.saturating_add(executed);
     slot.micros += elapsed;
@@ -1665,6 +1821,19 @@ fn optional_u64(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, RpcE
         None | Some(Value::Null) => Ok(None),
         Some(value) => json_u64(value).map(Some).ok_or_else(|| {
             RpcError::invalid_params(format!("`{key}` must be a non-negative integer"))
+        }),
+    }
+}
+
+/// Like [`optional_u64`], but `null` is refused instead of meaning absent:
+/// the P3-M3 tools state their bounds in their schemas and the parsers match
+/// them exactly, so they add no `SWEEP_LENIENT` entries.
+fn optional_u64_strict(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, RpcError> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(value) => json_u64(value).map(Some).ok_or_else(|| {
+            RpcError::invalid_params(format!("`{key}` must be a non-negative integer"))
+                .with_data(json!({"expected": "non-negative integer", "got": value}))
         }),
     }
 }
@@ -3050,6 +3219,8 @@ mod tests {
             "world/overlap",
             "world/nearest",
             "world/line_of_sight",
+            "events/poll",
+            "trace/verify",
         ];
         let geometry_values = [
             json!(0),
@@ -4734,10 +4905,9 @@ mod p2m4_tests {
     #[test]
     fn tools_list_stays_within_budget() {
         /// The cap of I11: the whole `tools/list` response, both eras, both builds.
+        /// P3-M3 spent the 3 KiB P2-M2 reserved for its tools: the reservation
+        /// assertion is gone, this cap assertion is unchanged.
         const LIMIT: usize = 24 * 1024;
-        /// Bytes P3-M2 leaves for the trace and event tools of P3-M3. P3-M3 spends
-        /// this reservation and then lowers or removes this constant.
-        const RESERVED_FOR_P3_M3: usize = 3 * 1024;
         let handshake = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
         let stateless = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/list",
@@ -4762,11 +4932,6 @@ mod p2m4_tests {
             assert!(
                 line.len() <= LIMIT,
                 "{era} tools/list is {} bytes, limit {LIMIT}",
-                line.len()
-            );
-            assert!(
-                line.len() + RESERVED_FOR_P3_M3 <= LIMIT,
-                "{era} tools/list is {} bytes: under {RESERVED_FOR_P3_M3} bytes of the {LIMIT} cap are left for P3-M3",
                 line.len()
             );
         }
@@ -4796,6 +4961,9 @@ mod p2m4_tests {
             "snapshot_diff",
             "sensor_capture",
             "env_metrics",
+            "events_poll",
+            "trace_export",
+            "trace_verify",
         ];
         let mut names = Vec::new();
         for tool in tools::catalogue() {
@@ -6797,5 +6965,187 @@ mod p3m2_tests {
             .unwrap()
             .starts_with("multi_agent_forage tick 0"));
         assert!(text.get("description").is_none());
+    }
+}
+
+#[cfg(test)]
+mod p3m3_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    fn rpc(server: &mut EngineServer, method: &str, params: Value) -> Value {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let line = server.handle_line(&request.to_string()).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn ok(server: &mut EngineServer, method: &str, params: Value) -> Value {
+        let response = rpc(server, method, params);
+        assert!(
+            response.get("error").is_none(),
+            "{method} failed: {response}"
+        );
+        response["result"].clone()
+    }
+
+    fn create_arena(server: &mut EngineServer, seed: u64) -> u64 {
+        ok(
+            server,
+            "env/create",
+            json!({"env_type": "physics_arena_3d", "seed": seed}),
+        )["env_id"]
+            .as_u64()
+            .unwrap()
+    }
+
+    #[test]
+    fn trace_verify_round_trip() {
+        let mut server = EngineServer::new();
+        let env_id = create_arena(&mut server, 5);
+        let started = ok(
+            &mut server,
+            "trace/start",
+            json!({"env_id": env_id, "checkpoint_every": 25}),
+        );
+        assert_eq!(started["tick"], 0);
+        let mut total_ticks = 0u64;
+        for episode in 0..100u64 {
+            ok(
+                &mut server,
+                "env/reset",
+                json!({"env_id": env_id, "seed": 1000 + episode}),
+            );
+            let stepped = ok(
+                &mut server,
+                "env/step",
+                json!({
+                    "env_id": env_id,
+                    "schedule": [
+                        {"action": [0.2, 0.05, 0.1], "ticks": 60},
+                        {"action": [-0.1, 0.0, -0.05], "ticks": 40},
+                    ],
+                }),
+            );
+            assert_eq!(
+                stepped["ticks_executed"], 100,
+                "episode {episode} stopped early"
+            );
+            total_ticks += stepped["ticks_executed"].as_u64().unwrap();
+        }
+        assert_eq!(total_ticks, 10_000);
+        let exported = ok(&mut server, "trace/export", json!({"env_id": env_id}));
+        let trace = exported["trace"].as_str().unwrap().to_string();
+        let lines: Vec<Value> = trace
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let checkpoints = lines
+            .iter()
+            .filter(|line| line["kind"] == "checkpoint")
+            .count();
+        assert_eq!(lines[0]["kind"], "header");
+        assert_eq!(lines[0]["rapier_version"], "0.36.1");
+        assert!(checkpoints >= 400, "only {checkpoints} checkpoints");
+        let envs_before = ok(&mut server, "env/list", json!({}))["count"].clone();
+        let verified = ok(&mut server, "trace/verify", json!({"trace": trace}));
+        assert_eq!(verified["ok"], true, "verify failed: {verified}");
+        assert_eq!(verified["ticks"], 10_000);
+        assert_eq!(verified["calls"], 200);
+        assert_eq!(verified["hashes"].as_array().unwrap().len(), 201);
+        assert_eq!(ok(&mut server, "env/list", json!({}))["count"], envs_before);
+        println!(
+            "trace_verify_round_trip ticks=10000 resets=100 schedules=100 checkpoints={checkpoints} lines={} trace_bytes={}",
+            lines.len(),
+            trace.len()
+        );
+
+        // One action changed by 1 ULP: divergence at that call's first tick.
+        let mut mutated = lines.clone();
+        let index = mutated
+            .iter()
+            .position(|line| line["kind"] == "step")
+            .unwrap();
+        let tick_before = mutated[index]["tick_before"].as_u64().unwrap();
+        let original = mutated[index]["segments"][0]["action"][0].as_f64().unwrap();
+        let bumped = f32::from_bits((original as f32).to_bits() + 1);
+        mutated[index]["segments"][0]["action"][0] = json!(f64::from(bumped));
+        let mutated_trace = mutated
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rejected = ok(&mut server, "trace/verify", json!({"trace": mutated_trace}));
+        assert_eq!(
+            rejected["ok"], false,
+            "1-ULP change verified clean: {rejected}"
+        );
+        assert_eq!(
+            rejected["divergent_tick"],
+            json!(tick_before),
+            "divergence not at the mutated call's first tick: {rejected}"
+        );
+        println!(
+            "trace_verify_round_trip mutated_line={} divergent_tick={tick_before} error={}",
+            index + 1,
+            rejected["error"]
+        );
+    }
+
+    #[test]
+    fn event_poll_matches_accumulated_events() {
+        let mut server = EngineServer::new();
+        // Seed 11 forward: 3 Collision and 1 ContactStopped over 300 ticks.
+        let env_id = create_arena(&mut server, 11);
+        let mut accumulated: Vec<Value> = Vec::new();
+        for _ in 0..300 {
+            let stepped = ok(
+                &mut server,
+                "env/step",
+                json!({"env_id": env_id, "action": [1.0, 0.0, 0.0]}),
+            );
+            for event in stepped["events"].as_array().unwrap() {
+                accumulated.push(event.clone());
+            }
+            if stepped["terminated"].as_bool().unwrap() || stepped["truncated"].as_bool().unwrap() {
+                break;
+            }
+        }
+        assert!(!accumulated.is_empty(), "300 forward ticks emitted nothing");
+
+        let mut polled: Vec<Value> = Vec::new();
+        let mut seqs: Vec<u64> = Vec::new();
+        let mut after_seq = 0u64;
+        loop {
+            let page = ok(
+                &mut server,
+                "events/poll",
+                json!({"env_id": env_id, "after_seq": after_seq, "max": 3}),
+            );
+            assert_eq!(page["dropped_before_seq"], 1);
+            let events = page["events"].as_array().unwrap().clone();
+            if events.is_empty() {
+                assert_eq!(page["last_seq"], seqs.last().copied().unwrap_or(0));
+                break;
+            }
+            for mut event in events {
+                let seq = event.as_object_mut().unwrap().remove("seq").unwrap();
+                seqs.push(seq.as_u64().unwrap());
+                polled.push(Value::Object(event.as_object().unwrap().clone()));
+            }
+            after_seq = *seqs.last().unwrap();
+        }
+        assert_eq!(polled, accumulated);
+        assert!(
+            seqs.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "seq not strictly increasing by 1: {seqs:?}"
+        );
+        println!(
+            "event_poll_matches_accumulated_events events={} seqs={}..={}",
+            polled.len(),
+            seqs.first().unwrap_or(&0),
+            seqs.last().unwrap_or(&0)
+        );
     }
 }

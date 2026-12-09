@@ -266,6 +266,40 @@ fn event_bytes(out: &mut Vec<u8>, event: &SimEvent) {
             out.extend([u8::from(*terminated), u8::from(*truncated)]);
             u64_bytes(out, *tick);
         }
+        SimEvent::ContactStopped { entity, other } => {
+            out.push(5);
+            u64_bytes(out, entity.raw());
+            u64_bytes(out, other.raw());
+        }
+        SimEvent::SensorEnter { entity, other } => {
+            out.push(6);
+            u64_bytes(out, entity.raw());
+            u64_bytes(out, other.raw());
+        }
+        SimEvent::SensorExit { entity, other } => {
+            out.push(7);
+            u64_bytes(out, entity.raw());
+            u64_bytes(out, other.raw());
+        }
+        SimEvent::Custom {
+            name,
+            entity,
+            other,
+            values,
+        } => {
+            out.push(8);
+            u64_bytes(out, name.len() as u64);
+            out.extend(name.as_bytes());
+            u64_bytes(out, entity.raw());
+            out.push(u8::from(other.is_some()));
+            if let Some(other) = other {
+                u64_bytes(out, other.raw());
+            }
+            u64_bytes(out, values.len() as u64);
+            for value in values {
+                f32_bytes(out, *value);
+            }
+        }
     }
 }
 

@@ -278,12 +278,23 @@ pub struct RayHit {
     pub normal: [f32; 3],
 }
 
-/// A contact that started during the last step, sorted by entity pair.
+/// Whether a contact started or stopped during the last step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContactKind {
+    Started,
+    Stopped,
+}
+
+/// A contact that started or stopped during the last step, sorted by entity
+/// pair (`a < b`) and then by kind. `sensor` is true when either collider is
+/// a sensor; environments map started sensors to `SensorEnter` and stopped
+/// sensors to `SensorExit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ContactEvent {
     pub a: EntityId,
     pub b: EntityId,
     pub sensor: bool,
+    pub kind: ContactKind,
 }
 
 /// Public view of one body's kind and collider.
@@ -628,7 +639,7 @@ impl PhysicsWorld {
         Ok(())
     }
 
-    /// Advances exactly one fixed tick and records started contacts.
+    /// Advances exactly one fixed tick and records started and stopped contacts.
     pub fn step(&mut self) -> Result<(), PhysicsError> {
         let collector = CollisionCollector::default();
         self.inner.step_with_events(&(), &collector);
@@ -641,7 +652,7 @@ impl PhysicsWorld {
             }
         }
         let mut events = Vec::new();
-        for (first, second) in collector.take_started() {
+        for (first, second, kind) in collector.take_events() {
             let Some(a) = self.entity_for_collider(first) else {
                 continue;
             };
@@ -662,7 +673,7 @@ impl PhysicsWorld {
                     .map(|record| record.sensor)
                     .unwrap_or(false);
             let (a, b) = if a < b { (a, b) } else { (b, a) };
-            events.push(ContactEvent { a, b, sensor });
+            events.push(ContactEvent { a, b, sensor, kind });
         }
         events.sort_unstable();
         events.dedup();
@@ -671,7 +682,8 @@ impl PhysicsWorld {
         Ok(())
     }
 
-    /// Contacts that started during the last step, sorted by `(a, b)`.
+    /// Contacts that started or stopped during the last step, sorted by
+    /// `(a, b, kind)`.
     pub fn contact_events(&self) -> &[ContactEvent] {
         &self.events
     }
@@ -1558,7 +1570,7 @@ struct CollisionCollector {
 }
 
 impl CollisionCollector {
-    fn take_started(&self) -> Vec<(ColliderHandle, ColliderHandle)> {
+    fn take_events(&self) -> Vec<(ColliderHandle, ColliderHandle, ContactKind)> {
         let mut guard = match self.events.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -1566,9 +1578,9 @@ impl CollisionCollector {
         let events = std::mem::take(&mut *guard);
         events
             .into_iter()
-            .filter_map(|event| match event {
-                CollisionEvent::Started(first, second, _) => Some((first, second)),
-                CollisionEvent::Stopped(..) => None,
+            .map(|event| match event {
+                CollisionEvent::Started(first, second, ..) => (first, second, ContactKind::Started),
+                CollisionEvent::Stopped(first, second, ..) => (first, second, ContactKind::Stopped),
             })
             .collect()
     }
@@ -2379,6 +2391,43 @@ mod tests {
             }
         }
         assert!(saw_contact, "ball should contact the floor");
+    }
+
+    #[test]
+    fn sensor_contact_starts_and_stops() {
+        let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0]).unwrap();
+        let sensor = entity(1);
+        world
+            .insert_body(
+                BodyDesc::new(
+                    sensor,
+                    BodyKind::Fixed,
+                    ColliderShape::cuboid(1.0, 0.5, 1.0),
+                )
+                .at([0.0, 2.0, 0.0])
+                .as_sensor(true),
+            )
+            .unwrap();
+        let ball = entity(2);
+        world
+            .insert_body(
+                BodyDesc::new(ball, BodyKind::Dynamic, ColliderShape::ball(0.25))
+                    .at([0.0, 4.0, 0.0]),
+            )
+            .unwrap();
+        let (mut starts, mut stops) = (0usize, 0usize);
+        for _ in 0..300 {
+            world.step().unwrap();
+            for event in world.contact_events() {
+                assert!(event.sensor, "only the sensor pair exists here");
+                match event.kind {
+                    ContactKind::Started => starts += 1,
+                    ContactKind::Stopped => stops += 1,
+                }
+            }
+        }
+        assert_eq!(starts, 1, "ball should enter the sensor exactly once");
+        assert_eq!(stops, 1, "ball should leave the sensor exactly once");
     }
 
     #[test]

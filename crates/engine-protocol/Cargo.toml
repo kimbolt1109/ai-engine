@@ -12,6 +12,7 @@ vision-cpu = ["engine-vision/vision-cpu"]
 [dependencies]
 engine-core.workspace = true
 engine-envs.workspace = true
+engine-physics.workspace = true
 engine-snapshot.workspace = true
 engine-vision.workspace = true
 engine-vec.workspace = true

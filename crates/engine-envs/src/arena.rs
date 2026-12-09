@@ -10,7 +10,7 @@ use engine_core::{
     DeterministicRng, EntityId, EnvError, FieldSpec, ObservationSpec, RngState, SimClock, SimEnv,
     SimEvent, Snapshotable, StepOutcome, World, WorldHash,
 };
-use engine_physics::{BodyDesc, BodyKind, ColliderShape, PhysicsError, PhysicsWorld};
+use engine_physics::{BodyDesc, BodyKind, ColliderShape, ContactKind, PhysicsError, PhysicsWorld};
 use engine_snapshot::envelope::WorldSnapshot;
 
 use crate::describe::{EntityDesc, Role, RoleKind};
@@ -994,6 +994,18 @@ impl SimEnv for PhysicsArena {
         let mut collided = false;
         for event in self.physics.contact_events() {
             if event.sensor {
+                // Sensor contacts are reported for every pair in canonical
+                // (a, b) order, not only pairs involving the agent.
+                self.events.push(match event.kind {
+                    ContactKind::Started => SimEvent::SensorEnter {
+                        entity: event.a,
+                        other: event.b,
+                    },
+                    ContactKind::Stopped => SimEvent::SensorExit {
+                        entity: event.a,
+                        other: event.b,
+                    },
+                });
                 continue;
             }
             let other = if event.a == agent {
@@ -1004,11 +1016,21 @@ impl SimEnv for PhysicsArena {
                 None
             };
             if let Some(other) = other {
-                collided = true;
-                self.events.push(SimEvent::Collision {
-                    entity: agent,
-                    other,
-                });
+                match event.kind {
+                    ContactKind::Started => {
+                        collided = true;
+                        self.events.push(SimEvent::Collision {
+                            entity: agent,
+                            other,
+                        });
+                    }
+                    ContactKind::Stopped => {
+                        self.events.push(SimEvent::ContactStopped {
+                            entity: agent,
+                            other,
+                        });
+                    }
+                }
             }
         }
 
@@ -1180,6 +1202,37 @@ mod tests {
             env.step(&[0.0, 0.0, 0.0]),
             Err(EnvError::BadState(_))
         ));
+    }
+
+    #[test]
+    fn contact_stopped_is_reported() {
+        // Seed 11: steady forward action drives the agent into an obstacle
+        // or wall and the contact ends again (the agent bounces/slides off)
+        // within 300 ticks. Measured on this seed: 3 Collision events and
+        // 1 ContactStopped over 300 ticks.
+        let mut env = PhysicsArena::new(ArenaConfig::default()).unwrap();
+        env.reset(11).unwrap();
+        let mut collisions = 0usize;
+        let mut stopped = 0usize;
+        for _ in 0..300 {
+            let outcome = env.step(&[1.0, 0.0, 0.0]).unwrap();
+            for event in env.events() {
+                match event {
+                    SimEvent::Collision { .. } => collisions += 1,
+                    SimEvent::ContactStopped { .. } => stopped += 1,
+                    _ => {}
+                }
+            }
+            if outcome.terminated || outcome.truncated {
+                break;
+            }
+        }
+        assert!(collisions >= 1, "the agent never contacted anything");
+        assert!(
+            stopped >= 1,
+            "300 ticks of forward action gave no ContactStopped"
+        );
+        println!("contact_stopped_is_reported seed=11 collisions={collisions} stopped={stopped}");
     }
 
     #[test]

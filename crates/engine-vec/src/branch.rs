@@ -37,6 +37,9 @@ pub struct Branch {
 pub enum EventKind {
     GoalReached,
     Collision,
+    ContactStopped,
+    SensorEnter,
+    SensorExit,
     ResourceCollected,
     ResourceDeposited,
     EpisodeEnded,
@@ -47,6 +50,9 @@ impl EventKind {
         match value {
             "goal_reached" => Some(Self::GoalReached),
             "collision" => Some(Self::Collision),
+            "contact_stopped" => Some(Self::ContactStopped),
+            "sensor_enter" => Some(Self::SensorEnter),
+            "sensor_exit" => Some(Self::SensorExit),
             "resource_collected" => Some(Self::ResourceCollected),
             "resource_deposited" => Some(Self::ResourceDeposited),
             "episode_ended" => Some(Self::EpisodeEnded),
@@ -58,6 +64,9 @@ impl EventKind {
         match self {
             Self::GoalReached => "goal_reached",
             Self::Collision => "collision",
+            Self::ContactStopped => "contact_stopped",
+            Self::SensorEnter => "sensor_enter",
+            Self::SensorExit => "sensor_exit",
             Self::ResourceCollected => "resource_collected",
             Self::ResourceDeposited => "resource_deposited",
             Self::EpisodeEnded => "episode_ended",
@@ -65,20 +74,36 @@ impl EventKind {
     }
 
     fn matches(self, event: &SimEvent, entity: Option<EntityId>) -> bool {
-        let (kind, first, second) = match event {
+        // `Custom` events match no `EventKind`: their name is data, not a kind,
+        // so no `until` event condition can select (or be satisfied by) one.
+        let matched = match event {
             SimEvent::GoalReached { entity, target } => {
-                (Self::GoalReached, Some(*entity), Some(*target))
+                Some((Self::GoalReached, Some(*entity), Some(*target)))
             }
-            SimEvent::Collision { entity, other } => (Self::Collision, Some(*entity), Some(*other)),
+            SimEvent::Collision { entity, other } => {
+                Some((Self::Collision, Some(*entity), Some(*other)))
+            }
+            SimEvent::ContactStopped { entity, other } => {
+                Some((Self::ContactStopped, Some(*entity), Some(*other)))
+            }
+            SimEvent::SensorEnter { entity, other } => {
+                Some((Self::SensorEnter, Some(*entity), Some(*other)))
+            }
+            SimEvent::SensorExit { entity, other } => {
+                Some((Self::SensorExit, Some(*entity), Some(*other)))
+            }
             SimEvent::ResourceCollected {
                 agent, resource, ..
-            } => (Self::ResourceCollected, Some(*agent), Some(*resource)),
+            } => Some((Self::ResourceCollected, Some(*agent), Some(*resource))),
             SimEvent::ResourceDeposited { agent, .. } => {
-                (Self::ResourceDeposited, Some(*agent), None)
+                Some((Self::ResourceDeposited, Some(*agent), None))
             }
-            SimEvent::EpisodeEnded { .. } => (Self::EpisodeEnded, None, None),
+            SimEvent::EpisodeEnded { .. } => Some((Self::EpisodeEnded, None, None)),
+            SimEvent::Custom { .. } => None,
         };
-        kind == self && entity.is_none_or(|id| first == Some(id) || second == Some(id))
+        matched.is_some_and(|(kind, first, second)| {
+            kind == self && entity.is_none_or(|id| first == Some(id) || second == Some(id))
+        })
     }
 }
 

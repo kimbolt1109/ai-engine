@@ -71,6 +71,7 @@ READ_ONLY = {
     "engine_info", "env_list", "world_query", "world_hash",
     "snapshot_list", "snapshot_diff", "sensor_capture", "env_metrics",
     "world_describe", "world_raycast", "world_overlap", "world_nearest", "world_line_of_sight",
+    "events_poll", "trace_export", "trace_verify",
 }
 HANDLES = {"env_id", "snapshot_id", "snapshot_a", "snapshot_b"}
 # (schema accepts, server accepts) for each drift class, see Conformance.phase_drift.
@@ -705,6 +706,7 @@ class Conformance:
             "world_query", "world_describe", "world_raycast", "world_overlap", "world_nearest",
             "world_line_of_sight", "world_hash", "snapshot_create", "snapshot_list", "snapshot_restore",
             "snapshot_fork", "snapshot_diff", "search_rollout", "sensor_capture", "env_metrics",
+            "events_poll", "trace_start", "trace_export", "trace_verify",
             "snapshot_delete", "env_close",
         ]
         order = [name for name in order if name in self.tools] + [n for n in self.tools if n not in order]
@@ -749,6 +751,11 @@ class Conformance:
                     continue
                 if session.env is None and spare:
                     session.env = spare[0]
+                if name in ("events_poll", "trace_start", "trace_export") and session.env is None:
+                    session.env = self.create("physics_arena_3d", seed=12, label=f"for {name}")
+                if name == "trace_export" and session.env is not None:
+                    # A generated export needs a live recording on the bound env.
+                    self.ok("trace_start", {"env_id": session.env["id"]}, "setup for trace_export")
                 arguments = generate(schema, schema, session, "", alt)
                 self.generated_calls += 1
                 if not self.valid_input(name, arguments):
@@ -933,6 +940,34 @@ class Conformance:
             self.ok("sensor_capture", {"env_id": envs[0]["id"], "width": 4, "height": 4, "pitch": 0.3, "max_distance": 20.0, "fov_degrees": 70.0}, "options")
         self.ok("env_metrics", {}, "all")
         self.ok("env_metrics", {"env_id": envs[0]["id"]}, "one env")
+        # Event ring and trace round trip on the first env (P3-M3): a fresh
+        # episode, two recorded step calls, then poll/export/verify.
+        first = envs[0]
+        self.ok("env_reset", {"env_id": first["id"], "seed": 7}, "trace setup")
+        self.ok("trace_start", {"env_id": first["id"], "checkpoint_every": 10}, "trace")
+        self.ok("env_step", {"env_id": first["id"], "schedule": [
+            {"action": self.session.action(first["dim"]), "ticks": 5},
+            {"action": self.session.action(first["dim"]), "ticks": 5},
+        ]}, "traced schedule")
+        self.ok("env_step", {"env_id": first["id"], "action": self.session.action(first["dim"]), "ticks": 3}, "traced step")
+        polled = self.ok("events_poll", {"env_id": first["id"], "after_seq": 0, "max": 100}, "trace")
+        if polled:
+            seqs = [event["seq"] for event in polled["events"]]
+            self.report.check(
+                seqs == sorted(seqs) and len(seqs) == len(set(seqs)),
+                "events_poll seq strictly increasing", str(seqs[:20]),
+            )
+            self.report.check(
+                polled["dropped_before_seq"] <= (seqs[0] if seqs else 1),
+                "events_poll dropped_before_seq", json.dumps(polled)[:200],
+            )
+        exported = self.ok("trace_export", {"env_id": first["id"]}, "trace")
+        if exported:
+            verified = self.ok("trace_verify", {"trace": exported["trace"]}, "trace")
+            self.report.check(
+                bool(verified) and verified.get("ok") is True and verified.get("ticks") == 13,
+                "trace_verify replays the scripted trace", json.dumps(verified)[:240],
+            )
         for env_id in forks:
             self.ok("env_close", {"env_id": env_id}, "fork")
         self.scripted_envs = envs
@@ -1098,6 +1133,7 @@ class Conformance:
             ("snapshot_delete", {"snapshot_id": -1}), ("snapshot_diff", {"snapshot_a": -1, "snapshot_b": 0}),
             ("world_query", {"env_id": env_id, "entity_id": -1}), ("env_reset", {"env_id": -1}),
             ("env_step", step(env_id=-1)), ("search_rollout", {"env_id": -1, "branches": [{"actions": [action]}]}),
+            ("events_poll", {"env_id": -1}), ("trace_start", {"env_id": -1}), ("trace_export", {"env_id": -1}),
         ):
             self.drift("both reject", f"negative handle in {name}", name, arguments)
         # Batch entries: exactly one of action and schedule, and schedule excludes ticks.
@@ -1187,6 +1223,25 @@ class Conformance:
             ("to of two numbers", {"env_id": env_id, "from": point, "to": [1, 1]}),
         ):
             self.drift("both reject", f"world_line_of_sight {label}", "world_line_of_sight", arguments)
+        # The P3-M3 tools are strict like the P3-M2 ones: every bound the
+        # schema states is enforced, and null is never read as absent.
+        for label, extra in (
+            ("max 0", {"max": 0}), ("max 4097", {"max": 4097}), ("max null", {"max": None}),
+            ("after_seq -1", {"after_seq": -1}), ("after_seq null", {"after_seq": None}),
+            ("after_seq fraction", {"after_seq": 1.5}),
+        ):
+            self.drift("both reject", f"events_poll {label}", "events_poll", {"env_id": env_id, **extra})
+        for label, extra in (
+            ("checkpoint_every -1", {"checkpoint_every": -1}),
+            ("checkpoint_every 1000001", {"checkpoint_every": 1000001}),
+            ("checkpoint_every null", {"checkpoint_every": None}),
+            ("checkpoint_every fraction", {"checkpoint_every": 1.5}),
+        ):
+            self.drift("both reject", f"trace_start {label}", "trace_start", {"env_id": env_id, **extra})
+        for label, arguments in (
+            ("trace missing", {}), ("trace a number", {"trace": 5}), ("trace null", {"trace": None}),
+        ):
+            self.drift("both reject", f"trace_verify {label}", "trace_verify", arguments)
         # The rules only the parser enforces: schema-valid, still refused.
         self.drift("parser only", "world_describe agent_index past the agents", "world_describe",
                    {"env_id": env_id, "agent_index": 1})
@@ -1214,6 +1269,8 @@ class Conformance:
                    {"env_id": env_id, "from": point, "to": 987654})
         self.drift("parser only", "world_query sort_by_distance_from an unknown entity", "world_query",
                    {"env_id": env_id, "sort_by_distance_from": 987654})
+        self.drift("parser only", "events_poll on an unknown env", "events_poll", {"env_id": 987654})
+        self.drift("parser only", "trace_export without trace/start", "trace_export", {"env_id": env_id})
         self.drift("parser only", "env_step with neither action nor schedule", "env_step", {"env_id": env_id})
         self.drift("parser only", "env_step action with schedule", "env_step", step(schedule=[segment]))
         self.drift("parser only", "env_step schedule with ticks", "env_step",
@@ -1278,6 +1335,24 @@ class Conformance:
         self.accepted("world_line_of_sight", {"env_id": env_id, "from": e1, "to": e2}, "entities")
         self.accepted("world_query", {"env_id": env_id, "semantic": "structure", "fields": ["id", "distance"],
                                       "sort_by_distance_from": e1, "float_format": "f32"}, "every new parameter")
+        # P3-M3: poll, start, record, export, verify (the drift env was reset
+        # by the probes above, so first put it at an episode start).
+        self.ok("env_reset", {"env_id": env_id, "seed": 41}, "trace setup")
+        self.accepted("events_poll", {"env_id": env_id, "after_seq": 0, "max": 10}, "all options")
+        self.accepted("trace_start", {"env_id": env_id, "checkpoint_every": 10}, "start")
+        self.accepted("env_step", step(ticks=3), "traced step")
+        exported = self.accepted("trace_export", {"env_id": env_id}, "export")
+        if exported:
+            verified = self.accepted("trace_verify", {"trace": exported["trace"]}, "verify")
+            self.report.check(
+                bool(verified) and verified.get("ok") is True and verified.get("ticks") == 3,
+                "both accept: trace_verify replays the exported trace", json.dumps(verified)[:200],
+            )
+        garbage = self.accepted("trace_verify", {"trace": "x"}, "garbage trace")
+        self.report.check(
+            bool(garbage) and garbage.get("ok") is False,
+            "both accept: a garbage trace verifies false, not an error", json.dumps(garbage)[:200],
+        )
         # An empty batch is a no-op: the schema has no minItems, so both accept.
         out = self.accepted("env_step_batch", {"batch": []}, "empty batch")
         if out is not None:
@@ -1340,6 +1415,16 @@ class Conformance:
             {"actions": [action, action]},
         ]
         rollout = {"branches": branches, "gamma": 0.9, "return": ["reward_sum", "steps"], "keep": [0, 1]}
+
+        def trace_export_args():
+            self.ok("trace_start", {"env_id": a["id"]}, "sweep trace setup")
+            return {"env_id": a["id"]}
+
+        def traced_verify_args():
+            self.ok("trace_start", {"env_id": a["id"], "checkpoint_every": 10}, "sweep trace setup")
+            self.ok("env_step", {"env_id": a["id"], "action": action, "ticks": 2}, "sweep trace setup")
+            out = self.ok("trace_export", {"env_id": a["id"]}, "sweep trace setup")
+            return {"trace": out["trace"] if out else ""}
         victim_env = lambda: self.create("physics_arena_3d", seed=63, label="sweep victim")["id"]  # noqa: E731
         victim_snapshot = lambda: self.ok("snapshot_create", {"env_id": a["id"]}, "sweep victim")["snapshot_id"]  # noqa: E731
         creates = []
@@ -1415,6 +1500,10 @@ class Conformance:
                 "fov_degrees": 70.0, "max_distance": 20.0, "pitch": 0.2,
             })],
             "env_metrics": [("one env", lambda: {"env_id": a["id"]})],
+            "events_poll": [("all options", lambda: {"env_id": a["id"], "after_seq": 0, "max": 10})],
+            "trace_start": [("all options", lambda: {"env_id": a["id"], "checkpoint_every": 10})],
+            "trace_export": [("started", trace_export_args)],
+            "trace_verify": [("exported", traced_verify_args)],
         }
         return table.get(name, [])
 

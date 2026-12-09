@@ -235,6 +235,7 @@ dependencies = [
  "base64",
  "engine-core",
  "engine-envs",
+ "engine-physics",
  "engine-snapshot",
  "engine-vec",
  "engine-vision",

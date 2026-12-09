@@ -67,6 +67,7 @@ Methods: `engine/info`, `env/create`, `env/reset`, `env/step`, `env/step_batch`,
 `snapshot/restore`, `snapshot/fork`, `snapshot/list`, `snapshot/delete`, `snapshot/diff`,
 `search/rollout`,
 `world/describe`, `world/raycast`, `world/overlap`, `world/nearest`, `world/line_of_sight`,
+`events/poll`, `trace/start`, `trace/export`, `trace/verify`,
 `sensor/capture` (with `--features vision-cpu`), `env/metrics`.
 MCP clients use `initialize`, `tools/list`, `tools/call`, and `ping`.
 
@@ -74,8 +75,8 @@ MCP clients use `initialize`, `tools/list`, `tools/call`, and `ping`.
 
 Every method above is also an MCP tool (`env_step`, `search_rollout`, ...; slashes
 become underscores). `tools/list` returns a hand-written Draft 2020-12
-`inputSchema` and `outputSchema` per tool (20,325 bytes for all 22 tools; 21,246 bytes
-with `--features vision-cpu`; the handshake and the stateless response both stay under 24 KiB, and the `vision-cpu` build keeps 3 KiB free for the trace tools), with the action layout, the `until` grammar, the
+`inputSchema` and `outputSchema` per tool (22,882 bytes for all 26 tools; 23,803 bytes
+with `--features vision-cpu`; the handshake and the stateless response both stay under the 24 KiB cap, 625 bytes of headroom in the tightest `vision-cpu` case), with the action layout, the `until` grammar, the
 per-env `config` options and handle lifetimes described in the schemas. No input
 schema has a root `oneOf`/`anyOf`/`allOf` (Anthropic's API rejects those with a 400
 that fails the whole request), so rules such as "give `action` or `schedule`, not
@@ -135,6 +136,24 @@ both" are in the descriptions and enforced by the server.
 - The role is part of the world hash and the snapshot payload (version 3): world
   hashes and the golden fixtures changed once, observations and trajectories did
   not, and old snapshots are rejected with an error that names the version.
+
+### Traces, event log and agent scorecard (P3-M3)
+
+- Events gain `contact_stopped`, `sensor_enter`/`sensor_exit` and `custom`
+  variants (the domain variants stay); physics now reports stopped contacts as
+  well as started ones. Events change no hash or observation.
+- `events/poll {env_id, after_seq?, max?}` reads the per-env event ring
+  (65,536 entries, monotonic `seq` from 1) and reports `dropped_before_seq`
+  and `last_seq`.
+- `trace/start {env_id, checkpoint_every?}` records every successful reset and
+  step/schedule call plus a hash checkpoint every `checkpoint_every` ticks
+  (default 100, 0 disables); `trace/export` returns the JSON-lines trace;
+  `trace/verify {trace}` replays it in a fresh env and answers `ok` or the
+  `divergent_tick` where replay first disagrees (INVARIANTS.md I13).
+- `python -I scripts/agent_eval.py target/release/engine-server.exe --seeds 20`
+  drives naive, describe+until and search agents, writes `AGENT_SCORECARD.md`,
+  and gates only on replay parity (60/60 in a fresh process) and zero leaked
+  envs; calls, bytes, wall time and solve rates are report-only.
 
 ### Protocol changes in P2-M4 (breaking for MCP clients)
 

@@ -62,6 +62,8 @@ jobs:
           cargo build --release -p engine-protocol
           python -m pip install jsonschema
           python -I scripts/check_mcp_conformance.py target/release/engine-server${{ matrix.exe }}
+      - name: Agent scorecard replay gate
+        run: python -I scripts/agent_eval.py target/release/engine-server${{ matrix.exe }} --seeds 20
       - name: MCP conformance (vision-cpu server)
         run: |
           cargo build -p engine-protocol --features vision-cpu --bin engine-server

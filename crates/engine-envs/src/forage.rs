@@ -11,7 +11,7 @@ use engine_core::{
     DeterministicRng, EntityId, EnvError, FieldSpec, ObservationSpec, RngState, SimClock, SimEnv,
     SimEvent, Snapshotable, StepOutcome, World, WorldHash,
 };
-use engine_physics::{BodyDesc, BodyKind, ColliderShape, PhysicsError, PhysicsWorld};
+use engine_physics::{BodyDesc, BodyKind, ColliderShape, ContactKind, PhysicsError, PhysicsWorld};
 use engine_snapshot::envelope::WorldSnapshot;
 
 use crate::describe::{EntityDesc, Role, RoleKind};
@@ -1148,22 +1148,44 @@ impl SimEnv for MultiAgentForage {
 
         for event in self.physics.contact_events() {
             if event.sensor {
+                // Sensor contacts are reported for every pair in canonical
+                // (a, b) order, not only agent pairs.
+                self.events.push(match event.kind {
+                    ContactKind::Started => SimEvent::SensorEnter {
+                        entity: event.a,
+                        other: event.b,
+                    },
+                    ContactKind::Stopped => SimEvent::SensorExit {
+                        entity: event.a,
+                        other: event.b,
+                    },
+                });
                 continue;
             }
             let both_agents = self.agents.contains(&event.a) && self.agents.contains(&event.b);
             if !both_agents {
                 continue;
             }
-            if let Some(position) = self.agents.iter().position(|agent| *agent == event.a) {
-                self.agent_rewards[position] -= 0.05;
+            match event.kind {
+                ContactKind::Started => {
+                    if let Some(position) = self.agents.iter().position(|agent| *agent == event.a) {
+                        self.agent_rewards[position] -= 0.05;
+                    }
+                    if let Some(position) = self.agents.iter().position(|agent| *agent == event.b) {
+                        self.agent_rewards[position] -= 0.05;
+                    }
+                    self.events.push(SimEvent::Collision {
+                        entity: event.a,
+                        other: event.b,
+                    });
+                }
+                ContactKind::Stopped => {
+                    self.events.push(SimEvent::ContactStopped {
+                        entity: event.a,
+                        other: event.b,
+                    });
+                }
             }
-            if let Some(position) = self.agents.iter().position(|agent| *agent == event.b) {
-                self.agent_rewards[position] -= 0.05;
-            }
-            self.events.push(SimEvent::Collision {
-                entity: event.a,
-                other: event.b,
-            });
         }
 
         let dropoff = *self

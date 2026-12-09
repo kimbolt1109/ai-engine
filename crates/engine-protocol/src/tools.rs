@@ -14,9 +14,8 @@
 //! rejects such a tool definition with a 400 that fails the whole request.
 //!
 //! Size matters: `tools/list` is sent whole, so the schemas are written to fit
-//! a 24 KiB budget (`tools_list_stays_within_budget`), with 3 KiB of that
-//! reserved for the trace tools of P3-M3. Schemas carry no `$schema` keyword
-//! because MCP defaults to 2020-12 without one.
+//! a 24 KiB budget (`tools_list_stays_within_budget`). Schemas carry no
+//! `$schema` keyword because MCP defaults to 2020-12 without one.
 
 use std::sync::OnceLock;
 
@@ -286,6 +285,9 @@ fn until_condition() -> Value {
     let events = [
         "goal_reached",
         "collision",
+        "contact_stopped",
+        "sensor_enter",
+        "sensor_exit",
         "resource_collected",
         "resource_deposited",
         "episode_ended",
@@ -870,6 +872,74 @@ fn build() -> Vec<Tool> {
                 "depth_base64": described(text(), "width*height f32le."),
                 "semantic_base64": described(text(), "width*height u16le."),
             })),
+        ),
+        tool(
+            "events_poll",
+            "events/poll",
+            "Poll events",
+            ReadOnly,
+            "Events with seq > after_seq (default 0), oldest first, at most max (default 1024, max 4096). Ring keeps the last 65536.",
+            closed(
+                json!({
+                    "env_id": env_id(),
+                    "after_seq": uint(),
+                    "max": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 1024},
+                }),
+                &["env_id"],
+            ),
+            partial(
+                &["env_id", "events", "dropped_before_seq"],
+                json!({
+                    "env_id": int(), "events": array(),
+                    "dropped_before_seq": int(), "last_seq": int(),
+                }),
+            ),
+        ),
+        tool(
+            "trace_start",
+            "trace/start",
+            "Start trace",
+            Mutating,
+            "Start recording reset/step calls; checkpoint hash every checkpoint_every ticks (default 100, 0 disables). Verifies when started at tick 0.",
+            closed(
+                json!({
+                    "env_id": env_id(),
+                    "checkpoint_every": {"type": "integer", "minimum": 0, "maximum": 1000000, "default": 100},
+                }),
+                &["env_id"],
+            ),
+            core(json!({
+                "env_id": int(), "tick": int(), "world_hash": text(),
+                "checkpoint_every": int(),
+            })),
+        ),
+        tool(
+            "trace_export",
+            "trace/export",
+            "Export trace",
+            ReadOnly,
+            "Export the recording as JSON lines; recording continues.",
+            env_only(),
+            core(json!({"env_id": int(), "trace": text(), "lines": int()})),
+        ),
+        tool(
+            "trace_verify",
+            "trace/verify",
+            "Verify trace",
+            ReadOnly,
+            "Replay a trace in a fresh env (none is created here). ok false: divergent_tick is the divergent call's first tick.",
+            closed(
+                json!({"trace": described(text(), "JSON lines from trace_export.")}),
+                &["trace"],
+            ),
+            partial(
+                &["ok"],
+                json!({
+                    "ok": flag(),
+                    "divergent_tick": {"type": ["integer", "null"]},
+                    "ticks": int(), "calls": int(), "hashes": array(), "error": text(),
+                }),
+            ),
         ),
         tool(
             "env_metrics",
