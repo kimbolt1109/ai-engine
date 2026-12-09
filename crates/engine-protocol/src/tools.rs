@@ -14,12 +14,16 @@
 //! rejects such a tool definition with a 400 that fails the whole request.
 //!
 //! Size matters: `tools/list` is sent whole, so the schemas are written to fit
-//! a 16 KB budget (`tools_list_stays_within_16_kb`). Schemas carry no `$schema`
-//! keyword because MCP defaults to 2020-12 without one.
+//! a 24 KiB budget (`tools_list_stays_within_budget`), with 3 KiB of that
+//! reserved for the trace tools of P3-M3. Schemas carry no `$schema` keyword
+//! because MCP defaults to 2020-12 without one.
 
 use std::sync::OnceLock;
 
+use engine_envs::SEMANTIC_LABELS;
 use serde_json::{json, Value};
+
+use crate::world::role_labels;
 
 /// Newest revision, served statelessly from per-request `_meta`.
 pub(crate) const MODERN_VERSION: &str = "2026-07-28";
@@ -167,6 +171,25 @@ fn closed(properties: Value, required: &[&str]) -> Value {
     }
 }
 
+/// A result object where only `required` of the listed properties always
+/// appear (a miss has no hit fields).
+fn partial(required: &[&str], properties: Value) -> Value {
+    json!({"type": "object", "required": required, "properties": properties})
+}
+
+/// `[x, y, z]` in metres.
+fn vec3() -> Value {
+    json!({"type": "array", "minItems": 3, "maxItems": 3, "items": num()})
+}
+
+/// An entity id or a point: the shape of an `until` distance target.
+fn spot() -> Value {
+    json!({
+        "type": ["integer", "array"], "minimum": 1,
+        "minItems": 3, "maxItems": 3, "items": num(),
+    })
+}
+
 /// A result object whose listed properties are all required. Results may
 /// carry further fields; the schema names the ones clients can rely on.
 fn core(properties: Value) -> Value {
@@ -224,6 +247,15 @@ fn list_of(items: Value) -> Value {
 
 fn observation() -> Value {
     list_of(num())
+}
+
+/// Opt-in compact floats for results that carry `f32` values.
+fn float_format() -> Value {
+    json!({"enum": ["f64", "f32"]})
+}
+
+fn float_format_described() -> Value {
+    described(float_format(), "f32: shortest exact f32 digits, smaller.")
 }
 
 // ---- stepping grammar -------------------------------------------------------
@@ -322,6 +354,7 @@ fn step_input() -> Value {
             "ticks": json!({"type": "integer", "minimum": 1, "maximum": 100000, "default": 1}),
             "schedule": described(schedule_schema(), "Exclusive with action and ticks."),
             "until": until_schema(),
+            "float_format": float_format_described(),
         }),
         &["env_id"],
     )
@@ -349,7 +382,7 @@ fn batch_input() -> Value {
                 },
             }),
             "Distinct env_ids, each with env_step arguments; total ticks capped at 100000.",
-        )}),
+        ), "float_format": float_format()}),
         &["batch"],
     )
 }
@@ -480,15 +513,35 @@ fn create_input() -> Value {
 // ---- other tools ------------------------------------------------------------
 
 fn query_input() -> Value {
+    let fields = [
+        "id", "role", "position", "rotation", "linvel", "semantic", "flags", "body", "distance",
+    ];
+    let components = role_labels();
     with(
         closed(
             json!({
                 "env_id": env_id(),
                 "entity_id": uint(),
-                "component": json!({"enum": ["agent", "goal", "obstacle", "resource", "drop_site", "team_score"]}),
+                "component": json!({"enum": components}),
+                "semantic": described(
+                    json!({"enum": SEMANTIC_LABELS}),
+                    "Keep entities whose physics body has this semantic label (none: no body).",
+                ),
                 "center": json!({"type": "array", "minItems": 3, "maxItems": 3, "items": num()}),
                 "radius": {"type": "number", "minimum": 0},
+                "sort_by_distance_from": described(
+                    spot(),
+                    "Order by distance to an entity or point; ties by id.",
+                ),
                 "limit": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 256},
+                "fields": described(
+                    json!({
+                        "type": "array", "minItems": 1, "maxItems": 9, "uniqueItems": true,
+                        "items": {"enum": fields},
+                    }),
+                    "Keys to return; id always.",
+                ),
+                "float_format": float_format_described(),
             }),
             &["env_id"],
         ),
@@ -568,7 +621,10 @@ fn build() -> Vec<Tool> {
             Mutating,
             "Starts a new episode; without seed the next derived seed is used.",
             closed(
-                json!({"env_id": uint(), "seed": described(uint(), "Explicit seed.")}),
+                json!({
+                    "env_id": uint(), "seed": described(uint(), "Explicit seed."),
+                    "float_format": float_format(),
+                }),
                 &["env_id"],
             ),
             core(json!({
@@ -617,9 +673,112 @@ fn build() -> Vec<Tool> {
             "world/query",
             "Query world",
             ReadOnly,
-            "Entities with role, pose and flags, filtered by id, role or sphere.",
+            "Entities with role, pose, flags; filter by id, role, semantic or sphere; sort by distance; project fields.",
             query_input(),
             core(json!({"tick": int(), "count": int(), "entities": array()})),
+        ),
+        tool(
+            "world_describe",
+            "world/describe",
+            "Describe world",
+            ReadOnly,
+            "Planner summary from one agent's view: pose, goal or drop site, k nearest entities, what lies ahead.",
+            closed(
+                json!({
+                    "env_id": env_id(),
+                    "format": described(
+                        json!({"enum": ["json", "text"]}),
+                        "Bearings: json rad, text deg.",
+                    ),
+                    "frame": described(
+                        json!({"enum": ["world", "agent"]}),
+                        "agent: offsets [right, up, forward], bearing + is right.",
+                    ),
+                    "agent_index": uint(),
+                    "k": {"type": "integer", "minimum": 0, "maximum": 16},
+                }),
+                &["env_id"],
+            ),
+            partial(
+                &["tick", "format"],
+                json!({"tick": int(), "format": text(), "text": text(), "description": object()}),
+            ),
+        ),
+        tool(
+            "world_raycast",
+            "world/raycast",
+            "Raycast",
+            ReadOnly,
+            "First solid hit along a ray in metres; exclude skips one entity (the observer). A miss is hit false.",
+            closed(
+                json!({
+                    "env_id": env_id(),
+                    "origin": described(vec3(), "Ray start."),
+                    "direction": described(vec3(), "Non-zero; normalised."),
+                    "max_distance": {"type": "number", "exclusiveMinimum": 0, "maximum": 10000},
+                    "exclude": {"type": "integer", "minimum": 1},
+                }),
+                &["env_id", "origin", "direction"],
+            ),
+            partial(
+                &["hit"],
+                json!({"hit": flag(), "entity_id": int(), "role": text(), "distance": num()}),
+            ),
+        ),
+        tool(
+            "world_overlap",
+            "world/overlap",
+            "Overlap query",
+            ReadOnly,
+            "Entities overlapping a sphere, or an upright capsule with half_height. Floor and walls count.",
+            closed(
+                json!({
+                    "env_id": env_id(),
+                    "center": described(vec3(), "Shape centre."),
+                    "radius": {"type": "number", "exclusiveMinimum": 0, "maximum": 10000},
+                    "half_height": {"type": "number", "minimum": 0, "maximum": 10000},
+                    "exclude": {"type": "integer", "minimum": 1},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 4096},
+                }),
+                &["env_id", "center", "radius"],
+            ),
+            core(json!({"count": int(), "entities": array()})),
+        ),
+        tool(
+            "world_nearest",
+            "world/nearest",
+            "Nearest entities",
+            ReadOnly,
+            "The k entities nearest a point or entity, never itself, optionally of one role.",
+            closed(
+                json!({
+                    "env_id": env_id(),
+                    "from": described(spot(), "Entity id or [x, y, z]."),
+                    "component": {"enum": role_labels()},
+                    "k": {"type": "integer", "minimum": 1, "maximum": 64},
+                }),
+                &["env_id", "from"],
+            ),
+            core(json!({"count": int(), "entities": array()})),
+        ),
+        tool(
+            "world_line_of_sight",
+            "world/line_of_sight",
+            "Line of sight",
+            ReadOnly,
+            "Whether the line between two entities or points is clear; else the first blocker.",
+            closed(
+                json!({
+                    "env_id": env_id(),
+                    "from": described(spot(), "Entity id or [x, y, z]."),
+                    "to": described(spot(), "Entity id or [x, y, z]."),
+                }),
+                &["env_id", "from", "to"],
+            ),
+            partial(
+                &["visible", "distance"],
+                json!({"visible": flag(), "distance": num(), "blocker": object()}),
+            ),
         ),
         tool(
             "world_hash",

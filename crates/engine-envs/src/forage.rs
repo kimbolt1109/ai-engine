@@ -8,13 +8,13 @@
 use engine_core::binio::CanonicalSink;
 use engine_core::{
     ActionSpec, AdvanceOutcome, CanonicalReader, CanonicalWriter, Component, CoreError,
-    DeterministicRng, EntityId, EnvError, ObservationSpec, RngState, SimClock, SimEnv, SimEvent,
-    Snapshotable, StepOutcome, World, WorldHash,
+    DeterministicRng, EntityId, EnvError, FieldSpec, ObservationSpec, RngState, SimClock, SimEnv,
+    SimEvent, Snapshotable, StepOutcome, World, WorldHash,
 };
 use engine_physics::{BodyDesc, BodyKind, ColliderShape, PhysicsError, PhysicsWorld};
 use engine_snapshot::envelope::WorldSnapshot;
 
-use crate::describe::EntityDesc;
+use crate::describe::{EntityDesc, Role, RoleKind};
 use crate::util::{
     self, distance, forward_from_yaw, horizontal_distance, right_from_yaw, yaw_from_rotation,
     FORAGE_TAG,
@@ -330,63 +330,65 @@ impl MultiAgentForage {
     pub fn entity_descriptions(&self) -> Vec<EntityDesc> {
         let mut out = Vec::with_capacity(self.world.len());
         for entity in self.world.entities() {
+            let Some(role) = self.world.get::<Role>(entity).map(|role| role.0) else {
+                continue;
+            };
             let state = self.physics.body_state(entity);
             let semantic = self
                 .physics
                 .body_info(entity)
                 .map_or(0, |info| info.semantic);
             let mut flags = Vec::new();
-            let (role, position, rotation, linvel) =
-                if let Some(agent) = self.world.get::<ForageAgent>(entity) {
-                    flags.push(("index", agent.index as f32));
+            let flag = |present: bool| if present { 1.0 } else { 0.0 };
+            let body_pose = (
+                state.map(|value| value.translation),
+                state.map(|value| value.rotation),
+                state.map(|value| value.linvel),
+            );
+            let (position, rotation, linvel) = match role {
+                RoleKind::Agent => {
+                    if let Some(agent) = self.world.get::<ForageAgent>(entity) {
+                        flags.push(("index", agent.index as f32));
+                    }
                     flags.push((
                         "carrying",
-                        if self.world.get::<Carrying>(entity).is_some() {
-                            1.0
-                        } else {
-                            0.0
-                        },
+                        flag(self.world.get::<Carrying>(entity).is_some()),
                     ));
-                    (
-                        "agent",
-                        state.map(|value| value.translation),
-                        state.map(|value| value.rotation),
-                        state.map(|value| value.linvel),
-                    )
-                } else if let Some(resource) = self.world.get::<ResourceTag>(entity) {
-                    flags.push(("index", resource.index as f32));
-                    flags.push((
-                        "held",
-                        if self.world.get::<HeldBy>(entity).is_some() {
-                            1.0
-                        } else {
-                            0.0
-                        },
-                    ));
-                    (
-                        "resource",
-                        state.map(|value| value.translation),
-                        state.map(|value| value.rotation),
-                        state.map(|value| value.linvel),
-                    )
-                } else if let Some(dropoff) = self.world.get::<DropSite>(entity) {
+                    body_pose
+                }
+                RoleKind::Resource => {
+                    if let Some(resource) = self.world.get::<ResourceTag>(entity) {
+                        flags.push(("index", resource.index as f32));
+                    }
+                    flags.push(("held", flag(self.world.get::<HeldBy>(entity).is_some())));
+                    body_pose
+                }
+                RoleKind::DropSite => {
+                    let Some(dropoff) = self.world.get::<DropSite>(entity) else {
+                        continue;
+                    };
                     flags.push(("radius", dropoff.radius));
                     (
-                        "drop_site",
                         Some([dropoff.position[0], 0.0, dropoff.position[1]]),
                         None,
                         None,
                     )
-                } else if let Some(score) = self.world.get::<TeamScore>(entity) {
+                }
+                RoleKind::TeamScore => {
+                    let Some(score) = self.world.get::<TeamScore>(entity) else {
+                        continue;
+                    };
                     flags.push(("deposits", score.deposits as f32));
                     flags.push(("target", score.target as f32));
-                    ("team_score", None, None, None)
-                } else {
-                    continue;
-                };
+                    (None, None, None)
+                }
+                RoleKind::Floor | RoleKind::Wall => body_pose,
+                RoleKind::Obstacle | RoleKind::Goal => continue,
+            };
             out.push(EntityDesc {
                 entity,
-                role,
+                role: role.label(),
+                body: state.is_some(),
                 position,
                 rotation,
                 linvel,
@@ -395,6 +397,17 @@ impl MultiAgentForage {
             });
         }
         out
+    }
+
+    /// The stored role of an entity.
+    pub fn role_of(&self, entity: EntityId) -> Option<RoleKind> {
+        self.world.get::<Role>(entity).map(|role| role.0)
+    }
+
+    /// Live entities in the ECS world: every physics body plus the drop site
+    /// and the scoreboard.
+    pub fn entity_count(&self) -> usize {
+        self.world.len()
     }
 
     /// Entity observed by sensors at an agent index.
@@ -418,6 +431,7 @@ impl MultiAgentForage {
 
     fn fresh_world() -> World {
         let mut world = World::new();
+        world.register::<Role>();
         world.register::<ForageAgent>();
         world.register::<ResourceTag>();
         world.register::<DropSite>();
@@ -433,12 +447,68 @@ impl MultiAgentForage {
         let mut writer = CanonicalWriter::new();
         config.encode(&mut writer);
         self.config_hash = WorldHash::of_bytes(writer.as_bytes());
-        self.obs_spec = ObservationSpec::new(&[("agents_flat", config.num_agents * OBS_PER_AGENT)]);
-        self.action_spec = ActionSpec::symmetric(config.num_agents * 3, 1.0);
+        self.obs_spec = Self::observation_spec_for(&config)?;
+        self.action_spec = Self::action_spec_for(&config)?;
         self.obs = vec![0.0; self.obs_spec.dim];
         self.action_buf = vec![0.0; config.num_agents * 3];
         self.agent_rewards = vec![0.0; config.num_agents];
         Ok(())
+    }
+
+    /// One field per agent over the same flat layout the single `agents_flat`
+    /// field had: agent `i` owns elements `i * 23 .. (i + 1) * 23`.
+    fn observation_spec_for(config: &ForageConfig) -> Result<ObservationSpec, EnvError> {
+        const LABELS: [&str; OBS_PER_AGENT] = [
+            "x_frac",
+            "y_m",
+            "z_frac",
+            "vx_mps",
+            "vy_mps",
+            "vz_mps",
+            "sin_yaw",
+            "cos_yaw",
+            "carrying",
+            "res_dx_frac",
+            "res_dy_m",
+            "res_dz_frac",
+            "res_dist_frac",
+            "drop_dx_frac",
+            "drop_dy_frac",
+            "drop_dz_frac",
+            "drop_dist_frac",
+            "mate_dx_frac",
+            "mate_dy_frac",
+            "mate_dz_frac",
+            "mate_dist_frac",
+            "resources_left_frac",
+            "time_left_frac",
+        ];
+        ObservationSpec::from_fields(
+            (0..config.num_agents)
+                .map(|index| {
+                    FieldSpec::new(&format!("agent_{index}"), OBS_PER_AGENT)
+                        .unit("mixed")
+                        .labeled(&LABELS)
+                })
+                .collect(),
+        )
+    }
+
+    fn action_spec_for(config: &ForageConfig) -> Result<ActionSpec, EnvError> {
+        let dims = [
+            ("forward", AGENT_FORWARD_FORCE, "N"),
+            ("strafe", AGENT_STRAFE_FORCE, "N"),
+            ("yaw", AGENT_YAW_TORQUE, "N*m"),
+        ];
+        let mut names = Vec::with_capacity(config.num_agents * 3);
+        let mut units = Vec::with_capacity(config.num_agents * 3);
+        for agent in 0..config.num_agents {
+            for (name, scale, unit) in dims {
+                names.push(format!("agent_{agent}.{name}"));
+                units.push(format!("frac of {scale} {unit}"));
+            }
+        }
+        ActionSpec::symmetric(config.num_agents * 3, 1.0).labeled(names, units)
     }
 
     fn compute_hash(&self) -> WorldHash {
@@ -473,6 +543,7 @@ impl MultiAgentForage {
         let wall_height = 1.2;
 
         let floor = self.world.spawn();
+        self.world.insert(floor, Role(RoleKind::Floor))?;
         self.physics
             .insert_body(
                 BodyDesc::new(
@@ -506,6 +577,7 @@ impl MultiAgentForage {
         ];
         for (position, half_extents) in walls {
             let wall = self.world.spawn();
+            self.world.insert(wall, Role(RoleKind::Wall))?;
             self.physics
                 .insert_body(
                     BodyDesc::new(
@@ -521,6 +593,7 @@ impl MultiAgentForage {
         }
 
         let dropoff = self.world.spawn();
+        self.world.insert(dropoff, Role(RoleKind::DropSite))?;
         self.world.insert(
             dropoff,
             DropSite {
@@ -531,6 +604,7 @@ impl MultiAgentForage {
         self.dropoff = Some(dropoff);
 
         let score = self.world.spawn();
+        self.world.insert(score, Role(RoleKind::TeamScore))?;
         self.world.insert(
             score,
             TeamScore {
@@ -546,6 +620,7 @@ impl MultiAgentForage {
             let angle = index as f32 * std::f32::consts::TAU / self.config.num_agents as f32;
             let spawn_radius = 2.5;
             let agent = self.world.spawn();
+            self.world.insert(agent, Role(RoleKind::Agent))?;
             self.world
                 .insert(agent, ForageAgent { index: index as u8 })?;
             let mut desc = BodyDesc::new(
@@ -573,6 +648,7 @@ impl MultiAgentForage {
         for index in 0..self.config.num_resources {
             let position = self.sample_resource_position(index);
             let resource = self.world.spawn();
+            self.world.insert(resource, Role(RoleKind::Resource))?;
             self.world
                 .insert(resource, ResourceTag { index: index as u8 })?;
             self.physics
@@ -1255,6 +1331,25 @@ mod tests {
             actions[index * 3 + 2] = 0.4 * libm::sinf(t * 0.02);
         }
         actions
+    }
+
+    /// The role of every entity is hashed (P3-M2): relabelling one entity changes
+    /// the world hash, and the hash returns when the label does.
+    #[test]
+    fn roles_are_hashed() {
+        let mut forage = MultiAgentForage::new(ForageConfig::default()).unwrap();
+        forage.reset(5).unwrap();
+        let before = forage.compute_hash();
+        let site = forage.dropoff_entity().unwrap();
+        assert_eq!(forage.role_of(site), Some(RoleKind::DropSite));
+        forage.world.insert(site, Role(RoleKind::Goal)).unwrap();
+        assert_ne!(
+            before,
+            forage.compute_hash(),
+            "a role change must change the hash"
+        );
+        forage.world.insert(site, Role(RoleKind::DropSite)).unwrap();
+        assert_eq!(before, forage.compute_hash());
     }
 
     #[test]

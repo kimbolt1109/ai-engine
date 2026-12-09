@@ -27,6 +27,7 @@ use serde_json::{json, Map, Value};
 
 use crate::search;
 use crate::tools::{self, Tool};
+use crate::world::{self, FloatFormat};
 
 /// JSON-RPC / server error.
 #[derive(Debug, Clone)]
@@ -351,6 +352,11 @@ impl EngineServer {
             "env/step_batch" => self.env_step_batch(params),
             "search/rollout" => self.search_rollout(params),
             "world/query" => self.world_query(params),
+            "world/describe" => self.world_tool(params, world::describe),
+            "world/raycast" => self.world_tool(params, world::raycast),
+            "world/overlap" => self.world_tool(params, world::overlap),
+            "world/nearest" => self.world_tool(params, world::nearest),
+            "world/line_of_sight" => self.world_tool(params, world::line_of_sight),
             "world/hash" => self.world_hash(params),
             "snapshot/create" => self.snapshot_create(params),
             "snapshot/restore" => self.snapshot_restore(params),
@@ -434,10 +440,16 @@ impl EngineServer {
         let mut envs = Vec::new();
         for kind in EnvKind::all() {
             let env = AnyEnv::new(kind)?;
+            let semantic_labels: Map<String, Value> = kind
+                .semantic_table()
+                .iter()
+                .map(|(id, label)| (id.to_string(), json!(label)))
+                .collect();
             envs.push(json!({
                 "env_type": kind.label(),
                 "observation_spec": env.observation_spec(),
                 "action_spec": env.action_spec(),
+                "semantic_labels": semantic_labels,
             }));
         }
         Ok(json!({
@@ -448,11 +460,14 @@ impl EngineServer {
                 "vision_gpu": false,
             },
             "envs": envs,
+            "roles": world::role_labels(),
             "methods": [
                 "engine/info", "env/create", "env/reset", "env/step", "env/step_batch",
                 "world/query", "world/hash", "snapshot/create", "snapshot/restore",
                 "snapshot/fork", "sensor/capture", "env/metrics", "env/close", "env/list",
-                "snapshot/list", "snapshot/delete", "search/rollout", "snapshot/diff"
+                "snapshot/list", "snapshot/delete", "search/rollout", "snapshot/diff",
+                "world/describe", "world/raycast", "world/overlap", "world/nearest",
+                "world/line_of_sight"
             ],
             "mcp": {
                 "supported_versions": tools::SUPPORTED_VERSIONS,
@@ -561,6 +576,7 @@ impl EngineServer {
     fn env_reset(&mut self, params: &Value) -> Result<Value, RpcError> {
         let map = as_object(params)?;
         let env_id = required_u64(map, "env_id")?;
+        let format = world::float_format(map)?;
         let slot = self.slot_mut(env_id)?;
         let seed = match optional_u64(map, "seed")? {
             Some(seed) => seed,
@@ -571,7 +587,7 @@ impl EngineServer {
             }
         };
         let outcome = slot.env.reset(seed)?;
-        Ok(json!({
+        Ok(format.apply(json!({
             "env_id": env_id,
             "seed": seed,
             "tick": outcome.tick,
@@ -581,17 +597,19 @@ impl EngineServer {
             "observation": slot.env.observation(),
             "world_hash": outcome.world_hash.to_hex(),
             "events": slot.env.events(),
-        }))
+        })))
     }
 
     fn env_step(&mut self, params: &Value) -> Result<Value, RpcError> {
-        let step = self.validate_step(as_object(params)?, true)?;
+        let map = as_object(params)?;
+        let format = world::float_format(map)?;
+        let step = self.validate_step(map, true)?;
         let max_events = self.limits.max_events;
         let slot = self.slot_mut(step.env_id)?;
         let (response, elapsed, executed) = execute_step(slot, &step, max_events)?;
         self.total_steps = self.total_steps.saturating_add(executed);
         self.total_micros += elapsed;
-        Ok(response)
+        Ok(format.apply(response))
     }
 
     fn validate_step(
@@ -653,6 +671,10 @@ impl EngineServer {
             .ok_or_else(|| {
                 RpcError::invalid_params("batch must be an array of {env_id, action, ticks?}")
             })?;
+        let format = match params.as_object() {
+            Some(map) => world::float_format(map)?,
+            None => FloatFormat::F64,
+        };
         if requests.len() > self.limits.max_batch_len {
             return Err(RpcError::limit(self.limits.max_batch_len, requests.len()));
         }
@@ -726,7 +748,7 @@ impl EngineServer {
         if let Some(error) = failure {
             return Err(error);
         }
-        Ok(json!({"results":results}))
+        Ok(format.apply(json!({"results":results})))
     }
 
     fn search_rollout(&mut self, params: &Value) -> Result<Value, RpcError> {
@@ -952,7 +974,18 @@ impl EngineServer {
     fn world_query(&self, params: &Value) -> Result<Value, RpcError> {
         let map = as_object(params)?;
         let env_id = required_u64(map, "env_id")?;
+        let format = world::float_format(map)?;
+        let fields = world::projection(map)?;
+        let semantic = world::semantic_filter(map)?;
         let slot = self.slot(env_id)?;
+        let sort_origin = map
+            .get("sort_by_distance_from")
+            .map(|value| {
+                let spot = world::spot(value, "sort_by_distance_from")?;
+                world::resolve(&slot.env, &spot, "sort_by_distance_from")
+            })
+            .transpose()?
+            .map(|(origin, _)| origin);
         let mut descriptions = slot.env.entity_descriptions();
         if let Some(raw) = optional_u64(map, "entity_id")? {
             descriptions.retain(|desc| desc.entity.raw() == raw);
@@ -967,6 +1000,9 @@ impl EngineServer {
                 return Err(RpcError::invalid_params("`component` must be a string")
                     .with_data(json!({"expected":"string","got":other})));
             }
+        }
+        if let Some(label) = semantic {
+            descriptions.retain(|desc| engine_envs::semantic_label(desc.semantic) == label);
         }
         let center = map
             .get("center")
@@ -998,31 +1034,32 @@ impl EngineServer {
         }
         let total = descriptions.len();
         let limit = optional_u64(map, "limit")?.unwrap_or(256).clamp(1, 4_096) as usize;
-        descriptions.truncate(limit);
-        let entities: Vec<Value> = descriptions
-            .into_iter()
-            .map(|desc| {
-                let mut flags = Map::new();
-                for (key, value) in desc.flags {
-                    let _ = flags.insert(key.to_string(), json!(value));
-                }
-                json!({
-                    "id": desc.entity.raw(),
-                    "role": desc.role,
-                    "position": desc.position,
-                    "rotation": desc.rotation,
-                    "linvel": desc.linvel,
-                    "semantic": desc.semantic,
-                    "flags": flags,
-                })
-            })
-            .collect();
-        Ok(json!({
+        let entities: Vec<Value> = match sort_origin {
+            Some(origin) => world::sort_by_distance(descriptions, origin)
+                .into_iter()
+                .take(limit)
+                .map(|(desc, distance)| world::query_entry(&desc, fields.as_deref(), distance))
+                .collect(),
+            None => descriptions
+                .iter()
+                .take(limit)
+                .map(|desc| world::query_entry(desc, fields.as_deref(), None))
+                .collect(),
+        };
+        Ok(format.apply(json!({
             "env_id": env_id,
             "tick": slot.env.tick(),
             "count": total,
             "entities": entities,
-        }))
+        })))
+    }
+
+    /// Runs one of the read-only `world/...` methods on a live env.
+    fn world_tool(&self, params: &Value, method: world::WorldMethod) -> Result<Value, RpcError> {
+        let map = as_object(params)?;
+        let env_id = required_u64(map, "env_id")?;
+        let slot = self.slot(env_id)?;
+        method(&slot.env, env_id, map)
     }
 
     fn world_hash(&self, params: &Value) -> Result<Value, RpcError> {
@@ -1683,6 +1720,8 @@ fn component_role(component: &str) -> Result<&'static str, RpcError> {
     match component {
         "agent" | "arena::Agent" | "forage::Agent" => Ok("agent"),
         "goal" | "arena::Goal" => Ok("goal"),
+        "floor" => Ok("floor"),
+        "wall" => Ok("wall"),
         "obstacle" | "arena::Obstacle" => Ok("obstacle"),
         "resource" | "forage::Resource" => Ok("resource"),
         "drop_site" | "forage::DropSite" => Ok("drop_site"),
@@ -3006,6 +3045,25 @@ mod tests {
             "unknown/method",
             "search/rollout",
             "snapshot/diff",
+            "world/describe",
+            "world/raycast",
+            "world/overlap",
+            "world/nearest",
+            "world/line_of_sight",
+        ];
+        let geometry_values = [
+            json!(0),
+            json!(1),
+            json!(-1),
+            json!(0.5),
+            json!(2.5),
+            json!(1e300),
+            json!(-1e300),
+            json!(1e-300),
+            json!(f64::MAX),
+            json!(u64::MAX),
+            json!("x"),
+            Value::Null,
         ];
         let tick_values = [
             Value::Null,
@@ -3131,6 +3189,61 @@ mod tests {
                         }
                     }
                     capture
+                }
+                "world/describe" => {
+                    let formats = [json!("json"), json!("text"), json!("xml"), Value::Null];
+                    let frames = [json!("world"), json!("agent"), json!(1)];
+                    json!({
+                        "env_id": env_id,
+                        "format": formats[rng.pick(formats.len())].clone(),
+                        "frame": frames[rng.pick(frames.len())].clone(),
+                        "agent_index": tick_values[rng.pick(tick_values.len())].clone(),
+                        "k": tick_values[rng.pick(tick_values.len())].clone(),
+                    })
+                }
+                "world/raycast" | "world/overlap" | "world/nearest" | "world/line_of_sight" => {
+                    let mut vector = || -> Value {
+                        let length = if rng.pick(8) == 0 { rng.pick(5) } else { 3 };
+                        Value::Array(
+                            (0..length)
+                                .map(|_| geometry_values[rng.pick(geometry_values.len())].clone())
+                                .collect(),
+                        )
+                    };
+                    let spot = |rng: &mut SplitMix64| -> Value {
+                        if rng.pick(3) == 0 {
+                            json!(1 + rng.pick(30))
+                        } else {
+                            let length = if rng.pick(8) == 0 { 2 } else { 3 };
+                            Value::Array(
+                                (0..length)
+                                    .map(|_| {
+                                        geometry_values[rng.pick(geometry_values.len())].clone()
+                                    })
+                                    .collect(),
+                            )
+                        }
+                    };
+                    match method {
+                        "world/raycast" => json!({
+                            "env_id": env_id, "origin": vector(), "direction": vector(),
+                            "max_distance": geometry_values[rng.pick(geometry_values.len())].clone(),
+                            "exclude": geometry_values[rng.pick(geometry_values.len())].clone(),
+                        }),
+                        "world/overlap" => json!({
+                            "env_id": env_id, "center": vector(),
+                            "radius": geometry_values[rng.pick(geometry_values.len())].clone(),
+                            "half_height": geometry_values[rng.pick(geometry_values.len())].clone(),
+                            "limit": tick_values[rng.pick(tick_values.len())].clone(),
+                        }),
+                        "world/nearest" => json!({
+                            "env_id": env_id, "from": spot(&mut rng),
+                            "k": tick_values[rng.pick(tick_values.len())].clone(),
+                        }),
+                        _ => {
+                            json!({"env_id": env_id, "from": spot(&mut rng), "to": spot(&mut rng)})
+                        }
+                    }
                 }
                 "tools/call" => {
                     let names = [
@@ -3617,7 +3730,7 @@ mod p2m3_tests {
         let agent_id = agent["id"].as_u64().unwrap();
         let static_ids: Vec<_> = entities
             .iter()
-            .filter(|entity| entity["role"] == "obstacle" && entity["flags"]["dynamic"] == 0.0)
+            .filter(|entity| entity["role"] == "floor" || entity["role"] == "wall")
             .map(|entity| entity["id"].as_u64().unwrap())
             .collect();
         assert_eq!(static_ids.len(), 5, "floor and four walls");
@@ -4619,8 +4732,12 @@ mod p2m4_tests {
     }
 
     #[test]
-    fn tools_list_stays_within_16_kb() {
-        const LIMIT: usize = 16 * 1024;
+    fn tools_list_stays_within_budget() {
+        /// The cap of I11: the whole `tools/list` response, both eras, both builds.
+        const LIMIT: usize = 24 * 1024;
+        /// Bytes P3-M2 leaves for the trace and event tools of P3-M3. P3-M3 spends
+        /// this reservation and then lowers or removes this constant.
+        const RESERVED_FOR_P3_M3: usize = 3 * 1024;
         let handshake = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
         let stateless = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/list",
@@ -4631,9 +4748,10 @@ mod p2m4_tests {
         for (era, request) in [("handshake", handshake), ("stateless", stateless.as_str())] {
             let line = server.handle_line(request).unwrap();
             println!(
-                "tools/list era={era} bytes={} tools={} limit={LIMIT}",
+                "tools/list era={era} bytes={} tools={} limit={LIMIT} headroom={}",
                 line.len(),
-                tools::listed_count()
+                tools::listed_count(),
+                LIMIT.saturating_sub(line.len())
             );
             let response: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(
@@ -4644,6 +4762,11 @@ mod p2m4_tests {
             assert!(
                 line.len() <= LIMIT,
                 "{era} tools/list is {} bytes, limit {LIMIT}",
+                line.len()
+            );
+            assert!(
+                line.len() + RESERVED_FOR_P3_M3 <= LIMIT,
+                "{era} tools/list is {} bytes: under {RESERVED_FOR_P3_M3} bytes of the {LIMIT} cap are left for P3-M3",
                 line.len()
             );
         }
@@ -4663,6 +4786,11 @@ mod p2m4_tests {
             "engine_info",
             "env_list",
             "world_query",
+            "world_describe",
+            "world_raycast",
+            "world_overlap",
+            "world_nearest",
+            "world_line_of_sight",
             "world_hash",
             "snapshot_list",
             "snapshot_diff",
@@ -5190,5 +5318,1484 @@ mod p2m4_tests {
             .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
             .unwrap();
         assert_eq!(before, after);
+    }
+}
+
+#[cfg(test)]
+mod p3m2_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use engine_core::SimEnv;
+
+    fn rpc(server: &mut EngineServer, method: &str, params: Value) -> Value {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let line = server.handle_line(&request.to_string()).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn ok(server: &mut EngineServer, method: &str, params: Value) -> Value {
+        let response = rpc(server, method, params);
+        assert!(
+            response.get("error").is_none(),
+            "{method} failed: {response}"
+        );
+        response["result"].clone()
+    }
+
+    fn refused(server: &mut EngineServer, method: &str, params: Value) -> i64 {
+        let response = rpc(server, method, params.clone());
+        let code = response["error"]["code"].as_i64();
+        assert!(
+            code.is_some(),
+            "{method} accepted {params}: {}",
+            response["result"]
+        );
+        code.unwrap()
+    }
+
+    fn create(server: &mut EngineServer, env_type: &str, seed: u64, config: Value) -> u64 {
+        let created = ok(
+            server,
+            "env/create",
+            json!({"env_type": env_type, "seed": seed, "config": config}),
+        );
+        created["env_id"].as_u64().unwrap()
+    }
+
+    /// Integer-derived action, so no std math is involved.
+    fn action(dim: usize, tick: u64) -> Vec<f32> {
+        (0..dim)
+            .map(|slot| (((tick * 7 + slot as u64 * 3) * 7_919) % 17) as f32 / 8.0 - 1.0)
+            .collect()
+    }
+
+    fn step(server: &mut EngineServer, env_id: u64, dim: usize, tick: u64) {
+        let _ = ok(
+            server,
+            "env/step",
+            json!({"env_id": env_id, "action": action(dim, tick)}),
+        );
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        /// Uniform in `[low, high)` with 24 bits, so the value is an exact f32.
+        fn range(&mut self, low: f32, high: f32) -> f32 {
+            let unit = (self.next() >> 40) as f32 / 16_777_216.0;
+            low + (high - low) * unit
+        }
+    }
+
+    fn f32_of(value: &Value) -> f32 {
+        value.as_f64().unwrap() as f32
+    }
+
+    fn query(server: &mut EngineServer, env_id: u64, params: Value) -> Vec<Value> {
+        let mut params = params;
+        params["env_id"] = json!(env_id);
+        ok(server, "world/query", params)["entities"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn describe(server: &mut EngineServer, env_id: u64, extra: Value) -> Value {
+        let mut params = extra;
+        params["env_id"] = json!(env_id);
+        ok(server, "world/describe", params)
+    }
+
+    #[test]
+    fn describe_is_compact_and_reproducible() {
+        let mut server = EngineServer::new();
+        let config = json!({"max_episode_ticks": 100_000});
+        let a = create(&mut server, "physics_arena_3d", 7, config.clone());
+        let b = create(&mut server, "physics_arena_3d", 7, config);
+        let (mut worst_json, mut worst_text) = (0usize, 0usize);
+        for tick in 0..=1_000u64 {
+            let text_a = describe(&mut server, a, json!({"format": "text"}));
+            let text_b = describe(&mut server, b, json!({"format": "text"}));
+            assert_eq!(
+                text_a["text"], text_b["text"],
+                "text diverged at tick {tick}"
+            );
+            assert_eq!(text_a["tick"], tick);
+            let json_a = describe(&mut server, a, json!({}));
+            let json_b = describe(&mut server, b, json!({}));
+            assert_eq!(
+                json_a["description"], json_b["description"],
+                "json diverged at tick {tick}"
+            );
+            if tick % 10 == 0 {
+                for frame in ["world", "agent"] {
+                    let a_text =
+                        describe(&mut server, a, json!({"format": "text", "frame": frame}));
+                    let b_text =
+                        describe(&mut server, b, json!({"format": "text", "frame": frame}));
+                    assert_eq!(
+                        a_text["text"], b_text["text"],
+                        "{frame} frame diverged at tick {tick}"
+                    );
+                }
+            }
+            // The complete tool result, envelope included, is what a planner pays for.
+            let json_bytes = json_a.to_string().len();
+            let text_bytes = text_a.to_string().len();
+            worst_json = worst_json.max(json_bytes);
+            worst_text = worst_text.max(text_bytes);
+            if tick == 0 {
+                println!("describe arena seed 7 tick 0: json {json_bytes} B, text {text_bytes} B");
+                assert!(json_bytes <= 1_500, "json {json_bytes} B");
+                assert!(text_bytes <= 800, "text {text_bytes} B");
+            }
+            if tick < 1_000 {
+                step(&mut server, a, 3, tick);
+                step(&mut server, b, 3, tick);
+            }
+        }
+        println!("describe worst case over 1,001 ticks: json {worst_json} B, text {worst_text} B");
+        assert!(worst_json <= 1_500, "worst json {worst_json} B");
+        assert!(worst_text <= 800, "worst text {worst_text} B");
+        // world/query of everything, for the comparison the milestone quotes.
+        let everything = ok(&mut server, "world/query", json!({"env_id": a}));
+        println!("world/query everything: {} B", everything.to_string().len());
+    }
+
+    /// The independent oracle of the geometry tests: `std` is fine here, the
+    /// engine itself uses libm (D12).
+    #[allow(clippy::disallowed_methods)]
+    fn oracle_bearing(from: [f64; 3], to: [f64; 3]) -> f64 {
+        (to[0] - from[0]).atan2(to[2] - from[2])
+    }
+
+    fn wrapped(angle: f64) -> f64 {
+        let tau = std::f64::consts::TAU;
+        let mut value = angle % tau;
+        if value > std::f64::consts::PI {
+            value -= tau;
+        } else if value <= -std::f64::consts::PI {
+            value += tau;
+        }
+        value
+    }
+
+    fn position(entity: &Value) -> [f64; 3] {
+        let p = &entity["position"];
+        [
+            p[0].as_f64().unwrap(),
+            p[1].as_f64().unwrap(),
+            p[2].as_f64().unwrap(),
+        ]
+    }
+
+    #[test]
+    fn describe_bearing_matches_geometry() {
+        let mut checked = 0;
+        for seed in 1..=20u64 {
+            let mut server = EngineServer::new();
+            let env_id = create(&mut server, "physics_arena_3d", seed, json!({}));
+            for tick in 0..(seed % 5) * 7 {
+                step(&mut server, env_id, 3, tick);
+            }
+            let agent = query(&mut server, env_id, json!({"component": "agent"}));
+            let goal = query(&mut server, env_id, json!({"component": "goal"}));
+            let (from, to) = (position(&agent[0]), position(&goal[0]));
+            let expected = oracle_bearing(from, to);
+            let world = describe(&mut server, env_id, json!({"frame": "world"}));
+            let shown = world["description"]["goal"]["bearing"].as_f64().unwrap();
+            assert!(
+                wrapped(shown - expected).abs() < 0.01,
+                "seed {seed}: bearing {shown} vs atan2 {expected}"
+            );
+            let planar = ((to[0] - from[0]).powi(2) + (to[2] - from[2]).powi(2)).sqrt();
+            let distance = world["description"]["goal"]["dist"].as_f64().unwrap();
+            assert!(
+                (distance - planar).abs() < 0.01,
+                "seed {seed}: {distance} vs {planar}"
+            );
+            assert_eq!(world["description"]["goal"]["id"], goal[0]["id"]);
+            // In the agent frame the same bearing is measured from the heading.
+            let yaw = world["description"]["agent"]["yaw"].as_f64().unwrap();
+            let relative = describe(&mut server, env_id, json!({"frame": "agent"}));
+            let shown = relative["description"]["goal"]["bearing"].as_f64().unwrap();
+            assert!(
+                wrapped(shown - (expected - yaw)).abs() < 0.01,
+                "seed {seed}: relative bearing {shown} vs {}",
+                expected - yaw
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 20);
+        // Every forage agent sees the drop site from its own position.
+        let mut server = EngineServer::new();
+        let env_id = create(&mut server, "multi_agent_forage", 4, json!({}));
+        let agents = query(&mut server, env_id, json!({"component": "agent"}));
+        let site = query(&mut server, env_id, json!({"component": "drop_site"}));
+        assert_eq!(agents.len(), 4);
+        for (index, agent) in agents.iter().enumerate() {
+            let expected = oracle_bearing(position(agent), position(&site[0]));
+            let shown = describe(&mut server, env_id, json!({"agent_index": index}));
+            let bearing = shown["description"]["drop_site"]["bearing"]
+                .as_f64()
+                .unwrap();
+            assert!(wrapped(bearing - expected).abs() < 0.01, "agent {index}");
+            assert_eq!(shown["description"]["agent"]["id"], agent["id"]);
+        }
+    }
+
+    #[test]
+    fn raycast_tool_matches_physics() {
+        let mut server = EngineServer::new();
+        let env_id = create(&mut server, "physics_arena_3d", 7, json!({}));
+        let mut local = AnyEnv::new(EnvKind::PhysicsArena3d).unwrap();
+        local.reset(7).unwrap();
+        let agent = local.agent_entity(0).unwrap();
+        let mut rng = SplitMix64(0x7a11_c457);
+        let (mut rays, mut hits) = (0usize, 0usize);
+        for phase in 0..2u64 {
+            if phase == 1 {
+                // After stepping the broad phase is built: the BVH path.
+                for tick in 0..30 {
+                    step(&mut server, env_id, 3, tick);
+                    local.step(&action(3, tick)).unwrap();
+                }
+                let remote = ok(&mut server, "world/hash", json!({"env_id": env_id}));
+                assert_eq!(remote["world_hash"], local.world_hash().to_hex());
+            }
+            for _ in 0..500 {
+                let origin = [
+                    rng.range(-12.0, 12.0),
+                    rng.range(0.1, 3.0),
+                    rng.range(-12.0, 12.0),
+                ];
+                let direction = [
+                    rng.range(-1.0, 1.0),
+                    rng.range(-0.5, 0.5),
+                    rng.range(-1.0, 1.0),
+                ];
+                let max_distance = rng.range(0.5, 30.0);
+                let exclude = rng.next().is_multiple_of(3).then_some(agent);
+                let mut arguments = json!({
+                    "env_id": env_id, "origin": origin,
+                    "direction": direction, "max_distance": max_distance,
+                });
+                if let Some(entity) = exclude {
+                    arguments["exclude"] = json!(entity.raw());
+                }
+                let result = ok(&mut server, "world/raycast", arguments);
+                let expected = local
+                    .physics()
+                    .raycast(origin, direction, max_distance, true, exclude)
+                    .unwrap();
+                rays += 1;
+                assert_eq!(result["hit"], expected.is_some());
+                let Some(hit) = expected else { continue };
+                hits += 1;
+                assert_eq!(result["entity_id"], hit.entity.raw());
+                assert_eq!(
+                    f32_of(&result["distance"]).to_bits(),
+                    hit.distance.to_bits(),
+                    "distance bits for ray {rays}"
+                );
+                for axis in 0..3 {
+                    assert_eq!(
+                        f32_of(&result["point"][axis]).to_bits(),
+                        hit.point[axis].to_bits()
+                    );
+                    assert_eq!(
+                        f32_of(&result["normal"][axis]).to_bits(),
+                        hit.normal[axis].to_bits()
+                    );
+                }
+                assert_eq!(
+                    result["role"],
+                    local.role_of(hit.entity).unwrap().label(),
+                    "role of the hit"
+                );
+            }
+        }
+        println!("raycast tool vs PhysicsWorld::raycast: {rays} rays, {hits} hits, all bit-equal");
+        assert_eq!(rays, 1_000);
+        assert!(hits >= 100 && hits < rays, "{hits} hits of {rays}");
+    }
+
+    #[test]
+    fn specs_are_named() {
+        let mut server = EngineServer::new();
+        let info = ok(&mut server, "engine/info", json!({}));
+        let envs = info["envs"].as_array().unwrap();
+        assert_eq!(envs.len(), 2);
+        for env in envs {
+            let table = env["semantic_labels"].as_object().unwrap();
+            assert_eq!(table["0"], "none");
+            assert_eq!(table["1"], "structure");
+            for label in table.values() {
+                assert!(
+                    engine_envs::SEMANTIC_LABELS.contains(&label.as_str().unwrap()),
+                    "{label}"
+                );
+            }
+            let action = &env["action_spec"];
+            let dim = action["dim"].as_u64().unwrap() as usize;
+            assert_eq!(action["names"].as_array().unwrap().len(), dim);
+            assert_eq!(action["units"].as_array().unwrap().len(), dim);
+        }
+        assert_eq!(envs[0]["semantic_labels"]["4"], "agent");
+        assert_eq!(envs[1]["semantic_labels"]["5"], "resource");
+        assert_eq!(envs[1]["semantic_labels"]["6"], "agent");
+
+        for (kind, config, agents) in [
+            ("physics_arena_3d", json!({}), 1usize),
+            ("multi_agent_forage", json!({}), 4),
+            ("multi_agent_forage", json!({"num_agents": 2}), 2),
+            ("multi_agent_forage", json!({"num_agents": 8}), 8),
+        ] {
+            let created = ok(
+                &mut server,
+                "env/create",
+                json!({"env_type": kind, "seed": 1, "config": config}),
+            );
+            let action = &created["action_spec"];
+            let dim = action["dim"].as_u64().unwrap() as usize;
+            let names = action["names"].as_array().unwrap();
+            assert_eq!(names.len(), dim, "{kind}: action_spec.names.len() == dim");
+            assert_eq!(action["units"].as_array().unwrap().len(), dim);
+            let mut unique: Vec<_> = names.iter().map(|name| name.as_str().unwrap()).collect();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(unique.len(), dim, "action names are distinct");
+            let observation = &created["observation_spec"];
+            let fields = observation["fields"].as_array().unwrap();
+            let total: u64 = fields
+                .iter()
+                .map(|field| field["len"].as_u64().unwrap())
+                .sum();
+            assert_eq!(observation["dim"], total);
+            assert_eq!(
+                created["observation"].as_array().unwrap().len() as u64,
+                total
+            );
+            if kind == "physics_arena_3d" {
+                assert_eq!(dim, 3);
+                assert_eq!(observation["dim"], 29, "the arena layout did not move");
+                let names: Vec<_> = fields.iter().map(|field| field["name"].clone()).collect();
+                assert_eq!(names, [json!("lidar"), json!("ego"), json!("target")]);
+                assert_eq!(fields[0]["low"], 0.0);
+                assert_eq!(fields[0]["high"], 1.0);
+                assert_eq!(fields[0]["unit"], "frac");
+            } else {
+                assert_eq!(fields.len(), agents, "one field per agent");
+                assert_eq!(dim, agents * 3);
+                assert_eq!(
+                    observation["dim"],
+                    agents * 23,
+                    "the forage layout did not move"
+                );
+                for (index, field) in fields.iter().enumerate() {
+                    assert_eq!(field["name"], format!("agent_{index}"));
+                    assert_eq!(field["offset"], index * 23);
+                    assert_eq!(field["len"], 23);
+                    assert_eq!(field["labels"].as_array().unwrap().len(), 23);
+                    assert_eq!(field["unit"], "mixed");
+                }
+            }
+            let _ = ok(
+                &mut server,
+                "env/close",
+                json!({"env_id": created["env_id"]}),
+            );
+        }
+    }
+
+    #[test]
+    fn float_format_f32_shrinks_env_step() {
+        let mut server = EngineServer::new();
+        let wide_id = create(&mut server, "physics_arena_3d", 7, json!({}));
+        let narrow_id = create(&mut server, "physics_arena_3d", 7, json!({}));
+        let request = |env_id: u64, format: Option<&str>| {
+            let mut params = json!({"env_id": env_id, "action": [0.5, 0.0, 0.1]});
+            if let Some(format) = format {
+                params["float_format"] = json!(format);
+            }
+            params
+        };
+        let wide = ok(&mut server, "env/step", request(wide_id, None));
+        let narrow = ok(&mut server, "env/step", request(narrow_id, Some("f32")));
+        let (wide_bytes, narrow_bytes) = (wide.to_string().len(), narrow.to_string().len());
+        println!(
+            "arena env/step result: f64 {wide_bytes} B, f32 {narrow_bytes} B ({:.1}% smaller)",
+            100.0 * (wide_bytes - narrow_bytes) as f64 / wide_bytes as f64
+        );
+        // The roadmap's target is 350 B against "today's 463 B", a 24.4% cut. The
+        // baseline moved to 700 B when the lidar began returning real distances
+        // (P1-M2), so the target is checked as the ratio it states.
+        assert!(
+            narrow_bytes * 463 <= wide_bytes * 350,
+            "f32 is {narrow_bytes} B against {wide_bytes} B"
+        );
+        // Lossless: every f32 reads back bit-for-bit, and nothing else differs.
+        assert_eq!(wide["world_hash"], narrow["world_hash"]);
+        assert_eq!(wide["events"], narrow["events"]);
+        let (wide_obs, narrow_obs) = (
+            wide["observation"].as_array().unwrap(),
+            narrow["observation"].as_array().unwrap(),
+        );
+        assert_eq!(wide_obs.len(), 29);
+        for (a, b) in wide_obs.iter().zip(narrow_obs) {
+            assert_eq!(f32_of(a).to_bits(), f32_of(b).to_bits());
+        }
+        assert_eq!(
+            f32_of(&wide["reward"]).to_bits(),
+            f32_of(&narrow["reward"]).to_bits()
+        );
+        // The same switch on the other tools that return f32 values.
+        let reset_wide = ok(
+            &mut server,
+            "env/reset",
+            json!({"env_id": wide_id, "seed": 3}),
+        );
+        let reset_narrow = ok(
+            &mut server,
+            "env/reset",
+            json!({"env_id": narrow_id, "seed": 3, "float_format": "f32"}),
+        );
+        assert!(reset_narrow.to_string().len() < reset_wide.to_string().len());
+        let all_wide = ok(&mut server, "world/query", json!({"env_id": wide_id}));
+        let all_narrow = ok(
+            &mut server,
+            "world/query",
+            json!({"env_id": narrow_id, "float_format": "f32"}),
+        );
+        assert!(all_narrow.to_string().len() < all_wide.to_string().len());
+        assert_eq!(
+            f32_of(&all_wide["entities"][3]["position"][1]).to_bits(),
+            f32_of(&all_narrow["entities"][3]["position"][1]).to_bits()
+        );
+        let batch = ok(
+            &mut server,
+            "env/step_batch",
+            json!({"batch": [{"env_id": wide_id, "action": [0.1, 0.0, 0.0]}], "float_format": "f32"}),
+        );
+        assert!(batch["results"][0]["reward"].is_number());
+        // A bad value is refused before anything runs.
+        let tick = ok(&mut server, "world/hash", json!({"env_id": wide_id}))["tick"].clone();
+        for bad in [json!("f16"), json!(32), Value::Null, json!(true)] {
+            let mut params = request(wide_id, None);
+            params["float_format"] = bad;
+            assert_eq!(refused(&mut server, "env/step", params), -32602);
+        }
+        assert_eq!(
+            ok(&mut server, "world/hash", json!({"env_id": wide_id}))["tick"],
+            tick,
+            "a refused step must not advance the env"
+        );
+    }
+
+    #[test]
+    fn world_query_projects_filters_and_sorts() {
+        let mut server = EngineServer::new();
+        for kind in ["physics_arena_3d", "multi_agent_forage"] {
+            let env_id = create(&mut server, kind, 5, json!({}));
+            let dim = if kind == "physics_arena_3d" { 3 } else { 12 };
+            for tick in 0..12 {
+                step(&mut server, env_id, dim, tick);
+            }
+            let everything = query(
+                &mut server,
+                env_id,
+                json!({"fields": ["id", "role", "body", "semantic"]}),
+            );
+            let slot = server.envs.get(&env_id).unwrap();
+            let bodies = everything
+                .iter()
+                .filter(|entity| entity["body"] == true)
+                .count();
+            assert_eq!(
+                bodies,
+                slot.env.physics().len(),
+                "{kind}: world/query bodies == PhysicsWorld::len()"
+            );
+            assert_eq!(everything.len(), slot.env.entity_count());
+            for entity in &everything {
+                assert_eq!(entity["body"] == true, entity["semantic"] != 0, "{kind}");
+                assert!(
+                    entity.get("position").is_none(),
+                    "projection keeps only what was asked"
+                );
+            }
+            let roles: Vec<&str> = everything
+                .iter()
+                .map(|entity| entity["role"].as_str().unwrap())
+                .collect();
+            assert!(
+                roles.contains(&"floor") && roles.contains(&"wall"),
+                "{kind}: structure is queryable"
+            );
+            assert_eq!(roles.iter().filter(|role| **role == "wall").count(), 4);
+
+            let walls = query(
+                &mut server,
+                env_id,
+                json!({"component": "wall", "fields": ["id", "role"]}),
+            );
+            assert_eq!(walls.len(), 4);
+            assert!(walls.iter().all(|wall| wall["role"] == "wall"));
+
+            let structure = query(
+                &mut server,
+                env_id,
+                json!({"semantic": "structure", "fields": ["role"]}),
+            );
+            assert_eq!(structure.len(), 5, "floor and four walls");
+            let markers = query(
+                &mut server,
+                env_id,
+                json!({"semantic": "none", "fields": ["role"]}),
+            );
+            assert_eq!(
+                markers.len(),
+                if kind == "physics_arena_3d" { 1 } else { 2 }
+            );
+            let agents = query(
+                &mut server,
+                env_id,
+                json!({"semantic": "agent", "fields": ["role"]}),
+            );
+            assert!(!agents.is_empty());
+            assert!(agents.iter().all(|entity| entity["role"] == "agent"));
+
+            // Sorted by distance from the first agent, ties by id, with the distance shown.
+            let first = query(&mut server, env_id, json!({"component": "agent"}))[0].clone();
+            let sorted = query(
+                &mut server,
+                env_id,
+                json!({"sort_by_distance_from": first["id"], "limit": 6,
+                       "fields": ["id", "role", "distance"]}),
+            );
+            assert_eq!(sorted.len(), 6);
+            assert_eq!(sorted[0]["id"], first["id"], "the agent is at distance 0");
+            assert_eq!(f32_of(&sorted[0]["distance"]), 0.0);
+            let distances: Vec<f32> = sorted
+                .iter()
+                .map(|entity| f32_of(&entity["distance"]))
+                .collect();
+            assert!(
+                distances.windows(2).all(|pair| pair[0] <= pair[1]),
+                "{distances:?}"
+            );
+            // The same order from a point, and the default entry has the distance too.
+            let from_point = query(
+                &mut server,
+                env_id,
+                json!({"sort_by_distance_from": first["position"], "limit": 6}),
+            );
+            assert_eq!(from_point[0]["id"], first["id"]);
+            assert!(from_point[0].get("distance").is_some());
+            assert_eq!(from_point[0]["flags"], first["flags"]);
+            // Entities without a position come last.
+            let all_sorted = query(
+                &mut server,
+                env_id,
+                json!({"sort_by_distance_from": first["id"], "fields": ["position"]}),
+            );
+            if let Some(index) = all_sorted
+                .iter()
+                .position(|entity| entity["position"].is_null())
+            {
+                assert!(all_sorted[index..]
+                    .iter()
+                    .all(|entity| entity["position"].is_null()));
+            }
+
+            // Default output is unchanged: seven keys, no body, no distance.
+            let plain = query(&mut server, env_id, json!({"limit": 1}));
+            let mut keys: Vec<&str> = plain[0]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["flags", "id", "linvel", "position", "role", "rotation", "semantic"]
+            );
+        }
+        // Strict: the new parameters reject what they cannot honour.
+        let env_id = create(&mut server, "physics_arena_3d", 5, json!({}));
+        for bad in [
+            json!({"fields": []}),
+            json!({"fields": ["id", "id"]}),
+            json!({"fields": ["bogus"]}),
+            json!({"fields": "id"}),
+            json!({"fields": null}),
+            json!({"semantic": "bogus"}),
+            json!({"semantic": null}),
+            json!({"semantic": 4}),
+            json!({"sort_by_distance_from": [1, 2]}),
+            json!({"sort_by_distance_from": 0}),
+            json!({"sort_by_distance_from": 99_999}),
+            json!({"sort_by_distance_from": null}),
+            json!({"float_format": "f16"}),
+        ] {
+            let mut params = bad.clone();
+            params["env_id"] = json!(env_id);
+            assert_eq!(refused(&mut server, "world/query", params), -32602, "{bad}");
+        }
+    }
+
+    #[test]
+    fn overlap_nearest_and_line_of_sight_agree_with_the_world() {
+        let mut server = EngineServer::new();
+        let env_id = create(&mut server, "physics_arena_3d", 7, json!({}));
+        let mut local = AnyEnv::new(EnvKind::PhysicsArena3d).unwrap();
+        local.reset(7).unwrap();
+        for tick in 0..20 {
+            step(&mut server, env_id, 3, tick);
+            local.step(&action(3, tick)).unwrap();
+        }
+        let agent = query(&mut server, env_id, json!({"component": "agent"}))[0].clone();
+        let agent_id = agent["id"].as_u64().unwrap();
+
+        // world/overlap: the same entities, in the same order, as the physics query.
+        for (half_height, radius) in [
+            (None, 1.0f32),
+            (None, 4.5),
+            (Some(0.5f32), 0.6),
+            (Some(1.0), 3.0),
+        ] {
+            let mut expected = Vec::new();
+            let center = [
+                f32_of(&agent["position"][0]),
+                f32_of(&agent["position"][1]),
+                f32_of(&agent["position"][2]),
+            ];
+            match half_height {
+                None => local
+                    .physics()
+                    .overlap_sphere(center, radius, &mut expected, None)
+                    .unwrap(),
+                Some(half) => local
+                    .physics()
+                    .overlap_capsule_y(center, half, radius, &mut expected, None)
+                    .unwrap(),
+            }
+            let mut arguments = json!({"env_id": env_id, "center": center, "radius": radius});
+            if let Some(half) = half_height {
+                arguments["half_height"] = json!(half);
+            }
+            let result = ok(&mut server, "world/overlap", arguments.clone());
+            let ids: Vec<u64> = result["entities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["id"].as_u64().unwrap())
+                .collect();
+            assert_eq!(ids, expected.iter().map(|e| e.raw()).collect::<Vec<_>>());
+            assert_eq!(result["count"], expected.len());
+            assert!(ids.contains(&agent_id), "the agent overlaps its own centre");
+            arguments["exclude"] = json!(agent_id);
+            let without = ok(&mut server, "world/overlap", arguments.clone());
+            assert_eq!(
+                without["count"].as_u64().unwrap() + 1,
+                result["count"].as_u64().unwrap()
+            );
+            arguments["limit"] = json!(1);
+            let limited = ok(&mut server, "world/overlap", arguments);
+            assert_eq!(limited["entities"].as_array().unwrap().len(), 1);
+            assert_eq!(limited["count"], without["count"]);
+        }
+        let floor = query(&mut server, env_id, json!({"component": "floor"}));
+        let touching = ok(
+            &mut server,
+            "world/overlap",
+            json!({"env_id": env_id, "center": [0, 0.0, 0], "radius": 0.5}),
+        );
+        assert!(touching["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == floor[0]["id"] && e["role"] == "floor"));
+
+        // world/nearest: sorted by distance, never the origin entity, role filter honoured.
+        let nearest = ok(
+            &mut server,
+            "world/nearest",
+            json!({"env_id": env_id, "from": agent_id, "k": 5}),
+        );
+        let entities = nearest["entities"].as_array().unwrap();
+        assert_eq!(entities.len(), 5);
+        assert!(entities.iter().all(|e| e["id"] != agent["id"]));
+        let distances: Vec<f32> = entities.iter().map(|e| f32_of(&e["distance"])).collect();
+        assert!(distances.windows(2).all(|pair| pair[0] <= pair[1]));
+        let obstacles = ok(
+            &mut server,
+            "world/nearest",
+            json!({"env_id": env_id, "from": agent["position"], "component": "obstacle", "k": 64}),
+        );
+        let all_obstacles = query(&mut server, env_id, json!({"component": "obstacle"}));
+        assert_eq!(obstacles["count"], all_obstacles.len());
+        assert!(obstacles["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["role"] == "obstacle"));
+        let goal = query(&mut server, env_id, json!({"component": "goal"}))[0].clone();
+        let to_goal = ok(
+            &mut server,
+            "world/nearest",
+            json!({"env_id": env_id, "from": agent_id, "component": "goal"}),
+        );
+        assert_eq!(to_goal["entities"][0]["id"], goal["id"]);
+        let ranked = query(
+            &mut server,
+            env_id,
+            json!({"sort_by_distance_from": agent_id, "fields": ["id"], "limit": 3}),
+        );
+        assert_eq!(
+            nearest["entities"][0]["id"], ranked[1]["id"],
+            "nearest agrees with the query sort"
+        );
+
+        // world/line_of_sight: clear in the open, blocked by a wall, never by the source.
+        let clear = ok(
+            &mut server,
+            "world/line_of_sight",
+            json!({"env_id": env_id, "from": [0.0, 2.5, 0.0], "to": [0.0, 2.5, 0.5]}),
+        );
+        assert_eq!(clear["visible"], true);
+        assert!(clear.get("blocker").is_none());
+        // Eight targets outside the arena: every line is blocked by an obstacle or
+        // a wall, and the blocker is exactly what the physics ray reports.
+        let agent_position = [
+            f32_of(&agent["position"][0]),
+            f32_of(&agent["position"][1]),
+            f32_of(&agent["position"][2]),
+        ];
+        let mut wall_blocks = 0;
+        for (x, z) in [
+            (14.0f32, 0.0f32),
+            (-14.0, 0.0),
+            (0.0, 14.0),
+            (0.0, -14.0),
+            (12.0, 12.0),
+            (-12.0, 12.0),
+            (12.0, -12.0),
+            (-12.0, -12.0),
+        ] {
+            let target = [x, 0.5, z];
+            let through = ok(
+                &mut server,
+                "world/line_of_sight",
+                json!({"env_id": env_id, "from": agent_id, "to": target}),
+            );
+            assert_eq!(through["visible"], false, "{target:?}");
+            let delta = [
+                target[0] - agent_position[0],
+                target[1] - agent_position[1],
+                target[2] - agent_position[2],
+            ];
+            let hit = local
+                .physics()
+                .raycast(
+                    agent_position,
+                    delta,
+                    through["distance"].as_f64().unwrap() as f32,
+                    true,
+                    local.agent_entity(0),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(through["blocker"]["id"], hit.entity.raw());
+            assert_eq!(
+                through["blocker"]["role"],
+                local.role_of(hit.entity).unwrap().label()
+            );
+            assert_eq!(
+                f32_of(&through["blocker"]["distance"]).to_bits(),
+                hit.distance.to_bits()
+            );
+            let distance = f32_of(&through["blocker"]["distance"]);
+            assert!(distance > 0.0 && distance < f32_of(&through["distance"]));
+            if through["blocker"]["role"] == "wall" {
+                wall_blocks += 1;
+            }
+        }
+        assert!(wall_blocks >= 1, "no line was blocked by a wall");
+        let same = ok(
+            &mut server,
+            "world/line_of_sight",
+            json!({"env_id": env_id, "from": [1, 1, 1], "to": [1, 1, 1]}),
+        );
+        assert_eq!(same["visible"], true);
+        assert_eq!(same["distance"], 0.0);
+        // A body that is the target counts as reached, not as its own blocker.
+        let obstacle = all_obstacles[0].clone();
+        let seen = ok(
+            &mut server,
+            "world/line_of_sight",
+            json!({"env_id": env_id, "from": [0.0, 12.0, 0.0], "to": obstacle["id"]}),
+        );
+        assert_eq!(seen["visible"], true, "{seen}");
+    }
+
+    /// `world/line_of_sight` between two entities or points, as a bool.
+    fn sees(server: &mut EngineServer, env_id: u64, from: &Value, to: &Value) -> bool {
+        let result = ok(
+            server,
+            "world/line_of_sight",
+            json!({"env_id": env_id, "from": from, "to": to}),
+        );
+        result["visible"].as_bool().unwrap()
+    }
+
+    #[test]
+    fn line_of_sight_answers_the_same_from_either_end() {
+        let mut server = EngineServer::new();
+        // The goal and the drop site are bodyless markers on the floor, at y = 0,
+        // where a cast that starts exactly on the floor top used to hit it at
+        // distance 0 and call the line blocked from the marker only.
+        let (mut marker_pairs, mut visible_pairs, mut blocked_pairs) = (0u32, 0u32, 0u32);
+        for (kind, dim, marker) in [
+            ("physics_arena_3d", 3, "goal"),
+            ("multi_agent_forage", 12, "drop_site"),
+        ] {
+            for seed in [1u64, 2, 3, 7, 11, 19, 42, 101] {
+                let env_id = create(&mut server, kind, seed, json!({}));
+                for tick in 0..=30u64 {
+                    if tick % 10 == 0 {
+                        let spots: Vec<(Value, bool)> = query(
+                            &mut server,
+                            env_id,
+                            json!({"fields": ["role", "body", "position"]}),
+                        )
+                        .into_iter()
+                        .filter(|entity| {
+                            !entity["position"].is_null()
+                                && !matches!(
+                                    entity["role"].as_str().unwrap(),
+                                    "floor" | "wall" | "team_score"
+                                )
+                        })
+                        .map(|entity| (entity["id"].clone(), entity["role"] == marker))
+                        .collect();
+                        assert!(spots.iter().any(|(_, is_marker)| *is_marker));
+                        for (index, (a, a_is_marker)) in spots.iter().enumerate() {
+                            for (b, b_is_marker) in &spots[index + 1..] {
+                                let forward = sees(&mut server, env_id, a, b);
+                                let backward = sees(&mut server, env_id, b, a);
+                                assert_eq!(
+                                    forward, backward,
+                                    "{kind} seed {seed} tick {tick}: {a} to {b} is {forward}, \
+                                     {b} to {a} is {backward}"
+                                );
+                                if *a_is_marker || *b_is_marker {
+                                    marker_pairs += 1;
+                                }
+                                if forward {
+                                    visible_pairs += 1;
+                                } else {
+                                    blocked_pairs += 1;
+                                }
+                            }
+                        }
+                    }
+                    step(&mut server, env_id, dim, tick);
+                }
+            }
+        }
+        println!(
+            "line of sight symmetric over {marker_pairs} marker pairs ({visible_pairs} visible, \
+             {blocked_pairs} blocked pairs in all)"
+        );
+        // The check must not be vacuous: markers were paired, and both answers occur.
+        assert!(marker_pairs > 100);
+        assert!(visible_pairs > 0 && blocked_pairs > 0);
+
+        // A point on the floor surface sees the point above it, from either end,
+        // and a point that is deeper than the tolerance under it does not.
+        let env_id = create(&mut server, "physics_arena_3d", 7, json!({}));
+        let mut free = 0;
+        for x in [-8.0f32, -6.5, -3.0, 0.5, 3.5, 6.0, 8.0] {
+            for z in [-8.0f32, -2.0, 4.5, 8.0] {
+                let clear = ok(
+                    &mut server,
+                    "world/overlap",
+                    json!({"env_id": env_id, "center": [x, 1.0, z], "radius": 0.9}),
+                );
+                if clear["count"] != 0 {
+                    continue;
+                }
+                free += 1;
+                let (floor, up) = (json!([x, 0.0, z]), json!([x, 1.0, z]));
+                assert!(sees(&mut server, env_id, &floor, &up), "{x} {z} up");
+                assert!(sees(&mut server, env_id, &up, &floor), "{x} {z} down");
+                let slanted = json!([x + 0.5, 1.0, z]);
+                assert!(sees(&mut server, env_id, &floor, &slanted));
+                assert!(sees(&mut server, env_id, &slanted, &floor));
+                // Half a millimetre into the floor is still contact...
+                let grazing = json!([x, -0.0005, z]);
+                assert!(sees(&mut server, env_id, &grazing, &up), "{x} {z} grazing");
+                assert!(sees(&mut server, env_id, &up, &grazing), "{x} {z} grazing");
+                // ...but 5 cm into it, or under it, is behind the floor, both ways.
+                for depth in [-0.05f32, -0.5] {
+                    let under = json!([x, depth, z]);
+                    assert!(!sees(&mut server, env_id, &up, &under), "{x} {z} {depth}");
+                    assert!(!sees(&mut server, env_id, &under, &up), "{x} {z} {depth}");
+                }
+            }
+        }
+        assert!(free >= 5, "only {free} free points on the floor");
+        // Agent to marker names the same answer through the tool's blocker too.
+        let goal = query(&mut server, env_id, json!({"component": "goal"}))[0].clone();
+        let agent = query(&mut server, env_id, json!({"component": "agent"}))[0].clone();
+        let from_goal = ok(
+            &mut server,
+            "world/line_of_sight",
+            json!({"env_id": env_id, "from": goal["id"], "to": agent["id"]}),
+        );
+        let from_agent = ok(
+            &mut server,
+            "world/line_of_sight",
+            json!({"env_id": env_id, "from": agent["id"], "to": goal["id"]}),
+        );
+        assert_eq!(from_goal["visible"], from_agent["visible"]);
+        assert_ne!(
+            from_goal["blocker"]["role"], "floor",
+            "the floor under the marker is contact, not a blocker"
+        );
+    }
+
+    #[test]
+    fn world_tools_refuse_what_they_cannot_honour() {
+        let mut server = EngineServer::new();
+        let env_id = create(&mut server, "physics_arena_3d", 3, json!({}));
+        let forage = create(&mut server, "multi_agent_forage", 3, json!({}));
+        let e = json!(env_id);
+        let cases: Vec<(&str, Value)> = vec![
+            ("world/describe", json!({"env_id": e, "format": "xml"})),
+            ("world/describe", json!({"env_id": e, "format": null})),
+            ("world/describe", json!({"env_id": e, "frame": "sky"})),
+            ("world/describe", json!({"env_id": e, "agent_index": 1})),
+            ("world/describe", json!({"env_id": e, "agent_index": -1})),
+            ("world/describe", json!({"env_id": e, "k": 17})),
+            ("world/describe", json!({"env_id": e, "k": 1.5})),
+            ("world/describe", json!({"env_id": e, "k": null})),
+            ("world/describe", json!({"env_id": e, "bogus": 1})),
+            (
+                "world/raycast",
+                json!({"env_id": e, "direction": [0, 0, 1]}),
+            ),
+            ("world/raycast", json!({"env_id": e, "origin": [0, 1, 0]})),
+            (
+                "world/raycast",
+                json!({"env_id": e, "origin": [0, 1], "direction": [0, 0, 1]}),
+            ),
+            (
+                "world/raycast",
+                json!({"env_id": e, "origin": [0, "x", 0], "direction": [0, 0, 1]}),
+            ),
+            (
+                "world/raycast",
+                json!({"env_id": e, "origin": [0, 1, 0], "direction": [0, 0, 0]}),
+            ),
+            (
+                "world/raycast",
+                json!({"env_id": e, "origin": [0, 1, 0], "direction": [0, 0, 1], "max_distance": 0}),
+            ),
+            (
+                "world/raycast",
+                json!({"env_id": e, "origin": [0, 1, 0], "direction": [0, 0, 1], "max_distance": -1}),
+            ),
+            (
+                "world/raycast",
+                json!({"env_id": e, "origin": [0, 1, 0], "direction": [0, 0, 1], "max_distance": 10001}),
+            ),
+            (
+                "world/raycast",
+                json!({"env_id": e, "origin": [0, 1, 0], "direction": [0, 0, 1], "max_distance": null}),
+            ),
+            (
+                "world/raycast",
+                json!({"env_id": e, "origin": [0, 1, 0], "direction": [0, 0, 1], "exclude": 0}),
+            ),
+            (
+                "world/raycast",
+                json!({"env_id": e, "origin": [0, 1, 0], "direction": [0, 0, 1], "bogus": 1}),
+            ),
+            ("world/overlap", json!({"env_id": e, "center": [0, 0, 0]})),
+            ("world/overlap", json!({"env_id": e, "radius": 1})),
+            (
+                "world/overlap",
+                json!({"env_id": e, "center": [0, 0, 0], "radius": 0}),
+            ),
+            (
+                "world/overlap",
+                json!({"env_id": e, "center": [0, 0, 0], "radius": 10001}),
+            ),
+            (
+                "world/overlap",
+                json!({"env_id": e, "center": [0, 0, 0], "radius": 1, "half_height": -1}),
+            ),
+            (
+                "world/overlap",
+                json!({"env_id": e, "center": [0, 0, 0], "radius": 1, "limit": 0}),
+            ),
+            (
+                "world/overlap",
+                json!({"env_id": e, "center": [0, 0, 0], "radius": 1, "limit": 4097}),
+            ),
+            ("world/nearest", json!({"env_id": e})),
+            ("world/nearest", json!({"env_id": e, "from": [1, 2]})),
+            ("world/nearest", json!({"env_id": e, "from": 0})),
+            ("world/nearest", json!({"env_id": e, "from": 99_999})),
+            (
+                "world/nearest",
+                json!({"env_id": e, "from": [0, 0, 0], "component": "bogus"}),
+            ),
+            (
+                "world/nearest",
+                json!({"env_id": e, "from": [0, 0, 0], "component": "arena::Agent"}),
+            ),
+            (
+                "world/nearest",
+                json!({"env_id": e, "from": [0, 0, 0], "k": 0}),
+            ),
+            (
+                "world/nearest",
+                json!({"env_id": e, "from": [0, 0, 0], "k": 65}),
+            ),
+            (
+                "world/line_of_sight",
+                json!({"env_id": e, "from": [0, 0, 0]}),
+            ),
+            ("world/line_of_sight", json!({"env_id": e, "to": [0, 0, 0]})),
+            (
+                "world/line_of_sight",
+                json!({"env_id": e, "from": [0, 0, 0], "to": 99_999}),
+            ),
+            (
+                "world/line_of_sight",
+                json!({"env_id": e, "from": [0, 0, 0], "to": [1, 1]}),
+            ),
+            (
+                "world/line_of_sight",
+                json!({"env_id": 99_999, "from": [0, 0, 0], "to": [1, 1, 1]}),
+            ),
+        ];
+        for (method, params) in cases {
+            let code = refused(&mut server, method, params.clone());
+            let expected = if params["env_id"] == 99_999 {
+                -32002
+            } else {
+                -32602
+            };
+            assert_eq!(code, expected, "{method} {params}");
+        }
+        // The forage observer index is bounded by its own agent count.
+        let _ = describe(&mut server, forage, json!({"agent_index": 3}));
+        assert_eq!(
+            refused(
+                &mut server,
+                "world/describe",
+                json!({"env_id": forage, "agent_index": 4})
+            ),
+            -32602
+        );
+        // Extreme but valid numbers return a result or a refusal, and never panic.
+        for extreme in [1e38f64, -1e38, 3.4e38, 1e-38] {
+            let ray = rpc(
+                &mut server,
+                "world/raycast",
+                json!({
+                    "env_id": env_id, "origin": [extreme, extreme, extreme],
+                    "direction": [1, extreme, -1], "max_distance": 10_000,
+                }),
+            );
+            assert!(
+                ray.get("error").is_none() || ray["error"]["code"] == -32602,
+                "{ray}"
+            );
+            let sight = rpc(
+                &mut server,
+                "world/line_of_sight",
+                json!({"env_id": env_id, "from": [extreme, 0, 0], "to": [-extreme, 0, 0]}),
+            );
+            assert!(
+                sight.get("error").is_none() || sight["error"]["code"] == -32602,
+                "{sight}"
+            );
+        }
+        assert!(rpc(&mut server, "ping", json!({})).get("result").is_some());
+    }
+
+    /// The call whose point is `at`, for every tool and parameter that takes one.
+    fn calls_with_point(env_id: u64, at: &Value) -> Vec<(&'static str, &'static str, Value)> {
+        let near = json!([0.0, 1.0, 0.0]);
+        vec![
+            (
+                "world/raycast",
+                "origin",
+                json!({"env_id": env_id, "origin": at, "direction": [0, 0, 1]}),
+            ),
+            (
+                "world/overlap",
+                "center",
+                json!({"env_id": env_id, "center": at, "radius": 1}),
+            ),
+            (
+                "world/overlap",
+                "center",
+                json!({"env_id": env_id, "center": at, "radius": 1, "half_height": 0.5}),
+            ),
+            (
+                "world/nearest",
+                "from",
+                json!({"env_id": env_id, "from": at, "k": 64}),
+            ),
+            (
+                "world/line_of_sight",
+                "from",
+                json!({"env_id": env_id, "from": at, "to": near}),
+            ),
+            (
+                "world/line_of_sight",
+                "to",
+                json!({"env_id": env_id, "from": near, "to": at}),
+            ),
+            (
+                "world/query",
+                "sort_by_distance_from",
+                json!({"env_id": env_id, "sort_by_distance_from": at}),
+            ),
+        ]
+    }
+
+    #[test]
+    fn spatial_tools_refuse_points_f32_cannot_resolve() {
+        let mut server = EngineServer::new();
+        let arena = create(&mut server, "physics_arena_3d", 7, json!({}));
+        let forage = create(&mut server, "multi_agent_forage", 7, json!({}));
+        // Past 100,000 m a coordinate used to be taken as it came, and the physics
+        // queries answered wrongly: false overlaps from 2e19, a line of sight that
+        // differs with the end it is asked from (and sees through walls) from 5e8,
+        // and distances that overflowed to null from 3e38.
+        let mut refusals = 0;
+        for env_id in [arena, forage] {
+            for magnitude in [100_000.5f64, 1e6, 5e8, 1e12, 2e19, 1e20, 3e38] {
+                for sign in [1.0, -1.0] {
+                    for axis in 0..3 {
+                        let mut coordinates = [0.0f64, 0.9, 0.0];
+                        coordinates[axis] = sign * magnitude;
+                        let at = json!(coordinates);
+                        for (method, key, params) in calls_with_point(env_id, &at) {
+                            let response = rpc(&mut server, method, params.clone());
+                            assert_eq!(response["error"]["code"], -32602, "{method} {params}");
+                            let message = response["error"]["message"].as_str().unwrap();
+                            assert!(message.contains(&format!("`{key}`")), "{message}");
+                            assert!(
+                                response["error"]["data"]["expected"].is_string(),
+                                "{method} {key}: {response}"
+                            );
+                            refusals += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(refusals, 2 * 7 * 2 * 3 * 7);
+        // A direction is not a place: it has no bound, and the physics world
+        // refuses the ones it cannot normalise.
+        for direction in [json!([1e15, 0, 0]), json!([0, 1e-3, 0])] {
+            let _ = ok(
+                &mut server,
+                "world/raycast",
+                json!({"env_id": arena, "origin": [0, 1, 0], "direction": direction}),
+            );
+        }
+        assert_eq!(
+            refused(
+                &mut server,
+                "world/raycast",
+                json!({"env_id": arena, "origin": [0, 1, 0], "direction": [3e38, 3e38, 0]}),
+            ),
+            -32602
+        );
+
+        // Exactly on the bound the answers are right: nothing overlaps, every
+        // distance is a number, and a point 173 km away sorts last.
+        for env_id in [arena, forage] {
+            let everything = query(&mut server, env_id, json!({"fields": ["position"]}));
+            let positioned = everything
+                .iter()
+                .filter(|entity| !entity["position"].is_null())
+                .count();
+            for edge in [100_000.0f64, -100_000.0] {
+                for axis in 0..3 {
+                    let mut coordinates = [0.0f64; 3];
+                    coordinates[axis] = edge;
+                    for half_height in [None, Some(0.5)] {
+                        let mut params =
+                            json!({"env_id": env_id, "center": coordinates, "radius": 1});
+                        if let Some(half_height) = half_height {
+                            params["half_height"] = json!(half_height);
+                        }
+                        let overlap = ok(&mut server, "world/overlap", params);
+                        assert_eq!(overlap["count"], 0, "{edge} axis {axis} {half_height:?}");
+                    }
+                }
+            }
+            let corner = json!([100_000.0, -100_000.0, 100_000.0]);
+            let nearest = ok(
+                &mut server,
+                "world/nearest",
+                json!({"env_id": env_id, "from": corner, "k": 64}),
+            );
+            let listed = nearest["entities"].as_array().unwrap();
+            assert_eq!(listed.len(), positioned.min(64));
+            let distances: Vec<f32> = listed.iter().map(|e| f32_of(&e["distance"])).collect();
+            assert!(distances.iter().all(|d| (173_000.0..173_500.0).contains(d)));
+            assert!(distances.windows(2).all(|pair| pair[0] <= pair[1]));
+            let sorted = query(
+                &mut server,
+                env_id,
+                json!({"sort_by_distance_from": corner, "fields": ["distance"]}),
+            );
+            assert_eq!(sorted.len(), everything.len());
+            for entity in sorted.iter().take(positioned) {
+                let distance = f32_of(&entity["distance"]);
+                assert!((173_000.0..173_500.0).contains(&distance), "{entity}");
+            }
+        }
+    }
+
+    /// `world/line_of_sight` from `a` to `b` and from `b` to `a`: whether the
+    /// target is visible and the id of the blocker (null when there is none).
+    fn sight_both_ways(
+        server: &mut EngineServer,
+        env_id: u64,
+        a: &Value,
+        b: &Value,
+    ) -> ((bool, Value), (bool, Value)) {
+        let mut ask = |from: &Value, to: &Value| {
+            let result = ok(
+                server,
+                "world/line_of_sight",
+                json!({"env_id": env_id, "from": from, "to": to}),
+            );
+            (
+                result["visible"].as_bool().unwrap(),
+                result["blocker"]["id"].clone(),
+            )
+        };
+        let forward = ask(a, b);
+        let backward = ask(b, a);
+        (forward, backward)
+    }
+
+    #[test]
+    fn line_of_sight_is_symmetric_within_its_tested_reach_and_refused_beyond_the_cap() {
+        let mut server = EngineServer::new();
+        // The largest arena: floor, walls and the goal marker (on the floor, y = 0)
+        // spread over 10,000 m, so the points below are in the open. Near-level
+        // lines out to the 10,000 m reach.
+        let big = create(
+            &mut server,
+            "physics_arena_3d",
+            7,
+            json!({"arena_half_extent": 10_000}),
+        );
+        let goal_entity = query(
+            &mut server,
+            big,
+            json!({"component": "goal", "fields": ["position"]}),
+        )[0]
+        .clone();
+        let (goal_id, goal) = (goal_entity["id"].clone(), goal_entity["position"].clone());
+        let floor = |x: f32, z: f32| json!([x, 0.0, z]);
+        let (gx, gz) = (f32_of(&goal[0]), f32_of(&goal[2]));
+        let (mut asked, mut seen) = (0, 0);
+        for distance in [1.0f32, 10.0, 100.0, 1_000.0, 5_000.0, 9_000.0, 9_999.0] {
+            for (dx, dz) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                let (x, z) = (gx + dx * distance, gz + dz * distance);
+                if x.abs() > 9_900.0 || z.abs() > 9_900.0 {
+                    continue;
+                }
+                for height in [0.0f32, 1.0, 40.0] {
+                    for from in [floor(gx, gz), goal_id.clone()] {
+                        let to = json!([x, height, z]);
+                        let (forward, backward) = sight_both_ways(&mut server, big, &from, &to);
+                        assert_eq!(
+                            forward.0, backward.0,
+                            "{from} to {to}: {forward:?} against {backward:?}"
+                        );
+                        asked += 1;
+                        seen += usize::from(forward.0);
+                    }
+                }
+            }
+        }
+        assert!(asked >= 60 && seen > 0 && seen < asked, "{seen} of {asked}");
+
+        // A point on the floor against points far above it, over the walls, at
+        // every slope and heading of a fixed table: the far end of a long cast
+        // is where `f32` runs out of resolution, so the claim is made for the
+        // reach it was measured over (200 m; 11,520 pairs, none differ), not for
+        // the 10,000 m cap. INVARIANTS I8 states the measured limit.
+        let arena = create(&mut server, "physics_arena_3d", 7, json!({}));
+        let headings = [
+            (1.0f32, 0.0f32),
+            (3.0, 1.0),
+            (1.0, 1.0),
+            (1.0, 3.0),
+            (0.0, 1.0),
+            (-1.0, 2.0),
+            (-1.0, 0.0),
+            (-2.0, -3.0),
+        ];
+        let slopes = [0.02f32, 0.05, 0.1, 0.15, 0.3, 0.55, 1.0, 2.5, 12.0];
+        let (mut asked, mut seen) = (0, 0);
+        for distance in [20.0f32, 50.0, 100.0, 200.0] {
+            for index in 0..40 {
+                let x = -6.0 + 0.3 * index as f32;
+                for slope in slopes {
+                    for (hx, hz) in headings {
+                        let along = 1.0 / (1.0 + slope * slope).sqrt();
+                        let level = distance * along / (hx * hx + hz * hz).sqrt();
+                        let a = json!([x, 0.0, 1.0]);
+                        let b = json!([x + level * hx, distance * slope * along, 1.0 + level * hz]);
+                        let (forward, backward) = sight_both_ways(&mut server, arena, &a, &b);
+                        assert_eq!(
+                            forward.0, backward.0,
+                            "{a} to {b}: {forward:?} {backward:?}"
+                        );
+                        asked += 1;
+                        seen += usize::from(forward.0);
+                    }
+                }
+            }
+        }
+        assert_eq!(asked, 4 * 40 * 9 * 8);
+        assert!(seen > 0 && seen < asked, "{seen} of {asked}");
+
+        // A wall between two far points blocks both ways, by the same wall.
+        let agent = query(&mut server, arena, json!({"component": "agent"}))[0]["id"].clone();
+        for distance in [50.0f64, 500.0, 5_000.0, 9_999.0] {
+            for sign in [1.0f64, -1.0] {
+                let far = json!([sign * distance, 0.9, 0.0]);
+                let (forward, backward) = sight_both_ways(&mut server, arena, &agent, &far);
+                assert!(!forward.0, "{far}: {forward:?}");
+                assert_eq!(forward, backward, "{far}");
+            }
+        }
+
+        // Just past the reach the segment is refused, in either direction, and
+        // exactly at it the answer is still given.
+        for (from, to, given) in [
+            (json!([0, 1, 0]), json!([10_000, 1, 0]), true),
+            (json!([0, 1, 0]), json!([10_000.5, 1, 0]), false),
+            (json!([-6_000, 1, 0]), json!([6_000, 1, 0]), false),
+            (
+                json!([-100_000, 1, -100_000]),
+                json!([100_000, 1, 100_000]),
+                false,
+            ),
+        ] {
+            for (a, b) in [(&from, &to), (&to, &from)] {
+                let params = json!({"env_id": arena, "from": a, "to": b});
+                if given {
+                    let _ = ok(&mut server, "world/line_of_sight", params);
+                } else {
+                    let response = rpc(&mut server, "world/line_of_sight", params);
+                    assert_eq!(response["error"]["code"], -32602, "{a} to {b}: {response}");
+                    assert!(response["error"]["data"]["expected"].is_string());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn world_tools_are_listed_and_callable_as_mcp_tools() {
+        let mut server = EngineServer::new();
+        let env_id = create(&mut server, "multi_agent_forage", 2, json!({}));
+        let listed = ok(&mut server, "tools/list", json!({}));
+        let names: Vec<&str> = listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        let calls = [
+            (
+                "world_describe",
+                json!({"env_id": env_id, "format": "text", "frame": "agent", "k": 3}),
+            ),
+            (
+                "world_raycast",
+                json!({"env_id": env_id, "origin": [0, 1, 0], "direction": [1, 0, 0]}),
+            ),
+            (
+                "world_overlap",
+                json!({"env_id": env_id, "center": [0, 0, 0], "radius": 2}),
+            ),
+            (
+                "world_nearest",
+                json!({"env_id": env_id, "from": [0, 0, 0], "component": "resource", "k": 2}),
+            ),
+            (
+                "world_line_of_sight",
+                json!({"env_id": env_id, "from": [0, 1, 0], "to": [1, 1, 0]}),
+            ),
+        ];
+        for (name, arguments) in calls {
+            assert!(names.contains(&name), "{name} is listed");
+            let result = ok(
+                &mut server,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            );
+            assert_eq!(result["isError"], false, "{name}: {result}");
+            let text: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(text, result["structuredContent"]);
+            let tool = tools::find(name).unwrap();
+            let required = tool.definition["outputSchema"]["required"]
+                .as_array()
+                .unwrap();
+            for key in required {
+                assert!(
+                    result["structuredContent"]
+                        .get(key.as_str().unwrap())
+                        .is_some(),
+                    "{name} result lacks {key}"
+                );
+            }
+            assert_eq!(tool.definition["annotations"]["readOnlyHint"], true);
+        }
+        // tools/call refuses an undeclared argument of a closed schema.
+        let result = ok(
+            &mut server,
+            "tools/call",
+            json!({"name": "world_raycast", "arguments": {
+                "env_id": env_id, "origin": [0, 1, 0], "direction": [1, 0, 0], "bogus": 1}}),
+        );
+        assert_eq!(result["isError"], true);
+        // Text format: a plain string with no JSON in it.
+        let text = describe(&mut server, env_id, json!({"format": "text"}));
+        assert!(text["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("multi_agent_forage tick 0"));
+        assert!(text.get("description").is_none());
     }
 }

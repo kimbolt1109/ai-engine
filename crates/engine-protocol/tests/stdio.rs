@@ -331,7 +331,7 @@ fn stdio_mcp_negotiates_versions_and_returns_typed_results() {
 
     let (listing, size) =
         client.call_sized(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}));
-    assert!(size <= 16 * 1024, "tools/list is {size} bytes");
+    assert!(size <= 24 * 1024, "tools/list is {size} bytes");
     let (stateless, stateless_size) = client.call_sized(json!({
         "jsonrpc": "2.0", "id": 4, "method": "tools/list",
         "params": {"_meta": {
@@ -341,7 +341,7 @@ fn stdio_mcp_negotiates_versions_and_returns_typed_results() {
     }));
     assert_eq!(result(&stateless)["resultType"], "complete");
     assert!(
-        stateless_size <= 16 * 1024,
+        stateless_size <= 24 * 1024,
         "stateless tools/list is {stateless_size} bytes"
     );
     let tools = result(&listing)["tools"].as_array().unwrap().clone();

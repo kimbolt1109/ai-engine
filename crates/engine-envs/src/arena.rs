@@ -7,13 +7,13 @@
 use engine_core::binio::CanonicalSink;
 use engine_core::{
     ActionSpec, AdvanceOutcome, CanonicalReader, CanonicalWriter, Component, CoreError,
-    DeterministicRng, EntityId, EnvError, ObservationSpec, RngState, SimClock, SimEnv, SimEvent,
-    Snapshotable, StepOutcome, World, WorldHash,
+    DeterministicRng, EntityId, EnvError, FieldSpec, ObservationSpec, RngState, SimClock, SimEnv,
+    SimEvent, Snapshotable, StepOutcome, World, WorldHash,
 };
 use engine_physics::{BodyDesc, BodyKind, ColliderShape, PhysicsError, PhysicsWorld};
 use engine_snapshot::envelope::WorldSnapshot;
 
-use crate::describe::EntityDesc;
+use crate::describe::{EntityDesc, Role, RoleKind};
 use crate::util::{
     self, forward_from_yaw, horizontal_distance, right_from_yaw, yaw_from_rotation, ARENA_TAG,
 };
@@ -186,7 +186,7 @@ impl Component for Goal {
     }
 }
 
-/// Wall or obstacle tag.
+/// Obstacle data; the floor and the walls carry only a [`Role`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Obstacle {
     pub dynamic: bool,
@@ -287,38 +287,54 @@ impl PhysicsArena {
     pub fn entity_descriptions(&self) -> Vec<EntityDesc> {
         let mut out = Vec::with_capacity(self.world.len());
         for entity in self.world.entities() {
+            let Some(role) = self.world.get::<Role>(entity).map(|role| role.0) else {
+                continue;
+            };
             let state = self.physics.body_state(entity);
             let semantic = self
                 .physics
                 .body_info(entity)
                 .map_or(0, |info| info.semantic);
             let mut flags = Vec::new();
-            let (role, position, rotation, linvel) =
-                if let Some(agent) = self.world.get::<Agent>(entity) {
-                    flags.push(("index", agent.index as f32));
+            let (position, rotation, linvel) = match role {
+                RoleKind::Agent => {
+                    if let Some(agent) = self.world.get::<Agent>(entity) {
+                        flags.push(("index", agent.index as f32));
+                    }
                     (
-                        "agent",
                         state.map(|value| value.translation),
                         state.map(|value| value.rotation),
                         state.map(|value| value.linvel),
                     )
-                } else if let Some(goal) = self.world.get::<Goal>(entity) {
+                }
+                RoleKind::Goal => {
+                    let Some(goal) = self.world.get::<Goal>(entity) else {
+                        continue;
+                    };
                     flags.push(("radius", goal.radius));
-                    ("goal", Some(goal.position), None, None)
-                } else if let Some(obstacle) = self.world.get::<Obstacle>(entity) {
-                    flags.push(("dynamic", if obstacle.dynamic { 1.0 } else { 0.0 }));
+                    (Some(goal.position), None, None)
+                }
+                RoleKind::Obstacle => {
+                    if let Some(obstacle) = self.world.get::<Obstacle>(entity) {
+                        flags.push(("dynamic", if obstacle.dynamic { 1.0 } else { 0.0 }));
+                    }
                     (
-                        "obstacle",
                         state.map(|value| value.translation),
                         state.map(|value| value.rotation),
                         state.map(|value| value.linvel),
                     )
-                } else {
-                    continue;
-                };
+                }
+                RoleKind::Floor | RoleKind::Wall => (
+                    state.map(|value| value.translation),
+                    state.map(|value| value.rotation),
+                    state.map(|value| value.linvel),
+                ),
+                RoleKind::Resource | RoleKind::DropSite | RoleKind::TeamScore => continue,
+            };
             out.push(EntityDesc {
                 entity,
-                role,
+                role: role.label(),
+                body: state.is_some(),
                 position,
                 rotation,
                 linvel,
@@ -327,6 +343,16 @@ impl PhysicsArena {
             });
         }
         out
+    }
+
+    /// The stored role of an entity.
+    pub fn role_of(&self, entity: EntityId) -> Option<RoleKind> {
+        self.world.get::<Role>(entity).map(|role| role.0)
+    }
+
+    /// Live entities in the ECS world: every physics body plus the goal.
+    pub fn entity_count(&self) -> usize {
+        self.world.len()
     }
 
     /// Entity observed by sensors; the arena has only agent index zero.
@@ -354,6 +380,7 @@ impl PhysicsArena {
 
     fn fresh_world() -> World {
         let mut world = World::new();
+        world.register::<Role>();
         world.register::<Agent>();
         world.register::<Goal>();
         world.register::<Obstacle>();
@@ -367,9 +394,8 @@ impl PhysicsArena {
         let mut writer = CanonicalWriter::new();
         config.encode(&mut writer);
         self.config_hash = WorldHash::of_bytes(writer.as_bytes());
-        self.obs_spec =
-            ObservationSpec::new(&[("lidar", config.lidar_rays), ("ego", 9), ("target", 4)]);
-        self.action_spec = ActionSpec::symmetric(3, 1.0);
+        self.obs_spec = Self::observation_spec_for(&config)?;
+        self.action_spec = Self::action_spec_for()?;
         self.obs = vec![0.0; self.obs_spec.dim];
         self.obs_spec
             .validate(&self.obs)
@@ -378,6 +404,40 @@ impl PhysicsArena {
         self.lidar_dist = vec![0.0; config.lidar_rays];
         self.action_buf = vec![0.0; 3];
         Ok(())
+    }
+
+    /// Same layout as ever: lidar, ego, target. Only the descriptions are new.
+    fn observation_spec_for(config: &ArenaConfig) -> Result<ObservationSpec, EnvError> {
+        ObservationSpec::from_fields(vec![
+            FieldSpec::new("lidar", config.lidar_rays)
+                .bounded(0.0, 1.0)
+                .unit("frac"),
+            FieldSpec::new("ego", 9).unit("mixed").labeled(&[
+                "x_frac",
+                "y_m",
+                "z_frac",
+                "vx_mps",
+                "vy_mps",
+                "vz_mps",
+                "sin_yaw",
+                "cos_yaw",
+                "yaw_rate_rps",
+            ]),
+            FieldSpec::new("target", 4)
+                .unit("frac")
+                .labeled(&["dx", "dy", "dz", "dist"]),
+        ])
+    }
+
+    fn action_spec_for() -> Result<ActionSpec, EnvError> {
+        ActionSpec::symmetric(3, 1.0).labeled(
+            vec!["forward".into(), "strafe".into(), "yaw".into()],
+            vec![
+                format!("frac of {MAX_FORWARD_FORCE} N"),
+                format!("frac of {MAX_STRAFE_FORCE} N"),
+                format!("frac of {MAX_YAW_TORQUE} N*m"),
+            ],
+        )
     }
 
     fn compute_hash(&self) -> WorldHash {
@@ -414,7 +474,7 @@ impl PhysicsArena {
 
         // Floor.
         let floor = self.world.spawn();
-        self.world.insert(floor, Obstacle { dynamic: false })?;
+        self.world.insert(floor, Role(RoleKind::Floor))?;
         self.physics
             .insert_body(
                 BodyDesc::new(
@@ -449,7 +509,7 @@ impl PhysicsArena {
         ];
         for (position, half_extents) in wall_specs {
             let wall = self.world.spawn();
-            self.world.insert(wall, Obstacle { dynamic: false })?;
+            self.world.insert(wall, Role(RoleKind::Wall))?;
             self.physics
                 .insert_body(
                     BodyDesc::new(
@@ -466,6 +526,7 @@ impl PhysicsArena {
 
         // Agent.
         let agent = self.world.spawn();
+        self.world.insert(agent, Role(RoleKind::Agent))?;
         self.world.insert(agent, Agent { index: 0 })?;
         let agent_height = self.config.agent_half_height + self.config.agent_radius + 0.05;
         let mut agent_desc = BodyDesc::new(
@@ -499,6 +560,7 @@ impl PhysicsArena {
             goal_position = [half * 0.5, 0.0, 0.0];
         }
         let goal = self.world.spawn();
+        self.world.insert(goal, Role(RoleKind::Goal))?;
         self.world.insert(
             goal,
             Goal {
@@ -525,6 +587,7 @@ impl PhysicsArena {
             let hy = self.rng.range_f32(0.4, 1.2);
             let hz = self.rng.range_f32(0.4, 1.0);
             let obstacle = self.world.spawn();
+            self.world.insert(obstacle, Role(RoleKind::Obstacle))?;
             self.world.insert(obstacle, Obstacle { dynamic: false })?;
             self.physics
                 .insert_body(
@@ -550,6 +613,7 @@ impl PhysicsArena {
             let radius = self.rng.range_f32(0.3, 0.6);
             let height = self.rng.range_f32(0.8, 2.5);
             let obstacle = self.world.spawn();
+            self.world.insert(obstacle, Role(RoleKind::Obstacle))?;
             self.world.insert(obstacle, Obstacle { dynamic: true })?;
             self.physics
                 .insert_body(
@@ -1283,6 +1347,25 @@ mod tests {
         let bytes = util::seal(snapshot.tick, snapshot.world_hash, snapshot.payload).unwrap();
         assert!(crate::MultiAgentForage::from_snapshot(&bytes).is_err());
         println!("config hashes differ; done-only changes detected in arena and forage");
+    }
+
+    /// The role of every entity is hashed (P3-M2): relabelling one entity changes
+    /// the world hash, and the hash returns when the label does.
+    #[test]
+    fn roles_are_hashed() {
+        let mut arena = PhysicsArena::new(ArenaConfig::default()).unwrap();
+        arena.reset(5).unwrap();
+        let before = arena.compute_hash();
+        let goal = arena.goal_entity().unwrap();
+        assert_eq!(arena.role_of(goal), Some(RoleKind::Goal));
+        arena.world.insert(goal, Role(RoleKind::Obstacle)).unwrap();
+        assert_ne!(
+            before,
+            arena.compute_hash(),
+            "a role change must change the hash"
+        );
+        arena.world.insert(goal, Role(RoleKind::Goal)).unwrap();
+        assert_eq!(before, arena.compute_hash());
     }
 
     fn unique_section(payload: &[u8], section: &[u8]) -> usize {

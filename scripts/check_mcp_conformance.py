@@ -7,7 +7,7 @@ JSON-RPC exactly like an MCP client. Exits 0 only when every check passes:
 
 - version negotiation (an unsupported version is never echoed) and the
   stateless `server/discover` / per-request `_meta` era;
-- `tools/list` fits 16 KB in both eras (handshake and stateless); every tool
+- `tools/list` fits 24 KiB in both eras (handshake and stateless); every tool
   has an `inputSchema` and `outputSchema`
   that are valid Draft 2020-12 with resolvable local `$ref`s, a description,
   and at least one described property when it takes parameters; read-only
@@ -61,7 +61,7 @@ except ImportError:  # pragma: no cover - environment problem, not a check resul
     sys.stderr.write("check_mcp_conformance.py needs the jsonschema package (pip install jsonschema)\n")
     sys.exit(2)
 
-TOOLS_LIST_LIMIT = 16 * 1024
+TOOLS_LIST_LIMIT = 24 * 1024  # INVARIANTS.md I11, raised from 16 KiB in Phase 3
 MIN_CALLS = 200
 HANDSHAKE_VERSIONS = {"2025-06-18", "2025-11-25"}
 MODERN_VERSION = "2026-07-28"
@@ -70,6 +70,7 @@ META_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
 READ_ONLY = {
     "engine_info", "env_list", "world_query", "world_hash",
     "snapshot_list", "snapshot_diff", "sensor_capture", "env_metrics",
+    "world_describe", "world_raycast", "world_overlap", "world_nearest", "world_line_of_sight",
 }
 HANDLES = {"env_id", "snapshot_id", "snapshot_a", "snapshot_b"}
 # (schema accepts, server accepts) for each drift class, see Conformance.phase_drift.
@@ -701,7 +702,8 @@ class Conformance:
         session = self.session
         order = [
             "engine_info", "env_create", "env_list", "env_reset", "env_step", "env_step_batch",
-            "world_query", "world_hash", "snapshot_create", "snapshot_list", "snapshot_restore",
+            "world_query", "world_describe", "world_raycast", "world_overlap", "world_nearest",
+            "world_line_of_sight", "world_hash", "snapshot_create", "snapshot_list", "snapshot_restore",
             "snapshot_fork", "snapshot_diff", "search_rollout", "sensor_capture", "env_metrics",
             "snapshot_delete", "env_close",
         ]
@@ -833,6 +835,24 @@ class Conformance:
             if entities and entities[0].get("position"):
                 self.ok("world_query", {"env_id": env["id"], "center": entities[0]["position"], "radius": 3.0}, "sphere")
                 self.ok("world_query", {"env_id": env["id"], "entity_id": entities[0]["id"]}, "entity")
+            positioned = [e for e in entities if e.get("position")]
+            self.ok("world_query", {"env_id": env["id"], "fields": ["id", "role", "body"]}, "projection")
+            self.ok("world_query", {"env_id": env["id"], "semantic": "structure", "fields": ["role"], "float_format": "f32"}, "semantic")
+            self.ok("world_query", {"env_id": env["id"], "component": "wall", "fields": ["id", "position"]}, "wall")
+            if len(positioned) >= 2:
+                first, second = positioned[0], positioned[1]
+                self.ok("world_query", {"env_id": env["id"], "sort_by_distance_from": first["id"], "limit": 5}, "sorted by entity")
+                self.ok("world_query", {"env_id": env["id"], "sort_by_distance_from": [0.0, 1.0, 0.0], "fields": ["id", "distance"]}, "sorted by point")
+                self.ok("world_nearest", {"env_id": env["id"], "from": first["id"], "k": 3}, "entity")
+                self.ok("world_nearest", {"env_id": env["id"], "from": [0.0, 1.0, 0.0], "component": "agent", "k": 2}, "point")
+                self.ok("world_line_of_sight", {"env_id": env["id"], "from": first["id"], "to": second["id"]}, "entities")
+                self.ok("world_line_of_sight", {"env_id": env["id"], "from": [0.0, 2.0, 0.0], "to": [1.0, 2.0, 0.0]}, "points")
+            self.ok("world_describe", {"env_id": env["id"]}, env["kind"])
+            self.ok("world_describe", {"env_id": env["id"], "format": "text", "frame": "agent", "k": 3}, "text, agent frame")
+            self.ok("world_raycast", {"env_id": env["id"], "origin": [0.0, 2.0, 0.0], "direction": [1.0, 0.0, 0.0], "max_distance": 30.0}, "hit")
+            self.ok("world_raycast", {"env_id": env["id"], "origin": [0.0, 200.0, 0.0], "direction": [0.0, 1.0, 0.0]}, "miss")
+            self.ok("world_overlap", {"env_id": env["id"], "center": [0.0, 1.0, 0.0], "radius": 3.0}, "sphere")
+            self.ok("world_overlap", {"env_id": env["id"], "center": [0.0, 1.0, 0.0], "radius": 1.0, "half_height": 0.5, "limit": 4}, "capsule")
             self.ok("world_hash", {"env_id": env["id"]}, "start")
             for variant in range(7):
                 if env.get("done"):
@@ -847,6 +867,11 @@ class Conformance:
             env["done"] = False
             env["tick"] = 0
             self.ok("world_hash", {"env_id": env["id"]}, "after reset")
+            self.ok("env_reset", {"env_id": env["id"], "seed": 7, "float_format": "f32"}, "float_format f32")
+            stepped = self.ok("env_step", {"env_id": env["id"], "action": self.session.action(env["dim"]), "float_format": "f32"}, "float_format f32")
+            if stepped:
+                env["tick"] = stepped["tick"]
+                env["done"] = stepped["terminated"] or stepped["truncated"]
         # Parallel batches over distinct envs.
         for width in (1, 2, 3, 4):
             chosen = envs[:width]
@@ -856,6 +881,8 @@ class Conformance:
             if not self.valid_input("env_step_batch", {"batch": batch}):
                 self.report.check(False, "batch input valid", json.dumps(batch)[:200])
             self.ok("env_step_batch", {"batch": batch}, f"width{width}")
+            if width == 2:
+                self.ok("env_step_batch", {"batch": batch, "float_format": "f32"}, "float_format f32")
         for env in envs:
             env["done"] = False
         # Snapshots, forks, diffs, search.
@@ -1096,7 +1123,97 @@ class Conformance:
                    {"env_id": env_id, "center": [0, 0, 0]})
         self.drift("both reject", "world_query component outside the roles", "world_query",
                    {"env_id": env_id, "component": "bogus"})
+        # The P3-M2 query parameters and tools refuse every shape their schemas rule
+        # out, including `null` (strict: unlike the older world_query filters, a
+        # null here is never read as absent) and, for world_overlap, a `limit` that
+        # world_query would clamp.
+        point = [0.0, 1.0, 0.0]
+        for label, extra in (
+            ("fields empty", {"fields": []}),
+            ("fields repeating a name", {"fields": ["id", "id"]}),
+            ("fields with an unknown name", {"fields": ["bogus"]}),
+            ("fields as a string", {"fields": "id"}),
+            ("fields null", {"fields": None}),
+            ("semantic outside the labels", {"semantic": "bogus"}),
+            ("semantic null", {"semantic": None}),
+            ("sort_by_distance_from 0", {"sort_by_distance_from": 0}),
+            ("sort_by_distance_from with two numbers", {"sort_by_distance_from": [1, 2]}),
+            ("sort_by_distance_from null", {"sort_by_distance_from": None}),
+            ("float_format f16", {"float_format": "f16"}),
+            ("float_format null", {"float_format": None}),
+        ):
+            self.drift("both reject", f"world_query {label}", "world_query", {"env_id": env_id, **extra})
+        for label, extra in (
+            ("format xml", {"format": "xml"}), ("format null", {"format": None}),
+            ("frame sky", {"frame": "sky"}), ("agent_index -1", {"agent_index": -1}),
+            ("k 17", {"k": 17}), ("k -1", {"k": -1}), ("k null", {"k": None}), ("an unknown key", {"bogus": 1}),
+        ):
+            self.drift("both reject", f"world_describe {label}", "world_describe", {"env_id": env_id, **extra})
+        ray = {"env_id": env_id, "origin": point, "direction": [1, 0, 0]}
+        for label, arguments in (
+            ("without origin", {"env_id": env_id, "direction": [1, 0, 0]}),
+            ("without direction", {"env_id": env_id, "origin": point}),
+            ("origin of two numbers", {**ray, "origin": [0, 1]}),
+            ("max_distance 0", {**ray, "max_distance": 0}),
+            ("max_distance 10001", {**ray, "max_distance": 10001}),
+            ("max_distance null", {**ray, "max_distance": None}),
+            ("exclude 0", {**ray, "exclude": 0}),
+            ("exclude null", {**ray, "exclude": None}),
+        ):
+            self.drift("both reject", f"world_raycast {label}", "world_raycast", arguments)
+        sphere = {"env_id": env_id, "center": point, "radius": 1.0}
+        for label, arguments in (
+            ("without center", {"env_id": env_id, "radius": 1.0}),
+            ("without radius", {"env_id": env_id, "center": point}),
+            ("radius 0", {**sphere, "radius": 0}),
+            ("radius 10001", {**sphere, "radius": 10001}),
+            ("half_height -1", {**sphere, "half_height": -1}),
+            ("limit 0 is refused, not clamped", {**sphere, "limit": 0}),
+            ("limit 4097 is refused, not clamped", {**sphere, "limit": 4097}),
+        ):
+            self.drift("both reject", f"world_overlap {label}", "world_overlap", arguments)
+        for label, arguments in (
+            ("without from", {"env_id": env_id}),
+            ("from entity 0", {"env_id": env_id, "from": 0}),
+            ("from of two numbers", {"env_id": env_id, "from": [1, 2]}),
+            ("component outside the roles", {"env_id": env_id, "from": point, "component": "bogus"}),
+            ("k 0", {"env_id": env_id, "from": point, "k": 0}),
+            ("k 65", {"env_id": env_id, "from": point, "k": 65}),
+        ):
+            self.drift("both reject", f"world_nearest {label}", "world_nearest", arguments)
+        for label, arguments in (
+            ("without from", {"env_id": env_id, "to": point}),
+            ("without to", {"env_id": env_id, "from": point}),
+            ("to of two numbers", {"env_id": env_id, "from": point, "to": [1, 1]}),
+        ):
+            self.drift("both reject", f"world_line_of_sight {label}", "world_line_of_sight", arguments)
         # The rules only the parser enforces: schema-valid, still refused.
+        self.drift("parser only", "world_describe agent_index past the agents", "world_describe",
+                   {"env_id": env_id, "agent_index": 1})
+        self.drift("parser only", "world_raycast with a zero direction", "world_raycast", {**ray, "direction": [0, 0, 0]})
+        self.drift("parser only", "world_raycast origin number beyond f32", "world_raycast", {**ray, "origin": [1e39, 0, 0]})
+        self.drift("parser only", "world_overlap center number beyond f32", "world_overlap", {**sphere, "center": [1e39, 0, 0]})
+        # A point is bounded to 100,000 m and a line of sight to 10,000 m: past
+        # those f32 cannot resolve the geometry (INVARIANTS I8), and the schemas
+        # leave the bounds out to stay inside the tools/list budget (I11).
+        self.drift("parser only", "world_raycast origin coordinate beyond 100000 m", "world_raycast",
+                   {**ray, "origin": [100001, 0, 0]})
+        self.drift("parser only", "world_overlap center coordinate beyond 100000 m", "world_overlap",
+                   {**sphere, "center": [0, -100001, 0]})
+        self.drift("parser only", "world_nearest from a point beyond 100000 m", "world_nearest",
+                   {"env_id": env_id, "from": [0, 0, 2e19]})
+        self.drift("parser only", "world_line_of_sight to a point beyond 100000 m", "world_line_of_sight",
+                   {"env_id": env_id, "from": point, "to": [5e8, 0.9, 0]})
+        self.drift("parser only", "world_line_of_sight segment longer than 10000 m", "world_line_of_sight",
+                   {"env_id": env_id, "from": [-6000, 1, 0], "to": [6000, 1, 0]})
+        self.drift("parser only", "world_query sort_by_distance_from a point beyond 100000 m", "world_query",
+                   {"env_id": env_id, "sort_by_distance_from": [3e38, 3e38, 3e38]})
+        self.drift("parser only", "world_nearest from an unknown entity", "world_nearest",
+                   {"env_id": env_id, "from": 987654})
+        self.drift("parser only", "world_line_of_sight to an unknown entity", "world_line_of_sight",
+                   {"env_id": env_id, "from": point, "to": 987654})
+        self.drift("parser only", "world_query sort_by_distance_from an unknown entity", "world_query",
+                   {"env_id": env_id, "sort_by_distance_from": 987654})
         self.drift("parser only", "env_step with neither action nor schedule", "env_step", {"env_id": env_id})
         self.drift("parser only", "env_step action with schedule", "env_step", step(schedule=[segment]))
         self.drift("parser only", "env_step schedule with ticks", "env_step",
@@ -1153,6 +1270,14 @@ class Conformance:
                     self.drift("lenient", f"sensor_capture {key} {given} is clamped", "sensor_capture", arguments)
                     frame = self.call("sensor_capture", arguments).get("result", {}).get("structuredContent", {})
                     self.report.check(frame.get(key) == clamped, f"lenient: sensor_capture {key} {given} gives {clamped}", str(frame.get(key)))
+        # The new tools and parameters: schema-valid and working.
+        self.accepted("world_describe", {"env_id": env_id, "format": "text", "frame": "world", "agent_index": 0, "k": 0}, "k 0")
+        self.accepted("world_raycast", {**ray, "max_distance": 10000, "exclude": e1}, "all options")
+        self.accepted("world_overlap", {**sphere, "half_height": 0, "exclude": e1, "limit": 4096}, "all options")
+        self.accepted("world_nearest", {"env_id": env_id, "from": e1, "component": "wall", "k": 64}, "all options")
+        self.accepted("world_line_of_sight", {"env_id": env_id, "from": e1, "to": e2}, "entities")
+        self.accepted("world_query", {"env_id": env_id, "semantic": "structure", "fields": ["id", "distance"],
+                                      "sort_by_distance_from": e1, "float_format": "f32"}, "every new parameter")
         # An empty batch is a no-op: the schema has no minItems, so both accept.
         out = self.accepted("env_step_batch", {"batch": []}, "empty batch")
         if out is not None:
@@ -1225,15 +1350,17 @@ class Conformance:
             "env_list": [("none", lambda: {})],
             "env_create": creates,
             "env_close": [("victim", lambda: {"env_id": victim_env()})],
-            "env_reset": [("seeded", lambda: {"env_id": a["id"], "seed": 5})],
+            "env_reset": [("seeded", lambda: {"env_id": a["id"], "seed": 5, "float_format": "f32"})],
             "env_step": [
-                ("action", lambda: {"env_id": a["id"], "action": action, "ticks": 2, "until": until}),
+                ("action", lambda: {
+                    "env_id": a["id"], "action": action, "ticks": 2, "until": until, "float_format": "f32",
+                }),
                 ("schedule", lambda: {"env_id": a["id"], "schedule": [{"action": action, "ticks": 2}], "until": until}),
             ],
             "env_step_batch": [("two envs", lambda: {"batch": [
                 {"env_id": a["id"], "action": action, "ticks": 2, "until": {"any_of": [{"tick": 999999}]}},
                 {"env_id": b["id"], "schedule": [{"action": other, "ticks": 2}]},
-            ]})],
+            ], "float_format": "f32"})],
             "search_rollout": [
                 ("env root", lambda: {"env_id": a["id"], **rollout}),
                 ("snapshot root", lambda: {"snapshot_id": s1, **rollout}),
@@ -1244,6 +1371,37 @@ class Conformance:
                     "center": [0.0, 0.0, 0.0], "radius": 50.0, "limit": 10,
                 }),
                 ("radius without center", lambda: {"env_id": a["id"], "radius": 50.0}),
+                ("projection", lambda: {
+                    "env_id": a["id"], "semantic": "structure", "sort_by_distance_from": e1,
+                    "fields": ["id", "role", "position", "distance"], "float_format": "f32", "limit": 5,
+                }),
+                ("sorted from a point", lambda: {
+                    "env_id": a["id"], "sort_by_distance_from": [0.0, 0.0, 0.0], "fields": ["id", "body"],
+                }),
+            ],
+            "world_describe": [
+                ("all options", lambda: {"env_id": a["id"], "format": "text", "frame": "agent", "agent_index": 0, "k": 3}),
+            ],
+            "world_raycast": [
+                ("all options", lambda: {
+                    "env_id": a["id"], "origin": [0.0, 1.0, 0.0], "direction": [1.0, 0.0, 0.0],
+                    "max_distance": 20.0, "exclude": e1,
+                }),
+            ],
+            "world_overlap": [
+                ("sphere", lambda: {"env_id": a["id"], "center": [0.0, 1.0, 0.0], "radius": 2.0, "exclude": e1, "limit": 10}),
+                ("capsule", lambda: {
+                    "env_id": a["id"], "center": [0.0, 1.0, 0.0], "radius": 1.0, "half_height": 0.5,
+                    "exclude": e1, "limit": 10,
+                }),
+            ],
+            "world_nearest": [
+                ("entity", lambda: {"env_id": a["id"], "from": e1, "component": "obstacle", "k": 3}),
+                ("point", lambda: {"env_id": a["id"], "from": [0.0, 1.0, 0.0], "component": "wall", "k": 2}),
+            ],
+            "world_line_of_sight": [
+                ("entities", lambda: {"env_id": a["id"], "from": e1, "to": e2}),
+                ("points", lambda: {"env_id": a["id"], "from": [0.0, 2.0, 0.0], "to": [1.0, 2.0, 0.0]}),
             ],
             "world_hash": [("env", lambda: {"env_id": a["id"]})],
             "snapshot_create": [("env", lambda: {"env_id": a["id"]})],

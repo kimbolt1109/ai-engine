@@ -9,14 +9,18 @@
 pub mod arena;
 /// JSON configuration shared by the protocol and the C ABI.
 pub mod config;
-mod describe;
+/// Roles, semantic labels and the `world/describe` templates.
+pub mod describe;
 /// Multi-agent resource collection and drop-off.
 pub mod forage;
 pub(crate) mod util;
 
 pub use arena::{ArenaConfig, PhysicsArena};
 pub use config::{ConfigError, EnvConfig};
-pub use describe::EntityDesc;
+pub use describe::{
+    describe, semantic_label, DescribeOptions, Description, EntityDesc, Frame, Role, RoleKind,
+    AHEAD_RANGE, MAX_NEAR, SEMANTIC_LABELS,
+};
 pub use forage::{ForageConfig, MultiAgentForage};
 pub use util::world_hash_computations;
 
@@ -118,6 +122,22 @@ impl AnyEnv {
         match self {
             Self::Arena(env) => env.entity_descriptions(),
             Self::Forage(env) => env.entity_descriptions(),
+        }
+    }
+
+    /// The stored role of an entity.
+    pub fn role_of(&self, entity: EntityId) -> Option<RoleKind> {
+        match self {
+            Self::Arena(env) => env.role_of(entity),
+            Self::Forage(env) => env.role_of(entity),
+        }
+    }
+
+    /// Live entities in the ECS world: bodies plus the markers without one.
+    pub fn entity_count(&self) -> usize {
+        match self {
+            Self::Arena(env) => env.entity_count(),
+            Self::Forage(env) => env.entity_count(),
         }
     }
 
@@ -321,6 +341,45 @@ mod tests {
             let mut other = AnyEnv::new(kind).unwrap();
             other.restore_from(&env).unwrap();
             assert_eq!(opens() - before, 0, "{}: in-memory path", kind.label());
+        }
+    }
+
+    /// P3-M2 moved the payload to version 3 (every entity carries a `Role`). A
+    /// version 2 payload under a valid envelope must be refused by name on every
+    /// restore path, and a refused in-place restore must leave the env alone.
+    #[test]
+    fn version_two_payloads_are_rejected_by_name() {
+        for kind in EnvKind::all() {
+            let mut env = AnyEnv::new(kind).unwrap();
+            env.reset(4).unwrap();
+            let zero = vec![0.0; env.action_spec().dim];
+            for _ in 0..5 {
+                env.step(&zero).unwrap();
+            }
+            let sealed = env.snapshot().unwrap();
+            let mut opened = util::open(&sealed).unwrap();
+            assert_eq!(opened.payload[0], util::PAYLOAD_VERSION);
+            assert_eq!(util::PAYLOAD_VERSION, 3);
+            opened.payload[0] = 2;
+            let old = util::seal(opened.tick, opened.world_hash, opened.payload).unwrap();
+
+            let from = AnyEnv::from_snapshot(&old).err().unwrap().to_string();
+            assert!(
+                from.contains("payload version 2"),
+                "{}: from_snapshot said {from}",
+                kind.label()
+            );
+            let hash = env.world_hash();
+            let tick = env.tick();
+            let restore = env.restore(&old).err().unwrap().to_string();
+            assert!(
+                restore.contains("payload version 2"),
+                "{}: restore said {restore}",
+                kind.label()
+            );
+            assert_eq!(env.world_hash(), hash, "a refused restore changed the env");
+            assert_eq!(env.tick(), tick);
+            env.step(&zero).unwrap();
         }
     }
 }

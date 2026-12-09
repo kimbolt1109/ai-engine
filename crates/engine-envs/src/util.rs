@@ -9,8 +9,10 @@ use engine_core::{
 use engine_physics::PhysicsWorld;
 use engine_snapshot::envelope::WorldSnapshot;
 
-/// Payload layout version shared by all environments.
-pub(crate) const PAYLOAD_VERSION: u8 = 2;
+/// Payload layout version shared by all environments. Version 3 added the
+/// `envs::Role` component to every world (P3-M2), so the world encoding and
+/// every `WorldHash` differ from version 2 payloads, which are rejected.
+pub(crate) const PAYLOAD_VERSION: u8 = 3;
 /// Environment tag inside the payload.
 pub(crate) const ARENA_TAG: u8 = 1;
 /// Environment tag inside the payload.

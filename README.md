@@ -66,6 +66,7 @@ Methods: `engine/info`, `env/create`, `env/reset`, `env/step`, `env/step_batch`,
 `env/close`, `env/list`, `world/query`, `world/hash`, `snapshot/create`,
 `snapshot/restore`, `snapshot/fork`, `snapshot/list`, `snapshot/delete`, `snapshot/diff`,
 `search/rollout`,
+`world/describe`, `world/raycast`, `world/overlap`, `world/nearest`, `world/line_of_sight`,
 `sensor/capture` (with `--features vision-cpu`), `env/metrics`.
 MCP clients use `initialize`, `tools/list`, `tools/call`, and `ping`.
 
@@ -73,8 +74,8 @@ MCP clients use `initialize`, `tools/list`, `tools/call`, and `ping`.
 
 Every method above is also an MCP tool (`env_step`, `search_rollout`, ...; slashes
 become underscores). `tools/list` returns a hand-written Draft 2020-12
-`inputSchema` and `outputSchema` per tool (15,252 bytes for all 17 tools; 16,173 bytes
-with `--features vision-cpu`; the handshake and the stateless response both stay under 16 KiB), with the action layout, the `until` grammar, the
+`inputSchema` and `outputSchema` per tool (20,325 bytes for all 22 tools; 21,246 bytes
+with `--features vision-cpu`; the handshake and the stateless response both stay under 24 KiB, and the `vision-cpu` build keeps 3 KiB free for the trace tools), with the action layout, the `until` grammar, the
 per-env `config` options and handle lifetimes described in the schemas. No input
 schema has a root `oneOf`/`anyOf`/`allOf` (Anthropic's API rejects those with a 400
 that fails the whole request), so rules such as "give `action` or `schedule`, not
@@ -105,6 +106,35 @@ both" are in the descriptions and enforced by the server.
   default server and a `vision-cpu` one). It also breaks a valid call of every tool
   one place at a time and requires the server to refuse each break the schema
   rules out, except the few documented leniencies (INVARIANTS.md I11).
+
+### Semantic world surface for LLM planners (P3-M2)
+
+- Every entity has a role (`floor`, `wall`, `obstacle`, `agent`, `goal`, `resource`,
+  `drop_site`, `team_score`), so `world/query` now lists the floor and the walls of
+  both environments (the arena used to call them static obstacles). `engine/info`
+  adds `roles` and a per-environment `semantic_labels` table; the observation spec
+  has bounds, units and element labels (the forage observation is one field
+  `agent_i` per agent, same 23-float layout as before), and the action spec has
+  `names` and `units`.
+- `world/describe {env_id, format: "json"|"text", frame: "world"|"agent",
+  agent_index?, k?}` is a deterministic planner summary (about 670 bytes as JSON,
+  580 as text on the arena, against 3.5 KB for `world/query` of everything): the
+  agent's pose, the goal or drop site with distance and bearing, the `k` nearest
+  entities and what lies ahead. The text is byte-reproducible (INVARIANTS.md I12).
+- `world/raycast`, `world/overlap`, `world/nearest` and `world/line_of_sight` ask
+  the physics world directly and refuse out-of-range arguments instead of clamping
+  them. `world/line_of_sight` gives the same answer from either end, so a marker
+  lying on the floor sees the points above it. A point may lie up to 100,000 m from
+  the origin on each axis and a line of sight is at most 10,000 m long; past that
+  the tools refuse instead of answering from coordinates `f32` cannot resolve. `world/query` accepts `fields` (projection), `semantic` (label filter) and
+  `sort_by_distance_from`.
+- `float_format: "f32"` on `env/reset`, `env/step`, `env/step_batch` and
+  `world/query` prints each `f32` with the fewest digits that read back exactly,
+  whether a client parses the number as an `f32` or as an `f64` and narrows it
+  (an arena step result shrinks from about 700 to 523 bytes; the values are identical).
+- The role is part of the world hash and the snapshot payload (version 3): world
+  hashes and the golden fixtures changed once, observations and trajectories did
+  not, and old snapshots are rejected with an error that names the version.
 
 ### Protocol changes in P2-M4 (breaking for MCP clients)
 

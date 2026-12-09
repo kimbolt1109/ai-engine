@@ -97,7 +97,8 @@ a typed contract rather than a pass-through:
 
 - Hand-written Draft 2020-12 `inputSchema`/`outputSchema` for every tool
   (`crates/engine-protocol/src/tools.rs`), with no schema-generation dependency.
-  `tools/list` is sent whole, so the schemas are budgeted to 16 KiB; the output
+  `tools/list` is sent whole, so the schemas are budgeted to 16 KiB (24 KiB since the
+  Phase 3 decision recorded in docs/ROADMAP.md; INVARIANTS.md I11); the output
   schemas therefore name the fields clients rely on and allow extras, and `until`
   is typed in full only in `env_step` (`env_step_batch` and `search_rollout` type
   its outline and the parsers check the rest). No input schema has a root
@@ -219,6 +220,32 @@ CPU architectures, and `-C target-cpu=native` stays out of scope because fused
 multiply-add contraction could change trajectories. Rapier's private narrow-phase
 caches remain unhashed (D11 gap); the committed-snapshot replay exercises them
 indirectly.
+
+**Amendment (P3-M2, 2026-12-09): first deliberate regeneration.** Entity roles are
+now part of the hash definition (INVARIANTS.md D11), exactly the case the
+Consequences paragraph above anticipated. Reviewer note for the one regeneration:
+
+- Reason: every entity of both environments carries `envs::Role`, so the world
+  encoding gained a column and `PAYLOAD_VERSION` went 2 -> 3. The role is hashed on
+  purpose: it decides what `world/query`, `world/describe` and the spatial tools
+  report, so two worlds that differ only in a role must not hash equal.
+- Files rewritten by `GOLDEN_REGEN=1 cargo test -p engine-envs --test golden`
+  (once): `trajectories.txt`, `physics_arena_3d_seed1_tick100.snap` (20,113 ->
+  20,257 bytes) and `multi_agent_forage_seed1_tick100.snap` (23,035 -> 23,224
+  bytes). Nothing else under the fixture directory exists.
+- What did not move: in all 24 rows the environment, seed, tick, observation count
+  and observation BLAKE3 are byte-identical to the old file; only the 24
+  `world_hash` values differ. The observation layouts and the physics trajectories
+  are therefore unchanged, and the regenerated file is a pure function of the new
+  hash definition.
+- The old version 2 snapshots are rejected with `snapshot envelope error: unsupported env payload version 2`
+  (arena and forage alike) instead of being misread; there is no compatibility
+  mode (pre-1.0, approved in docs/ROADMAP.md "Decisions taken").
+- The FFI first hashes printed by `scripts/test_ffi.py` changed with it
+  (`0x535ba4f3a14ccd97`, `0xf79c4735e934723b` -> `0x3f113f9f31c6d19a`,
+  `0x244b66126728ab14`); the script hard-codes none of them.
+- Cross-OS equality of the new fixtures is **unverified** until the Ubuntu and
+  Windows CI jobs both pass the same committed files, as for the first set.
 
 ## ADR-007 — In-memory clone fork and on-demand hashing
 

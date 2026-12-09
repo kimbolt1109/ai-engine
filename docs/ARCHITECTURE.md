@@ -160,8 +160,9 @@ in place of the methods' slashes. The MCP surface is described in "MCP tools" be
 The simulation methods are `engine/info`, `env/create`, `env/reset`, `env/step`,
 `env/step_batch`, `env/close`, `env/list`, `env/metrics`, `world/query`,
 `world/hash`, `snapshot/create`, `snapshot/restore`, `snapshot/fork`,
-`snapshot/list`, `snapshot/delete`, `snapshot/diff`, `search/rollout` and
-`sensor/capture` (requires `vision-cpu`).
+`snapshot/list`, `snapshot/delete`, `snapshot/diff`, `search/rollout`,
+`world/describe`, `world/raycast`, `world/overlap`, `world/nearest`,
+`world/line_of_sight` (P3-M2) and `sensor/capture` (requires `vision-cpu`).
 The four lifecycle and listing additions are also available as MCP tools
 `env_close`, `env_list`, `snapshot_list` and `snapshot_delete`.
 
@@ -196,17 +197,18 @@ and `SnapshotStore::total_bytes`. The existing `snapshot/create` result's
 JSON-RPC method it calls, a title and description, and hand-written Draft 2020-12
 `inputSchema` and `outputSchema` values built with `serde_json::json!` (no schema
 generator and no new dependency). Schemas have no `$schema` keyword; MCP defaults
-to 2020-12. `tools/list` is sent whole, so the schemas are budgeted to 16 KiB:
+to 2020-12. `tools/list` is sent whole, so the schemas are budgeted to 24 KiB (raised from 16 KiB in Phase 3):
 output schemas name the fields clients rely on (all required) and allow extra
 fields, `env_step` types the whole `until` grammar (four closed condition shapes),
 `search_rollout` types `schedule` but only the outline of `until`, and
 `env_step_batch` types its entries but only the outline of `until` and `schedule`
-(the parsers validate those nested grammars in full). The default build lists 17 tools
-in 15,252 bytes; `vision-cpu` adds `sensor_capture` (16,173 bytes). The bound covers
+(the parsers validate those nested grammars in full). The default build lists 22 tools
+in 20,325 bytes; `vision-cpu` adds `sensor_capture` (21,246 bytes). The bound covers
 both eras: the stateless 2026-07-28 `tools/list` also carries `resultType`, the
-serverInfo `_meta`, `ttlMs` and `cacheScope` (about 148 bytes more: 15,400 and 16,321
-bytes, which leaves 63 bytes under `vision-cpu`), and `tools_list_stays_within_16_kb`,
-the stdio test and the conformance script measure both.
+serverInfo `_meta`, `ttlMs` and `cacheScope` (about 148 bytes more: 20,473 and 21,394
+bytes, which leaves 3,182 bytes under `vision-cpu`, of which `tools_list_stays_within_budget`
+reserves 3 KiB for the P3-M3 trace tools), and that test, the stdio test and the
+conformance script measure both.
 
 `tools/call` resolves the tool, then runs its method:
 
@@ -222,8 +224,9 @@ the stdio test and the conformance script measure both.
   method error, so the numeric codes and `data.expected`/`data.got` keep their
   meaning. A contained panic is still a `-32603` JSON-RPC error (server fault).
 
-Read-only tools (`engine_info`, `env_list`, `world_query`, `world_hash`,
-`snapshot_list`, `snapshot_diff`, `sensor_capture`, `env_metrics`) carry
+Read-only tools (`engine_info`, `env_list`, `world_query`, `world_describe`,
+`world_raycast`, `world_overlap`, `world_nearest`, `world_line_of_sight`,
+`world_hash`, `snapshot_list`, `snapshot_diff`, `sensor_capture`, `env_metrics`) carry
 `annotations.readOnlyHint`. Action layout, handle lifetimes and configuration
 bounds are in the schemas' descriptions; the cross-field configuration rules the
 schemas cannot express (arena `arena_half_extent > wall_thickness + agent_radius`;
@@ -248,8 +251,8 @@ batch entry's action-or-schedule, a branch's schedule-or-actions) are unaffected
 Schema validity is necessary, not sufficient (INVARIANTS.md I11). Schema and parser
 agree on every syntactic shape both state, except the four lenient places below
 (types, bounds, enums, required and unknown keys, non-negative integer handles, the
-closed `until` condition shapes, schedule segments, the `world_query` filters, a
-batch entry's action-or-schedule); an integral float such as `2.0` is an integer to
+closed `until` condition shapes, schedule segments, the `world_query` filters and the
+P3-M2 tools and parameters, a batch entry's action-or-schedule); an integral float such as `2.0` is an integer to
 both. A `world_query` `component` that is not a string and a `radius` that is not a
 finite number of at least 0 are refused with or without `center`: a filter is never
 ignored. Only the parsers enforce the root exclusions above, `config` keys per
@@ -266,7 +269,7 @@ options (the other arguments, `until`, `schedule`, `action`, `center`, `gamma`,
 `return`, `keep`, `branches` and every required handle, refuse `null`); `world_query.limit` is clamped
 to 1..4096 and `sensor_capture` `width` and `height` to 1..256 (the result states
 the size used); `world_query.component` also takes the component names
-`arena::Agent`, `forage::Resource` and the like next to the six roles; and the
+`arena::Agent`, `forage::Resource` and the like next to the eight roles; and the
 direct `env/step` ignores unknown top-level keys. An empty `env_step_batch` batch is
 accepted by both and steps nothing. The conformance script pins every one of these.
 
@@ -863,3 +866,84 @@ while two separate medians do not, and single-thread comparisons pin both
 processes to one logical CPU: without it a long-lived process parked on a core
 shared with a busy neighbour measured up to 2.1x slower than a fresh one (same
 code, same session; WORKLOG P3-M1).
+
+## P3-M2 amendments (2026-12-09)
+
+### Roles, self-describing specs and the semantic surface
+
+Every entity the environments spawn carries `envs::Role` (`engine-envs`
+`describe.rs`): `floor`, `wall`, `obstacle`, `agent`, `goal`, `resource`,
+`drop_site` or `team_score`, stored as one byte (tags 1 to 8; an unknown tag is
+refused on decode). The floor and the four walls of both environments are now
+bodies with a role, so `world/query` and the spatial tools see them (the forage
+floor and walls were invisible before; the arena's used to be reported as static
+obstacles). `entity_descriptions` reads the stored role instead of probing for a
+type, and `EntityDesc` gains `body`, which is false for the markers without a rigid
+body (arena goal, forage drop site and scoreboard). The role is hashed and
+snapshotted, so the world encoding changed once: `PAYLOAD_VERSION` is 3 and a
+version 2 payload is refused by name (INVARIANTS.md D11, ADR-006 amendment).
+
+Specs describe themselves. `FieldSpec` gains `low`, `high`, `unit` and `labels`
+(the labels name every element of a field, with the unit as a suffix such as
+`vx_mps`); `ActionSpec` gains `names` and `units`. The old JSON still reads (every
+new key defaults), and a plain `(name, length)` spec serializes without `unit` and
+`labels` (`low` and `high` are `null`). The arena keeps `lidar` (bounded 0 to 1),
+`ego` (9 labelled elements) and `target`; the forage observation is now one field
+`agent_i` per agent of 23 labelled elements over exactly the flat layout that
+`agents_flat` had (same order, same offsets, 92 floats for four agents), and the
+action names are `forward`, `strafe`, `yaw` (arena) or `agent_i.forward` and so on
+(forage), with units such as `frac of 12 N`. `engine/info` adds `roles` and, per
+environment, `semantic_labels`: the table from the physics `semantic` id to its
+name (`1 structure`, `2 static_obstacle`, `3 dynamic_obstacle`, `4` or `6 agent`,
+`5 resource`; `0 none` for entities without a body). The C ABI's `spec_json`
+builds its own action names with the same strings and keeps its null top-level
+observation bounds; it carries the new per-field keys through `serde` and no
+action units.
+
+### world/describe and the spatial tools
+
+`world/describe {env_id, format: json|text, frame: world|agent, agent_index?, k?}`
+returns a bounded summary for one agent: its pose and speed, the goal or drop
+site, the score, the `k` nearest non-structure entities (default 4, at most 16),
+and what lies 20 m ahead (an observer-excluding ray). The text template is fixed
+(one fact per line, metres to two decimals, bearings in whole degrees) and the
+JSON uses the same rounding (metres 2 decimals, radians 3). Bearings run from +Z
+toward +X in the world frame; in the agent frame positions are `[right, up,
+forward]` and the bearing is measured from the heading, positive to the right.
+Everything is a pure function of the state (INVARIANTS.md I12): angles go through
+`libm`, numbers are rounded to fixed decimals before printing, and no ordering
+depends on hash iteration. On the arena at seed 7 the tool result is 673 bytes as
+JSON and 579 as text.
+
+The four spatial tools are thin, strict wrappers over `PhysicsWorld`:
+`world/raycast` (`origin`, `direction`, `max_distance` in (0, 10,000], optional
+`exclude`; solid, observer-excluding; a miss is `hit: false`),
+`world/overlap` (a sphere, or an upright capsule with `half_height`; `limit`
+1 to 4,096), `world/nearest` (`from` an entity id or a point, optional `component`
+role, `k` 1 to 64, never the origin entity; distances are to body centres, so a
+large floor or wall can rank near) and `world/line_of_sight` (`from` and
+`to` entity ids or points; the source is excluded, a blocker that is the target does
+not count, and the segment is open by 1 mm at both ends, so the answer is the same
+from either end and a marker lying on the floor is in contact with it, not behind it; measured, not proved: a long line that grazes a surface can differ between its ends, see INVARIANTS I8). A point (`origin`, `center`, `from`, `to`, `sort_by_distance_from`) has every coordinate within 100,000 m and a line of sight is at most 10,000 m long: past that `f32` cannot resolve the geometry, so the tools refuse instead of answering wrongly, and the JSON schemas leave both bounds out to stay inside the `tools/list` budget (`parser only` rows in the conformance drift table). They refuse what they cannot honour (`-32602`: bad shapes, ranges,
+unknown entities, `null`) and never clamp. `world/query` gains `fields` (a
+projection of `id`, `role`, `position`, `rotation`, `linvel`, `semantic`, `flags`,
+`body`, `distance`), `semantic` (a label filter), and `sort_by_distance_from` (an
+entity id or a point; ties by id, entities without a position last, `distance` in
+each entry); with none of these the output is the seven keys it always had.
+
+### float_format
+
+`env/reset`, `env/step`, `env/step_batch` (top level) and `world/query` accept
+`float_format: "f32"`. Every number in the result that is exactly an `f32` is
+printed with the shortest decimal that reads back to the same `f32` (`0.3`
+instead of `0.30000001192092896`). It is lossless for an `f32` client and for a
+client that parses the number as an `f64` and then narrows it: the short form is
+used only when both readers get the same bits (one magnitude, 7.038531e-26,
+would not, and keeps its exact digits). The hash and events are identical, and
+integers and strings are untouched. Measured on the
+arena at seed 7, one `env/step`: 699 bytes by default (700 on the wire) and 523 with
+`f32` (25.2% smaller). The roadmap's 350-byte target (against 463 bytes before P1-M2 made the
+lidar real) is not reachable without dropping fields or precision: the 29-value
+observation alone is 260 bytes in shortest `f32` digits and the other fields (the
+66-byte hash, the keys, the flags) add 263, so 350 bytes would mean dropping fields;
+the test keeps the ratio the target states (a cut of at least 24.4%).
