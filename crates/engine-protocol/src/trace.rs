@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use engine_core::{SimEnv, SimEvent};
-use engine_envs::{AnyEnv, EnvKind, MultiAgentForage, PhysicsArena};
+use engine_envs::{AnyEnv, Registry};
 use engine_physics::RAPIER_VERSION;
 use engine_vec::Segment;
 use serde_json::{json, Map, Value};
@@ -237,7 +237,7 @@ fn compare(
 
 /// Replays a trace in a fresh local env (never registered in the server, so
 /// verifying cannot leak an env) and compares every recorded tick and hash.
-pub(crate) fn verify_trace(text: &str) -> Value {
+pub(crate) fn verify_trace(text: &str, registry: &Registry) -> Value {
     let raw_lines: Vec<&str> = text
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -289,40 +289,13 @@ pub(crate) fn verify_trace(text: &str) -> Value {
         .get("env_type")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let Some(kind) = EnvKind::parse(env_type) else {
-        return fail(
-            None,
-            format!("unknown env_type `{env_type}` in trace header"),
-            ticks,
-            calls,
-            &hashes,
-        );
-    };
     let seed = header.get("seed").and_then(json_u64).unwrap_or(0);
     let config = header.get("config").cloned().unwrap_or_else(|| json!({}));
-    let mut env = match kind {
-        EnvKind::PhysicsArena3d => match engine_envs::config::parse_arena_config(&config) {
-            Ok(config) => match PhysicsArena::new(config) {
-                Ok(env) => AnyEnv::Arena(env),
-                Err(error) => {
-                    return fail(None, error.to_string(), ticks, calls, &hashes);
-                }
-            },
-            Err(error) => {
-                return fail(None, error.message, ticks, calls, &hashes);
-            }
-        },
-        EnvKind::MultiAgentForage => match engine_envs::config::parse_forage_config(&config) {
-            Ok(config) => match MultiAgentForage::new(config) {
-                Ok(env) => AnyEnv::Forage(env),
-                Err(error) => {
-                    return fail(None, error.to_string(), ticks, calls, &hashes);
-                }
-            },
-            Err(error) => {
-                return fail(None, error.message, ticks, calls, &hashes);
-            }
-        },
+    let mut env = match registry.create(env_type, &config) {
+        Ok(env) => AnyEnv::from_dyn(env),
+        Err(error) => {
+            return fail(None, error.message, ticks, calls, &hashes);
+        }
     };
     if let Err(error) = env.reset(seed) {
         return fail(Some(0), error.to_string(), ticks, calls, &hashes);

@@ -203,8 +203,11 @@ dependencies = [
  "blake3",
  "engine-core",
  "engine-physics",
+ "engine-protocol",
  "engine-snapshot",
+ "engine-vec",
  "libm",
+ "serde",
  "serde_json",
 ]
 

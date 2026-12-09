@@ -98,6 +98,15 @@ impl Component for Role {
     }
 }
 
+/// `engine/info` semantic-label table for one built-in env kind.
+pub(crate) fn semantic_labels_json(kind: EnvKind) -> Value {
+    let mut map = Map::new();
+    for (id, label) in kind.semantic_table() {
+        map.insert(id.to_string(), json!(label));
+    }
+    Value::Object(map)
+}
+
 /// Name of a physics `semantic` id, as sensors report it. Ids 4 and 6 are the
 /// arena and forage agents; 0 is "no body".
 pub fn semantic_label(id: u16) -> &'static str {
@@ -530,10 +539,17 @@ pub fn describe(env: &AnyEnv, options: &DescribeOptions) -> Result<Description, 
     };
     let linvel = observer_desc.linvel.unwrap_or([0.0; 3]);
     let yaw = yaw_from_rotation(rotation);
-    let kind = env.kind_enum();
-    let half_extent = match env {
-        AnyEnv::Arena(arena) => arena.config().arena_half_extent,
-        AnyEnv::Forage(forage) => forage.config().arena_half_extent,
+    let kind = env
+        .kind_enum()
+        .ok_or_else(|| EnvError::BadState("environment is not a reference env".to_string()))?;
+    let half_extent = if let Some(arena) = env.arena() {
+        arena.config().arena_half_extent
+    } else if let Some(forage) = env.forage() {
+        forage.config().arena_half_extent
+    } else {
+        return Err(EnvError::BadState(
+            "environment is not a reference env".to_string(),
+        ));
     };
     let mut description = Description {
         env: kind.label(),
@@ -590,8 +606,10 @@ pub fn describe(env: &AnyEnv, options: &DescribeOptions) -> Result<Description, 
     description.near = near;
 
     let origin = [position[0], position[1] + 0.25, position[2]];
-    let hit = env
+    let physics = env
         .physics()
+        .ok_or_else(|| EnvError::BadState("environment has no physics world".to_string()))?;
+    let hit = physics
         .raycast(
             origin,
             forward_from_yaw(yaw),
@@ -696,7 +714,7 @@ mod tests {
                     env.step(&zero).unwrap();
                 }
                 let descriptions = env.entity_descriptions();
-                let bodies = env.physics().len();
+                let bodies = env.physics().unwrap().len();
                 assert!(bodies > 0);
                 // Every body is described, with a role, and nothing but the
                 // markers (goal, drop site, scoreboard) is left out of the count.
@@ -707,7 +725,7 @@ mod tests {
                     "{} seed {seed}: world/query describes {described_bodies} bodies, physics has {bodies}",
                     kind.label()
                 );
-                for entity in env.physics().entities() {
+                for entity in env.physics().unwrap().entities() {
                     let desc = descriptions
                         .iter()
                         .find(|desc| desc.entity == entity)
@@ -725,10 +743,7 @@ mod tests {
                     EnvKind::MultiAgentForage => assert_eq!(markers, 2, "drop site and score"),
                 }
                 // The role of every described entity is the stored component.
-                let world_entities = match &env {
-                    AnyEnv::Arena(arena) => arena.entity_count(),
-                    AnyEnv::Forage(forage) => forage.entity_count(),
-                };
+                let world_entities = env.entity_count();
                 assert_eq!(descriptions.len(), world_entities, "no entity is hidden");
             }
         }

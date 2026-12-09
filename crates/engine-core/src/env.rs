@@ -1,5 +1,7 @@
 //! Environment contract: reset, step, observe, snapshot, fork.
 
+use std::any::Any;
+
 use serde::Serialize;
 
 use crate::entity::EntityId;
@@ -262,5 +264,195 @@ pub trait SimEnv: Snapshotable + Send {
             world_hash: outcome.world_hash,
             events: self.events().to_vec(),
         })
+    }
+}
+
+/// Object-safe environment interface: the [`SimEnv`] surface plus snapshot
+/// and restore, callable through `Box<dyn DynEnv>` (P4-M1). Every
+/// `SimEnv + Sync + 'static` type implements it automatically (blanket impl
+/// below), so a third-party env only implements `SimEnv`/`Snapshotable` and
+/// registers a factory. `from_snapshot` stays a concrete-type constructor:
+/// boxed envs are rebuilt by a factory's `restore`, never through the trait
+/// object. `Box<dyn DynEnv>` itself implements `SimEnv`/`Snapshotable` by
+/// delegation, so generic containers (`VecWorld`, branch runners) work over
+/// boxed envs unchanged; its `from_snapshot` is an error (see the impl).
+pub trait DynEnv: Send + Sync + Any {
+    fn kind(&self) -> &'static str;
+    fn observation_spec(&self) -> &ObservationSpec;
+    fn action_spec(&self) -> &ActionSpec;
+    fn reset(&mut self, seed: u64) -> Result<StepOutcome, EnvError>;
+    fn step(&mut self, action: &[f32]) -> Result<StepOutcome, EnvError>;
+    fn advance(&mut self, action: &[f32]) -> Result<AdvanceOutcome, EnvError>;
+    fn observation(&self) -> &[f32];
+    fn events(&self) -> &[SimEvent];
+    fn is_done(&self) -> bool;
+    fn entity_translation(&self, entity: EntityId) -> Option<[f32; 3]>;
+    fn agent_rewards(&self) -> Option<&[f32]>;
+    fn tick(&self) -> u64;
+    fn world_hash(&self) -> WorldHash;
+    fn snapshot(&self) -> Result<Vec<u8>, CoreError>;
+    fn restore(&mut self, bytes: &[u8]) -> Result<(), CoreError>;
+
+    /// Independent boxed copy at the current tick (the concrete type's
+    /// in-memory fork).
+    fn fork_box(&self) -> Result<Box<dyn DynEnv>, CoreError>;
+
+    /// Replaces this env's state with `source`'s. The default goes through
+    /// the snapshot envelope, which is equivalent to the concrete
+    /// `restore_from` by D14 (an env restored from its own snapshot is
+    /// indistinguishable from an in-memory fork of it).
+    fn restore_from_dyn(&mut self, source: &dyn DynEnv) -> Result<(), CoreError> {
+        if source.kind() != self.kind() {
+            return Err(CoreError::InvalidData(format!(
+                "cannot restore a {} environment from a {} one",
+                self.kind(),
+                source.kind()
+            )));
+        }
+        let bytes = source.snapshot()?;
+        self.restore(&bytes)
+    }
+
+    /// This env as `&dyn Any`, for downcasting to a concrete env type.
+    fn as_any(&self) -> &dyn Any;
+}
+
+impl<T> DynEnv for T
+where
+    T: SimEnv + Sync + 'static,
+{
+    fn kind(&self) -> &'static str {
+        <T as SimEnv>::kind(self)
+    }
+    fn observation_spec(&self) -> &ObservationSpec {
+        <T as SimEnv>::observation_spec(self)
+    }
+    fn action_spec(&self) -> &ActionSpec {
+        <T as SimEnv>::action_spec(self)
+    }
+    fn reset(&mut self, seed: u64) -> Result<StepOutcome, EnvError> {
+        <T as SimEnv>::reset(self, seed)
+    }
+    fn step(&mut self, action: &[f32]) -> Result<StepOutcome, EnvError> {
+        <T as SimEnv>::step(self, action)
+    }
+    fn advance(&mut self, action: &[f32]) -> Result<AdvanceOutcome, EnvError> {
+        <T as SimEnv>::advance(self, action)
+    }
+    fn observation(&self) -> &[f32] {
+        <T as SimEnv>::observation(self)
+    }
+    fn events(&self) -> &[SimEvent] {
+        <T as SimEnv>::events(self)
+    }
+    fn is_done(&self) -> bool {
+        <T as SimEnv>::is_done(self)
+    }
+    fn entity_translation(&self, entity: EntityId) -> Option<[f32; 3]> {
+        <T as SimEnv>::entity_translation(self, entity)
+    }
+    fn agent_rewards(&self) -> Option<&[f32]> {
+        <T as SimEnv>::agent_rewards(self)
+    }
+    fn tick(&self) -> u64 {
+        <T as SimEnv>::tick(self)
+    }
+    fn world_hash(&self) -> WorldHash {
+        <T as SimEnv>::world_hash(self)
+    }
+    fn snapshot(&self) -> Result<Vec<u8>, CoreError> {
+        <T as Snapshotable>::snapshot(self)
+    }
+    fn restore(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
+        <T as Snapshotable>::restore(self, bytes)
+    }
+    fn fork_box(&self) -> Result<Box<dyn DynEnv>, CoreError> {
+        Ok(Box::new(<T as Snapshotable>::fork_in_memory(self)?))
+    }
+    fn restore_from_dyn(&mut self, source: &dyn DynEnv) -> Result<(), CoreError> {
+        // Fast path: a same-type source restores in memory (no envelope
+        // round trip), exactly like the concrete `restore_from`.
+        if let Some(source) = source.as_any().downcast_ref::<T>() {
+            return <T as Snapshotable>::restore_from(self, source);
+        }
+        if source.kind() != <T as SimEnv>::kind(self) {
+            return Err(CoreError::InvalidData(format!(
+                "cannot restore a {} environment from a {} one",
+                <T as SimEnv>::kind(self),
+                source.kind()
+            )));
+        }
+        let bytes = source.snapshot()?;
+        self.restore(&bytes)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl SimEnv for Box<dyn DynEnv> {
+    fn kind(&self) -> &'static str {
+        (**self).kind()
+    }
+    fn observation_spec(&self) -> &ObservationSpec {
+        (**self).observation_spec()
+    }
+    fn action_spec(&self) -> &ActionSpec {
+        (**self).action_spec()
+    }
+    fn reset(&mut self, seed: u64) -> Result<StepOutcome, EnvError> {
+        (**self).reset(seed)
+    }
+    fn step(&mut self, action: &[f32]) -> Result<StepOutcome, EnvError> {
+        (**self).step(action)
+    }
+    fn advance(&mut self, action: &[f32]) -> Result<AdvanceOutcome, EnvError> {
+        (**self).advance(action)
+    }
+    fn observation(&self) -> &[f32] {
+        (**self).observation()
+    }
+    fn events(&self) -> &[SimEvent] {
+        (**self).events()
+    }
+    fn is_done(&self) -> bool {
+        (**self).is_done()
+    }
+    fn entity_translation(&self, entity: EntityId) -> Option<[f32; 3]> {
+        (**self).entity_translation(entity)
+    }
+    fn agent_rewards(&self) -> Option<&[f32]> {
+        (**self).agent_rewards()
+    }
+    fn tick(&self) -> u64 {
+        (**self).tick()
+    }
+    fn world_hash(&self) -> WorldHash {
+        (**self).world_hash()
+    }
+}
+
+impl Snapshotable for Box<dyn DynEnv> {
+    fn snapshot(&self) -> Result<Vec<u8>, CoreError> {
+        (**self).snapshot()
+    }
+    fn restore(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
+        (**self).restore(bytes)
+    }
+    fn from_snapshot(_bytes: &[u8]) -> Result<Self, CoreError> {
+        Err(CoreError::InvalidData(
+            "a boxed env cannot be rebuilt from snapshot bytes without its \
+             factory; restore through the registry instead"
+                .to_string(),
+        ))
+    }
+    fn fork_in_memory(&self) -> Result<Self, CoreError> {
+        (**self).fork_box()
+    }
+    fn fork(&mut self) -> Result<Self, CoreError> {
+        (**self).fork_box()
+    }
+    fn restore_from(&mut self, source: &Self) -> Result<(), CoreError> {
+        (**self).restore_from_dyn(source.as_ref())
     }
 }

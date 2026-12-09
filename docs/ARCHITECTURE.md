@@ -86,9 +86,10 @@ explicit and `fork_payload` clones the envelope for an independent world.
 `Snapshotable` has two interchangeable ways to branch:
 
 - **Envelope path** (`snapshot`, `restore`, `from_snapshot`, `fork`): sealed
-  bytes that cross process boundaries and survive restarts. `AnyEnv::from_snapshot`
-  opens the envelope (and verifies its checksum) once and hands it to the
-  matching environment. `restore` is transactional: the snapshot is decoded,
+  bytes that cross process boundaries and survive restarts. `Registry::restore`
+  (which `AnyEnv::from_snapshot` delegates to) opens the envelope (and verifies
+  its checksum) once, reads the string env tag from the payload, and hands the
+  opened envelope to that env's factory. `restore` is transactional: the snapshot is decoded,
   validated and hash-checked into a detached environment first, then moved into
   the existing one, and `PhysicsWorld::restore` moves the decoded Rapier sets
   into the existing Rapier world, so the pipeline and CCD workspaces survive.
@@ -947,3 +948,39 @@ lidar real) is not reachable without dropping fields or precision: the 29-value
 observation alone is 260 bytes in shortest `f32` digits and the other fields (the
 66-byte hash, the keys, the flags) add 263, so 350 bytes would mean dropping fields;
 the test keeps the ratio the target states (a cut of at least 24.4%).
+
+## P4-M1 amendments (2026-12-09)
+
+### Open registry, shared SimCore, serde configs (ADR-008)
+
+All env construction goes through `engine_envs::Registry` (I14): factories
+(`EnvFactory{name, describe, create, restore, restore_opened}`) in
+registration order, the two built-ins first. The protocol server holds a
+registry (`EngineServer::register_env` adds third-party envs; `env/create`,
+`engine/info`, snapshot fork/diff/search restore and trace verify all go
+through it), the FFI builds through `EnvConfig::build` into the default
+registry, and the bench creates through it in the `dyn64` workload. `AnyEnv`
+is now a wrapper over `Box<dyn DynEnv>` (downcast accessors `arena()`/`forage()`
+for the reference introspection surface; `physics()` is `Option` because
+third-party envs have no Rapier world to share). The generic `VecWorld<E>`
+path is unchanged, and `VecWorld<Box<dyn DynEnv>>` works over the delegating
+`SimEnv`/`Snapshotable` impls for boxed envs.
+
+`SimCore` (`engine-envs/src/core.rs`) owns the fields and mechanics both
+reference envs share (world, physics, clock, RNG, done, config hash; payload
+seal/decode; transactional install; in-memory fork/restore; room and agent
+spawning; entity-description collection; the config binary codec macro),
+cutting `arena.rs`+`forage.rs` from 3,044 to 2,728 lines.
+
+Snapshot payload v4 carries the env tag as a string instead of the u8 tag;
+the world-hash layout stays at its frozen v3 bytes, so every world hash and
+observation is unchanged (`trajectories.txt` byte-identical) while the two
+sealed snapshot fixtures grew by the tag string (arena 20,257 -> 20,276
+bytes, forage 23,224 -> 23,245) and were regenerated once. Version 3 (and
+earlier) payloads are rejected with `unsupported env payload version N`.
+
+Configs derive serde `Serialize`/`Deserialize` with `deny_unknown_fields`
+and struct defaults; unknown keys are still listed before parsing, integral
+floats still count as integers for integer fields, and range/cross-field
+rules remain in each config's `validate`. The protocol's hand-rolled
+`parse_arena_config`/`parse_forage_config` wrappers are gone.

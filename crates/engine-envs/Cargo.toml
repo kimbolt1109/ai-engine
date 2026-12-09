@@ -10,10 +10,13 @@ engine-core.workspace = true
 engine-physics.workspace = true
 engine-snapshot.workspace = true
 libm.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 blake3.workspace = true
+engine-protocol.workspace = true
+engine-vec.workspace = true
 
 [lints]
 workspace = true

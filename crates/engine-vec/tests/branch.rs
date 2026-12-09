@@ -621,13 +621,13 @@ fn validates_limits_and_done_snapshot_before_stepping() {
         Err(BranchError::Invalid { branch: 0, .. })
     ));
     assert_eq!(root.steps.load(Ordering::SeqCst), 0);
-    let mut done = AnyEnv::Arena(
+    let mut done = AnyEnv::from_dyn(Box::new(
         engine_envs::PhysicsArena::new(engine_envs::ArenaConfig {
             max_episode_ticks: 1,
             ..engine_envs::ArenaConfig::default()
         })
         .unwrap(),
-    );
+    ));
     done.reset(7).unwrap();
     done.step(&[0.0; 3]).unwrap();
     let done = AnyEnv::from_snapshot(&done.snapshot().unwrap()).unwrap();
@@ -719,7 +719,7 @@ fn check_marker_distance(kind: EnvKind) {
     let marker = marker_of(&root);
     let marker_position = marker.position.unwrap();
     assert!(
-        root.physics().translation(marker.entity).is_none(),
+        root.physics().unwrap().translation(marker.entity).is_none(),
         "{} marker must be body-less for this test to mean anything",
         kind.label()
     );
@@ -729,7 +729,7 @@ fn check_marker_distance(kind: EnvKind) {
     );
     assert_eq!(
         root.entity_translation(agent),
-        root.physics().translation(agent)
+        root.physics().unwrap().translation(agent)
     );
 
     let dim = root.action_spec().dim;
@@ -741,7 +741,7 @@ fn check_marker_distance(kind: EnvKind) {
         .map(|_| {
             probe.step(&action).unwrap();
             squared_distance(
-                probe.physics().translation(agent).unwrap(),
+                probe.physics().unwrap().translation(agent).unwrap(),
                 marker_of(&probe).position.unwrap(),
             )
         })

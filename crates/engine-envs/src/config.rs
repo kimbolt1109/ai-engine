@@ -1,16 +1,23 @@
-//! JSON configuration of the reference environments.
+//! JSON configuration of the reference environments (serde, P4-M1).
 //!
-//! The stdio protocol (`env/create`) and the C ABI (`ai_engine_vec_create_ex`)
-//! accept the same `config` object, validated by the same code: unknown keys,
-//! out-of-range numbers and non-integral counts are rejected with a
-//! [`ConfigError`] before any environment is built, so a request that passes
-//! here can never reach a physics panic through an extreme value.
+//! `ArenaConfig`/`ForageConfig` derive `Deserialize` with
+//! `deny_unknown_fields` and struct-level defaults, so a config object is
+//! their JSON form: omitted keys take the Rust defaults, unknown keys and
+//! wrongly typed values are rejected, and the range/cross-field rules stay
+//! in each config's `validate`. Parsing keeps the pre-serde error contract
+//! where clients could observe it: unknown keys are listed before parsing
+//! (`unknown`/`allowed` data), integral floats for integer fields still
+//! count as integers (`8.0` for `num_agents`), and a `validate` rejection
+//! names its key. The stdio protocol (`env/create`) and the C ABI
+//! (`ai_engine_vec_create_ex`) accept the same `config` object through this
+//! code and the registry, so a request that passes here can never reach a
+//! physics panic through an extreme value.
 
 use serde_json::{json, Map, Value};
 
 use engine_core::EnvError;
 
-use crate::{AnyEnv, ArenaConfig, EnvKind, ForageConfig, MultiAgentForage, PhysicsArena};
+use crate::{default_registry, AnyEnv, ArenaConfig, EnvKind, ForageConfig};
 
 /// A rejected configuration: a human-readable message plus structured data
 /// (`key`/`expected`/`got`, or `unknown`/`allowed` for unknown keys).
@@ -60,12 +67,26 @@ impl EnvConfig {
         }
     }
 
-    /// Builds a fresh, un-reset environment with this configuration.
+    /// Builds a fresh, un-reset environment with this configuration, through
+    /// the default registry.
     pub fn build(&self) -> Result<AnyEnv, EnvError> {
-        match self {
-            Self::Arena(config) => Ok(AnyEnv::Arena(PhysicsArena::new(*config)?)),
-            Self::Forage(config) => Ok(AnyEnv::Forage(MultiAgentForage::new(*config)?)),
-        }
+        let (label, value) = match self {
+            Self::Arena(config) => (
+                EnvKind::PhysicsArena3d.label(),
+                serde_json::to_value(config)
+                    .map_err(|error| EnvError::Config(error.to_string()))?,
+            ),
+            Self::Forage(config) => (
+                EnvKind::MultiAgentForage.label(),
+                serde_json::to_value(config)
+                    .map_err(|error| EnvError::Config(error.to_string()))?,
+            ),
+        };
+        Ok(AnyEnv::from_dyn(
+            default_registry()
+                .create(label, &value)
+                .map_err(|error| EnvError::Config(error.message))?,
+        ))
     }
 }
 
@@ -94,73 +115,57 @@ fn config_keys(map: &Map<String, Value>, allowed: &[&str]) -> Result<(), ConfigE
     Ok(())
 }
 
-fn config_int(
-    map: &Map<String, Value>,
-    key: &str,
-    min: u64,
-    max: u64,
-) -> Result<Option<u64>, ConfigError> {
-    let Some(value) = map.get(key) else {
-        return Ok(None);
-    };
-    let expected = format!("integer in [{min}, {max}]");
-    let number = value.as_u64().or_else(|| {
-        value
-            .as_f64()
-            .filter(|number| {
-                number.is_finite()
-                    && *number >= 0.0
-                    && number.fract() == 0.0
-                    && *number < u64::MAX as f64
-            })
-            .map(|number| number as u64)
-    });
-    number
-        .filter(|number| *number >= min && *number <= max)
-        .map(Some)
-        .ok_or_else(|| config_error(key, &expected, value))
+/// Rewrites integral floats (`8.0`) for integer fields as JSON integers, so
+/// serde's strict integer types accept exactly the values the hand-written
+/// parser accepted while anything fractional still fails to parse.
+fn normalize_integral_floats(map: &mut Map<String, Value>, int_keys: &[&str]) {
+    for key in int_keys {
+        let Some(value) = map.get(*key).cloned() else {
+            continue;
+        };
+        if let Some(number) = value.as_f64().filter(|number| {
+            number.is_finite()
+                && *number >= 0.0
+                && number.fract() == 0.0
+                && *number < u64::MAX as f64
+        }) {
+            map.insert((*key).to_string(), json!(number as u64));
+        }
+    }
 }
 
-fn config_float(
-    map: &Map<String, Value>,
-    key: &str,
-    min: f64,
-    inclusive: bool,
-) -> Result<Option<f32>, ConfigError> {
-    let Some(value) = map.get(key) else {
-        return Ok(None);
-    };
-    let expected = format!(
-        "normal f32{} in {}{min}, 10000]",
-        if inclusive && min == 0.0 {
-            " or zero"
-        } else {
-            ""
-        },
-        if inclusive { "[" } else { "(" }
-    );
-    let number = value
-        .as_f64()
-        .filter(|number| {
-            let cast = *number as f32;
-            number.is_finite()
-                && *number <= 10_000.0
-                && (if inclusive {
-                    *number >= min
-                } else {
-                    *number > min
-                })
-                && (cast.is_normal() || (inclusive && min == 0.0 && *number == 0.0))
-        })
-        .ok_or_else(|| config_error(key, &expected, value))?;
-    Ok(Some(number as f32))
+/// Maps a `validate` rejection (whose message names its field first) onto
+/// the `key`/`expected`/`got` data shape.
+fn validate_error(error: EnvError, map: &Map<String, Value>, key: &str) -> ConfigError {
+    let message = error.to_string();
+    let raw = message
+        .strip_prefix("invalid environment configuration: ")
+        .unwrap_or(&message)
+        .to_string();
+    ConfigError {
+        message: raw.clone(),
+        data: json!({
+            "key": key,
+            "expected": raw,
+            "got": map.get(key).cloned().unwrap_or(Value::Null),
+        }),
+    }
+}
+
+fn parse_with_serde<C>(value: &Value) -> Result<C, ConfigError>
+where
+    C: serde::de::DeserializeOwned,
+{
+    serde_json::from_value(value.clone()).map_err(|error| ConfigError {
+        message: format!("invalid config: {error}"),
+        data: json!({"expected": "config object with correctly typed fields", "got": value}),
+    })
 }
 
 /// Parses a `physics_arena_3d` config object (`null` selects the defaults).
 pub fn parse_arena_config(value: &Value) -> Result<ArenaConfig, ConfigError> {
-    let mut config = ArenaConfig::default();
     if value.is_null() {
-        return Ok(config);
+        return Ok(ArenaConfig::default());
     }
     let map = value
         .as_object()
@@ -181,61 +186,62 @@ pub fn parse_arena_config(value: &Value) -> Result<ArenaConfig, ConfigError> {
             "goal_radius",
         ],
     )?;
-    if let Some(number) = config_float(map, "arena_half_extent", 4.0, true)? {
-        config.arena_half_extent = number;
-    }
-    if let Some(number) = config_float(map, "wall_height", 0.0, false)? {
-        config.wall_height = number;
-    }
-    if let Some(number) = config_float(map, "wall_thickness", 0.0, false)? {
-        config.wall_thickness = number;
-    }
-    if let Some(number) = config_int(map, "num_static_obstacles", 0, 4_000)? {
-        config.num_static_obstacles = number as usize;
-    }
-    if let Some(number) = config_int(map, "num_dynamic_obstacles", 0, 64)? {
-        config.num_dynamic_obstacles = number as usize;
-    }
-    if let Some(number) = config_int(map, "max_episode_ticks", 1, u64::MAX)? {
-        config.max_episode_ticks = number;
-    }
-    if let Some(number) = config_int(map, "lidar_rays", 4, 128)? {
-        if !number.is_multiple_of(2) {
-            return Err(config_error(
-                "lidar_rays",
-                "even integer in [4, 128]",
-                &json!(number),
-            ));
-        }
-        config.lidar_rays = number as usize;
-    }
-    if let Some(number) = config_float(map, "lidar_max_distance", 0.0, false)? {
-        config.lidar_max_distance = number;
-    }
-    if let Some(number) = config_float(map, "agent_radius", 0.0, false)? {
-        config.agent_radius = number;
-    }
-    if let Some(number) = config_float(map, "agent_half_height", 0.0, false)? {
-        config.agent_half_height = number;
-    }
-    if let Some(number) = config_float(map, "goal_radius", 0.0, false)? {
-        config.goal_radius = number;
-    }
-    if config.arena_half_extent <= config.wall_thickness + config.agent_radius {
-        return Err(config_error(
-            "arena_half_extent",
-            "> wall_thickness + agent_radius",
-            &json!(config.arena_half_extent),
-        ));
-    }
+    let mut normalized = map.clone();
+    normalize_integral_floats(
+        &mut normalized,
+        &[
+            "num_static_obstacles",
+            "num_dynamic_obstacles",
+            "max_episode_ticks",
+            "lidar_rays",
+        ],
+    );
+    let config: ArenaConfig = parse_with_serde(&Value::Object(normalized))?;
+    config
+        .validate()
+        .map_err(|error| validate_error(error, map, culprit_arena(&config)))?;
     Ok(config)
+}
+
+/// First arena field (in the pre-serde parser's order) violating its rule;
+/// used only to name the key in a `validate` rejection, whose grouped
+/// messages (`agent dimensions must be ...`) do not.
+fn culprit_arena(config: &ArenaConfig) -> &'static str {
+    let positive = |value: f32| value.is_normal() && value > 0.0 && value <= 1e4;
+    if !config.arena_half_extent.is_finite() || !(4.0..=1e4).contains(&config.arena_half_extent) {
+        "arena_half_extent"
+    } else if !positive(config.wall_height) {
+        "wall_height"
+    } else if !positive(config.wall_thickness) {
+        "wall_thickness"
+    } else if config.num_static_obstacles > 4_000 {
+        "num_static_obstacles"
+    } else if config.num_dynamic_obstacles > 64 {
+        "num_dynamic_obstacles"
+    } else if config.max_episode_ticks == 0 {
+        "max_episode_ticks"
+    } else if config.lidar_rays < 4
+        || config.lidar_rays > 128
+        || !config.lidar_rays.is_multiple_of(2)
+    {
+        "lidar_rays"
+    } else if !positive(config.lidar_max_distance) {
+        "lidar_max_distance"
+    } else if !positive(config.agent_radius) {
+        "agent_radius"
+    } else if !positive(config.agent_half_height) {
+        "agent_half_height"
+    } else if !positive(config.goal_radius) {
+        "goal_radius"
+    } else {
+        "arena_half_extent"
+    }
 }
 
 /// Parses a `multi_agent_forage` config object (`null` selects the defaults).
 pub fn parse_forage_config(value: &Value) -> Result<ForageConfig, ConfigError> {
-    let mut config = ForageConfig::default();
     if value.is_null() {
-        return Ok(config);
+        return Ok(ForageConfig::default());
     }
     let map = value
         .as_object()
@@ -255,57 +261,65 @@ pub fn parse_forage_config(value: &Value) -> Result<ForageConfig, ConfigError> {
             "dropoff_radius",
         ],
     )?;
-    if let Some(number) = config_int(map, "num_agents", 2, 8)? {
-        config.num_agents = number as usize;
-    }
-    if let Some(number) = config_int(map, "num_resources", 2, 64)? {
-        config.num_resources = number as usize;
-    }
-    if let Some(number) = config_float(map, "arena_half_extent", 5.0, true)? {
-        config.arena_half_extent = number;
-    }
-    if let Some(number) = config_int(map, "max_episode_ticks", 1, u64::MAX)? {
-        config.max_episode_ticks = number;
-    }
-    if let Some(number) = config_int(map, "target_deposits", 1, u64::MAX)? {
-        config.target_deposits = u32::try_from(number).map_err(|_| {
-            config_error(
+    let mut normalized = map.clone();
+    normalize_integral_floats(
+        &mut normalized,
+        &[
+            "num_agents",
+            "num_resources",
+            "max_episode_ticks",
+            "target_deposits",
+        ],
+    );
+    // Serde's u32 overflow error does not name the field; keep the old
+    // keyed rejection for `target_deposits` above `u32::MAX`.
+    if let Some(value) = normalized.get("target_deposits") {
+        if value
+            .as_u64()
+            .is_some_and(|number| number > u64::from(u32::MAX))
+        {
+            return Err(config_error(
                 "target_deposits",
                 "integer in [1, 4294967295]",
-                &json!(number),
-            )
-        })?;
+                value,
+            ));
+        }
     }
-    if let Some(number) = config_float(map, "agent_radius", 0.0, false)? {
-        config.agent_radius = number;
-    }
-    if let Some(number) = config_float(map, "agent_half_height", 0.0, false)? {
-        config.agent_half_height = number;
-    }
-    if let Some(number) = config_float(map, "resource_radius", 0.0, false)? {
-        config.resource_radius = number;
-    }
-    if let Some(number) = config_float(map, "pickup_margin", 0.0, true)? {
-        config.pickup_margin = number;
-    }
-    if let Some(number) = config_float(map, "dropoff_radius", 0.0, false)? {
-        config.dropoff_radius = number;
-    }
-    if config.dropoff_radius <= config.agent_radius {
-        return Err(config_error(
-            "dropoff_radius",
-            "> agent_radius and <= 10000",
-            &json!(config.dropoff_radius),
-        ));
-    }
-    if config.arena_half_extent <= config.dropoff_radius + 1.0 {
-        return Err(config_error(
-            "arena_half_extent",
-            "> dropoff_radius + 1",
-            &json!(config.arena_half_extent),
-        ));
-    }
+    let config: ForageConfig = parse_with_serde(&Value::Object(normalized))?;
+    config
+        .validate()
+        .map_err(|error| validate_error(error, map, culprit_forage(&config)))?;
     Ok(config)
+}
+
+/// First forage field violating its rule (see `culprit_arena`).
+fn culprit_forage(config: &ForageConfig) -> &'static str {
+    let positive = |value: f32| value.is_normal() && value > 0.0 && value <= 1e4;
+    if !(2..=8).contains(&config.num_agents) {
+        "num_agents"
+    } else if !(2..=64).contains(&config.num_resources) {
+        "num_resources"
+    } else if !config.arena_half_extent.is_finite()
+        || !(5.0..=1e4).contains(&config.arena_half_extent)
+    {
+        "arena_half_extent"
+    } else if config.max_episode_ticks == 0 {
+        "max_episode_ticks"
+    } else if config.target_deposits == 0 {
+        "target_deposits"
+    } else if !positive(config.agent_radius) {
+        "agent_radius"
+    } else if !positive(config.agent_half_height) {
+        "agent_half_height"
+    } else if !positive(config.resource_radius) {
+        "resource_radius"
+    } else if config.pickup_margin != 0.0 && !positive(config.pickup_margin) {
+        "pickup_margin"
+    } else if !positive(config.dropoff_radius) || config.dropoff_radius <= config.agent_radius {
+        "dropoff_radius"
+    } else {
+        "arena_half_extent"
+    }
 }
 
 #[cfg(test)]
@@ -340,7 +354,7 @@ mod tests {
             let env = EnvConfig::default_for(kind)
                 .build()
                 .expect("default config");
-            assert_eq!(env.kind_enum(), kind);
+            assert_eq!(env.kind_enum(), Some(kind));
         }
     }
 }

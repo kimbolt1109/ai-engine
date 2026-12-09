@@ -88,10 +88,12 @@ type Factory = fn() -> Result<AnyEnv, EnvError>;
 
 /// Episodes of 60 ticks, so 500 steps cross several auto-resets per env.
 fn short_arena() -> Result<AnyEnv, EnvError> {
-    Ok(AnyEnv::Arena(PhysicsArena::new(ArenaConfig {
-        max_episode_ticks: 60,
-        ..ArenaConfig::default()
-    })?))
+    Ok(AnyEnv::from_dyn(Box::new(PhysicsArena::new(
+        ArenaConfig {
+            max_episode_ticks: 60,
+            ..ArenaConfig::default()
+        },
+    )?)))
 }
 
 #[test]
@@ -267,10 +269,12 @@ fn hashes_follow_direct_environment_mutation() {
 
 /// Forage with a 30-tick horizon, so a few hundred steps cross many auto-resets.
 fn short_forage() -> Result<AnyEnv, EnvError> {
-    Ok(AnyEnv::Forage(MultiAgentForage::new(ForageConfig {
-        max_episode_ticks: 30,
-        ..ForageConfig::default()
-    })?))
+    Ok(AnyEnv::from_dyn(Box::new(MultiAgentForage::new(
+        ForageConfig {
+            max_episode_ticks: 30,
+            ..ForageConfig::default()
+        },
+    )?)))
 }
 
 /// D8 extension: the per-agent rewards and the final observations are part of
@@ -323,10 +327,12 @@ fn agent_rewards_and_final_obs_are_thread_independent() {
 
 /// Forage whose episodes end exactly after `horizon` ticks.
 fn forage_with_horizon(horizon: u64) -> Result<AnyEnv, EnvError> {
-    Ok(AnyEnv::Forage(MultiAgentForage::new(ForageConfig {
-        max_episode_ticks: horizon,
-        ..ForageConfig::default()
-    })?))
+    Ok(AnyEnv::from_dyn(Box::new(MultiAgentForage::new(
+        ForageConfig {
+            max_episode_ticks: horizon,
+            ..ForageConfig::default()
+        },
+    )?)))
 }
 
 const FORAGE_OBS_PER_AGENT: usize = 23;

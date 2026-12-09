@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::time::Instant;
 
-use engine_core::{EntityId, HashPolicy, SimEnv, Snapshotable};
-use engine_envs::{AnyEnv, EnvKind};
+use engine_core::{EntityId, EnvError, HashPolicy, SimEnv, Snapshotable};
+use engine_envs::{AnyEnv, ArenaConfig, EnvKind, PhysicsArena, Registry};
 use engine_physics::{BodyDesc, BodyKind, ColliderShape, PhysicsWorld};
 use engine_protocol::server::ServerLimits;
 use engine_protocol::EngineServer;
@@ -60,6 +60,7 @@ pub(crate) fn run(mode: &str) -> BenchResult<Value> {
         "vec256" => vector_memory(256),
         "stability" => stability(),
         "vision" => vision(),
+        "dyn64" => dyn64(),
         other => Err(format!("unknown child mode `{other}`").into()),
     }
 }
@@ -381,6 +382,7 @@ fn microbenchmarks(metrics: &mut BTreeMap<String, f64>) -> BenchResult<()> {
     let started = Instant::now();
     for _ in 0..2_000 {
         env.physics()
+            .ok_or("arena has no physics world")?
             .lidar_distances(origin, &dirs, 20.0, &mut out, Some(observer))?;
         black_box(&out);
     }
@@ -606,11 +608,23 @@ fn vision() -> BenchResult<Value> {
         max_distance: 50.0,
     })?;
     for _ in 0..3 {
-        camera.capture(env.physics(), origin, yaw, 0.3, Some(observer))?;
+        camera.capture(
+            env.physics().ok_or("arena has no physics world")?,
+            origin,
+            yaw,
+            0.3,
+            Some(observer),
+        )?;
     }
     let started = Instant::now();
     for _ in 0..20 {
-        black_box(camera.capture(env.physics(), origin, yaw, 0.3, Some(observer))?);
+        black_box(camera.capture(
+            env.physics().ok_or("arena has no physics world")?,
+            origin,
+            yaw,
+            0.3,
+            Some(observer),
+        )?);
     }
     let elapsed = started.elapsed();
     Ok(response(BTreeMap::from([(
@@ -622,6 +636,52 @@ fn vision() -> BenchResult<Value> {
 #[cfg(not(feature = "vision-cpu"))]
 fn vision() -> BenchResult<Value> {
     Ok(json!({"metrics": {}, "checks": [], "skipped": "build with --features vision-cpu"}))
+}
+
+/// P4-M1 same-run gate: `VecWorld<64>` over `Box<dyn DynEnv>` (created through
+/// the registry) versus `VecWorld<64>` over concrete `PhysicsArena`, arena
+/// defaults, scripted actions, 4 threads. Run: `--child dyn64`.
+fn dyn64() -> BenchResult<Value> {
+    fn measure<E>(factory: impl Fn() -> Result<E, EnvError>) -> BenchResult<f64>
+    where
+        E: SimEnv,
+    {
+        let mut world = VecWorld::new(64, 20_261_206, 4, factory)?;
+        let columns = world.num_envs() * world.action_dim();
+        let actions = scripted_actions(columns);
+        for tick in 0..20 {
+            let start = tick % PERIOD * columns;
+            world.step(&actions[start..start + columns])?;
+        }
+        let started = Instant::now();
+        for tick in 0..1_000 {
+            let start = tick % PERIOD * columns;
+            world.step(&actions[start..start + columns])?;
+        }
+        let elapsed = started.elapsed();
+        Ok((64.0 * 1_000.0) / elapsed.as_secs_f64())
+    }
+    let registry = Registry::with_builtins();
+    let (mut concrete, mut dyn_env) = (Vec::new(), Vec::new());
+    for _ in 0..3 {
+        concrete.push(measure(|| PhysicsArena::new(ArenaConfig::default()))?);
+        dyn_env.push(measure(|| {
+            registry
+                .create("physics_arena_3d", &json!({}))
+                .map_err(|error| EnvError::Config(error.message))
+        })?);
+    }
+    let median = |values: &[f64]| {
+        let mut sorted = values.to_vec();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        sorted[sorted.len() / 2]
+    };
+    let (concrete_med, dyn_med) = (median(&concrete), median(&dyn_env));
+    let mut metrics = BTreeMap::new();
+    metrics.insert("vec64_dyn.concrete_env_steps_per_sec".into(), concrete_med);
+    metrics.insert("vec64_dyn.dyn_env_steps_per_sec".into(), dyn_med);
+    metrics.insert("vec64_dyn.ratio".into(), dyn_med / concrete_med);
+    Ok(response(metrics))
 }
 
 #[cfg(test)]

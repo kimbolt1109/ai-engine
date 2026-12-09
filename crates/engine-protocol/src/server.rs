@@ -15,7 +15,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 #[cfg(feature = "vision-cpu")]
 use base64::Engine as _;
 use engine_core::{SimEnv, Snapshotable};
-use engine_envs::{AnyEnv, ArenaConfig, EnvKind, ForageConfig, MultiAgentForage, PhysicsArena};
+use engine_envs::{AnyEnv, EnvFactory, Registry};
+#[cfg(test)]
+use engine_envs::{ArenaConfig, EnvKind, ForageConfig, MultiAgentForage, PhysicsArena};
 use engine_snapshot::envelope::{SnapshotError, WorldSnapshot};
 use engine_snapshot::store::SnapshotStore;
 use engine_vec::{
@@ -215,6 +217,7 @@ pub struct EngineServer {
     next_snapshot_id: u64,
     envs: BTreeMap<u64, EnvSlot>,
     snapshots: BTreeMap<u64, SnapshotRef>,
+    registry: Registry,
     started: Instant,
     total_steps: u64,
     total_micros: u128,
@@ -242,6 +245,7 @@ impl EngineServer {
             next_snapshot_id: 1,
             envs: BTreeMap::new(),
             snapshots: BTreeMap::new(),
+            registry: Registry::with_builtins(),
             started: Instant::now(),
             total_steps: 0,
             total_micros: 0,
@@ -256,6 +260,17 @@ impl EngineServer {
         let mut server = Self::with_limits(limits);
         server.runner = BranchRunner::new(threads)?;
         Ok(server)
+    }
+
+    /// Registers a third-party env factory so `env/create` accepts its
+    /// `env_type` (P4-M1). Engines created earlier are unaffected.
+    pub fn register_env(&mut self, factory: EnvFactory) -> Result<(), engine_core::CoreError> {
+        self.registry.register(factory)
+    }
+
+    /// The env registry this server creates envs from.
+    pub fn registry(&self) -> &Registry {
+        &self.registry
     }
 
     /// Handles one newline-delimited request. Returns the response line, or
@@ -449,21 +464,7 @@ impl EngineServer {
     }
 
     fn info(&self) -> Result<Value, RpcError> {
-        let mut envs = Vec::new();
-        for kind in EnvKind::all() {
-            let env = AnyEnv::new(kind)?;
-            let semantic_labels: Map<String, Value> = kind
-                .semantic_table()
-                .iter()
-                .map(|(id, label)| (id.to_string(), json!(label)))
-                .collect();
-            envs.push(json!({
-                "env_type": kind.label(),
-                "observation_spec": env.observation_spec(),
-                "action_spec": env.action_spec(),
-                "semantic_labels": semantic_labels,
-            }));
-        }
+        let envs = self.registry.describe_all()?;
         Ok(json!({
             "name": "ai-engine",
             "version": env!("CARGO_PKG_VERSION"),
@@ -498,27 +499,34 @@ impl EngineServer {
             .get("env_type")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::invalid_params("`env_type` must be a string"))?;
-        let kind = EnvKind::parse(env_type)
-            .ok_or_else(|| RpcError::invalid_params(format!("unknown env_type `{env_type}`")))?;
+        // The pre-registry alias stays accepted and canonicalises to the
+        // registered name.
+        let env_type = if env_type == "multi_agent_forage_3d" {
+            "multi_agent_forage"
+        } else {
+            env_type
+        };
+        if !self.registry.contains(env_type) {
+            return Err(RpcError::invalid_params(format!(
+                "unknown env_type `{env_type}`"
+            )));
+        }
         let seed = optional_u64(map, "seed")?.unwrap_or(1);
         let config = map.get("config").cloned().unwrap_or(Value::Null);
         self.check_env_capacity()?;
         self.touched_env.set(None);
-        let env = match kind {
-            EnvKind::PhysicsArena3d => {
-                AnyEnv::Arena(PhysicsArena::new(parse_arena_config(&config)?)?)
-            }
-            EnvKind::MultiAgentForage => {
-                AnyEnv::Forage(MultiAgentForage::new(parse_forage_config(&config)?)?)
-            }
-        };
+        let env = AnyEnv::from_dyn(
+            self.registry
+                .create(env_type, &config)
+                .map_err(config_rpc_error)?,
+        );
         let env_id = self.next_env_id;
         self.next_env_id = self.next_env_id.saturating_add(1);
         let mut env = env;
         env.reset(seed)?;
         let result = json!({
             "env_id": env_id,
-            "env_type": kind.label(),
+            "env_type": env_type,
             "seed": seed,
             "observation_spec": env.observation_spec(),
             "action_spec": env.action_spec(),
@@ -540,7 +548,7 @@ impl EngineServer {
                 resets: 1,
                 steps: 0,
                 micros: 0,
-                env_type: kind.label().to_string(),
+                env_type: env_type.to_string(),
                 config: if config.is_null() { json!({}) } else { config },
                 ring,
                 trace: None,
@@ -585,7 +593,7 @@ impl EngineServer {
             let slot = self.slot(*env_id)?;
             envs.push(json!({
                 "env_id": env_id,
-                "env_type": slot.env.kind_enum().label(),
+                "env_type": slot.env.kind(),
                 "tick": slot.env.tick(),
                 "done": slot.env.is_done(),
                 "snapshots": slot.store.len(),
@@ -828,7 +836,9 @@ impl EngineServer {
                 .ok_or_else(|| RpcError::snapshot_not_found(id))?;
             (
                 reference.env_id,
-                Some(AnyEnv::from_snapshot(&snapshot.snapshot.encode()?)?),
+                Some(AnyEnv::from_dyn(
+                    self.registry.restore(&snapshot.snapshot.encode()?)?,
+                )),
             )
         } else {
             (required_u64(map, "env_id")?, None)
@@ -975,12 +985,12 @@ impl EngineServer {
                 .store
                 .get(reference.local_id)
                 .ok_or_else(|| RpcError::snapshot_not_found(id))?;
-            let env = AnyEnv::from_snapshot(&stored.snapshot.encode()?)?;
+            let env = AnyEnv::from_dyn(self.registry.restore(&stored.snapshot.encode()?)?);
             Ok((stored, env))
         };
         let (a, env_a) = load("snapshot_a")?;
         let (b, env_b) = load("snapshot_b")?;
-        if env_a.kind_enum() != env_b.kind_enum() {
+        if env_a.kind() != env_b.kind() {
             return Err(RpcError::invalid_params(
                 "snapshots have different environment kinds",
             ));
@@ -1254,14 +1264,13 @@ impl EngineServer {
             snapshot.encode()?
         };
         self.touched_env.set(None);
-        let env = <AnyEnv as Snapshotable>::from_snapshot(&bytes)?;
+        let env = AnyEnv::from_dyn(self.registry.restore(&bytes)?);
         let env_id = self.next_env_id;
         self.next_env_id = self.next_env_id.saturating_add(1);
-        let kind = env.kind_enum();
         let result = json!({
             "snapshot_id": snapshot_id,
             "new_env_id": env_id,
-            "env_type": kind.label(),
+            "env_type": env.kind(),
             "tick": env.tick(),
             "observation": env.observation(),
             "observation_spec": env.observation_spec(),
@@ -1323,8 +1332,12 @@ impl EngineServer {
         let pitch = number_field(map, "pitch")?.unwrap_or(0.0) as f32;
         let mut camera = engine_vision::RaycastCamera::new(config)
             .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+        let physics = slot
+            .env
+            .physics()
+            .ok_or_else(|| RpcError::internal("environment has no physics world"))?;
         let frame = camera
-            .capture(slot.env.physics(), origin, yaw, pitch, Some(observer))
+            .capture(physics, origin, yaw, pitch, Some(observer))
             .map_err(|error| RpcError::internal(error.to_string()))?;
         let mut depth_bytes = Vec::with_capacity(frame.pixels() * 4);
         for depth in &frame.depth {
@@ -1388,7 +1401,7 @@ impl EngineServer {
             self.touched_env.set(Some(*env_id));
             per_env.push(json!({
                 "env_id": env_id,
-                "env_type": slot.env.kind_enum().label(),
+                "env_type": slot.env.kind(),
                 "tick": slot.env.tick(),
                 "steps": slot.steps,
                 "avg_step_micros": if slot.steps == 0 { 0.0 } else { slot.micros as f64 / slot.steps as f64 },
@@ -1488,7 +1501,7 @@ impl EngineServer {
                 RpcError::invalid_params("`trace` must be a string")
                     .with_data(json!({"expected": "string", "got": map.get("trace").cloned().unwrap_or(Value::Null)}))
             })?;
-        Ok(crate::trace::verify_trace(text))
+        Ok(crate::trace::verify_trace(text, &self.registry))
     }
 
     fn slot(&self, env_id: u64) -> Result<&EnvSlot, RpcError> {
@@ -1877,14 +1890,6 @@ fn f32_array(value: &Value) -> Result<Vec<f32>, RpcError> {
         .collect()
 }
 
-fn parse_arena_config(value: &Value) -> Result<ArenaConfig, RpcError> {
-    engine_envs::config::parse_arena_config(value).map_err(config_rpc_error)
-}
-
-fn parse_forage_config(value: &Value) -> Result<ForageConfig, RpcError> {
-    engine_envs::config::parse_forage_config(value).map_err(config_rpc_error)
-}
-
 fn component_role(component: &str) -> Result<&'static str, RpcError> {
     match component {
         "agent" | "arena::Agent" | "forage::Agent" => Ok("agent"),
@@ -2241,7 +2246,13 @@ mod tests {
         let (origin, yaw) = env.camera_pose(0).unwrap();
         let mut camera = engine_vision::RaycastCamera::new(config).unwrap();
         let frame = camera
-            .capture(env.physics(), origin, yaw, 0.0, env.agent_entity(0))
+            .capture(
+                env.physics().unwrap(),
+                origin,
+                yaw,
+                0.0,
+                env.agent_entity(0),
+            )
             .unwrap();
         assert_eq!(semantic, frame.semantic);
         let floor_pixels = frame
@@ -4392,6 +4403,7 @@ mod p2m3_tests {
                 server.envs[&env_id]
                     .env
                     .physics()
+                    .unwrap()
                     .translation(raw)
                     .is_none(),
                 "{kind}: the {role} must have no rigid body"
@@ -5763,6 +5775,7 @@ mod p3m2_tests {
                 let result = ok(&mut server, "world/raycast", arguments);
                 let expected = local
                     .physics()
+                    .unwrap()
                     .raycast(origin, direction, max_distance, true, exclude)
                     .unwrap();
                 rays += 1;
@@ -5990,7 +6003,7 @@ mod p3m2_tests {
                 .count();
             assert_eq!(
                 bodies,
-                slot.env.physics().len(),
+                slot.env.physics().unwrap().len(),
                 "{kind}: world/query bodies == PhysicsWorld::len()"
             );
             assert_eq!(everything.len(), slot.env.entity_count());
@@ -6151,10 +6164,12 @@ mod p3m2_tests {
             match half_height {
                 None => local
                     .physics()
+                    .unwrap()
                     .overlap_sphere(center, radius, &mut expected, None)
                     .unwrap(),
                 Some(half) => local
                     .physics()
+                    .unwrap()
                     .overlap_capsule_y(center, half, radius, &mut expected, None)
                     .unwrap(),
             }
@@ -6275,6 +6290,7 @@ mod p3m2_tests {
             ];
             let hit = local
                 .physics()
+                .unwrap()
                 .raycast(
                     agent_position,
                     delta,

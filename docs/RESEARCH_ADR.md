@@ -341,3 +341,88 @@ well as regenerate goldens (ADR-006). A clone fork cannot leave the process, so
 protocol snapshots (`snapshot/create`, `snapshot/fork`) keep using the envelope.
 `Snapshotable::snapshot` and the provided methods are the only trait API change;
 the hash definition, snapshot bytes and goldens are unchanged.
+
+## ADR-008 — Open env registry, object-safe DynEnv and a shared SimCore
+
+**Context.** `Snapshotable: Sized` (engine-core `env.rs`) made trait objects
+impossible (`E0038`): every env had to be enumerated somewhere, so `AnyEnv`
+was a closed two-variant enum with 30 `match` dispatch sites in
+`engine-envs/src/lib.rs` alone, construction was hand-wired in the protocol
+server, the FFI (`EnvConfig::build`) and the bench, and adding an env meant
+editing matches in several crates. Arena and forage also duplicated their
+snapshot payload, restore, fork and hash mechanics (~250 lines structurally
+identical), and their JSON configs were parsed by hand-rolled walkers whose
+range checks duplicated each config's `validate`.
+
+**Decision.**
+
+1. **Object-safe `DynEnv` (engine-core).** A blanket impl gives every
+   `SimEnv + Sync + 'static` type the object-safe surface (the `SimEnv`
+   methods plus `snapshot`/`restore`, `fork_box`, `restore_from_dyn`,
+   `as_any` for downcasting). `Box<dyn DynEnv>` itself implements
+   `SimEnv`/`Snapshotable` by delegation, so `VecWorld<Box<dyn DynEnv>>` and
+   the branch runner work unchanged; its `from_snapshot` is a typed error
+   because a boxed env can only be rebuilt by its factory. `fork_box` uses
+   the concrete in-memory fork, and the blanket `restore_from_dyn` downcasts
+   same-type sources to the concrete `restore_from` (no envelope round trip,
+   preserving the zero-envelope-open in-memory path pinned by tests).
+2. **`EnvFactory` + `Registry` (engine-envs).** A factory is
+   `{name, describe, create(&Value), restore(&[u8]), restore_opened}` — the
+   brief's four fields plus `restore_opened`, which exists so registry
+   restore keeps the verify-the-envelope-exactly-once property: the registry
+   opens the envelope, peeks the payload's string tag, and hands the opened
+   envelope to the factory. Factories are kept in registration order in a
+   `Vec` (deterministic; built-ins first); duplicate registration is an
+   error. The process-wide `default_registry()` holds the two built-ins.
+   Registry-restorable snapshot payloads must start with the shared header
+   (payload version byte + env tag string), then the env's own body.
+3. **`SimCore` (engine-envs `core.rs`).** The shared world/physics/clock/RNG/
+   done/config-hash state and the payload seal/decode/install/fork/restore
+   mechanics move here, with `build_room`, `spawn_agent_capsule`,
+   `collect_descriptions`, a config binary-codec macro and shared `SimEnv`
+   getters. Arena and forage keep scene, observation, action and reward
+   logic. Combined `arena.rs`+`forage.rs` drops from 3,044 to 2,728 lines.
+4. **Payload v4, frozen hash layout.** The payload env tag becomes a string
+   (the registry name), version 3 -> 4. The world hash deliberately does
+   not follow: it still writes the v3 layout byte and the u8 hash tag, so
+   every world hash and observation digest is unchanged and
+   `trajectories.txt` stays byte-identical. Only the two sealed snapshot
+   fixtures regenerate (arena 20,257 -> 20,276 bytes, forage 23,224 ->
+   23,245), once, under ADR-006. Older payloads are rejected by name.
+5. **Serde configs.** `ArenaConfig`/`ForageConfig` derive
+   `Serialize`/`Deserialize` (`deny_unknown_fields`, struct defaults).
+   Unknown keys are still listed with the same error data before parsing,
+   integral floats for integer fields are normalized to integers first, and
+   ranges/cross-field rules stay in `validate`. The protocol's hand-rolled
+   config parsers are deleted; construction everywhere goes through the
+   registry (`EngineServer` holds one, `register_env` adds third-party
+   factories; the FFI builds via `EnvConfig::build` into the default
+   registry; the bench's `dyn64` workload creates through a registry).
+
+**Evidence (Windows, this host).** `tests/registry.rs`: a third-party
+`CountingEnv` defined in the test file (59 lines, struct through its
+`Snapshotable` impl) registers with one call and is creatable through
+`EngineServer::handle_line` `env/create`, `Registry::create` and
+`VecWorld<Box<dyn DynEnv>>`; `registry_snapshot_round_trip` restores
+arena, forage and the probe env through the string tag with equal hashes.
+`grep -c "match "` on `engine-envs/src/lib.rs` is 2 (`EnvKind::parse`/`label`;
+the `AnyEnv` enum and its dispatch matches are gone — `AnyEnv` is now a
+wrapper over `Box<dyn DynEnv>`). Golden trajectories pass unchanged before
+and after the one snapshot-fixture regeneration. Same-run bench
+(`engine-bench --child dyn64`, release, 64 envs, 4 threads, median of 3):
+concrete 41,745 env-steps/s, boxed 48,128, ratio **1.153** on the final tree (a first run on this host gave 94,241 vs 94,960, ratio 1.008; target >= 0.97).
+Verify-once restore tests still pass (envelope opened exactly once on
+`from_snapshot`/`restore`, zero times on the in-memory paths).
+
+**Consequences.** Third-party envs implement only `SimEnv`/`Snapshotable`
+(the blanket impl boxes them) and register one factory; to be
+registry-restorable their sealed payload must carry the shared
+version+tag header. `VecWorld<Box<dyn DynEnv>>::restore_env` cannot rebuild
+a boxed env from bytes (no factory in scope in engine-vec) and returns the
+typed `from_snapshot` error — use a concrete `E`, the `AnyEnv` wrapper
+(default registry), or `Registry::restore`. Snapshot payloads from v3 and
+earlier are rejected (pre-1.0, documented). Mistyped config fields now
+report serde's message (`invalid config: ...`) instead of the hand-rolled
+`key must be ...` text; unknown-key and validation errors keep their
+structured data. No existing ADR is reversed; ADR-003's envelope and
+ADR-007's two branch paths are unchanged in behaviour.

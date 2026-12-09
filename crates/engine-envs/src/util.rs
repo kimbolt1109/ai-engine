@@ -10,12 +10,18 @@ use engine_physics::PhysicsWorld;
 use engine_snapshot::envelope::WorldSnapshot;
 
 /// Payload layout version shared by all environments. Version 3 added the
-/// `envs::Role` component to every world (P3-M2), so the world encoding and
-/// every `WorldHash` differ from version 2 payloads, which are rejected.
-pub(crate) const PAYLOAD_VERSION: u8 = 3;
-/// Environment tag inside the payload.
+/// `envs::Role` component to every world (P3-M2). Version 4 (P4-M1) carries
+/// the environment tag as a string (`"physics_arena_3d"`, …) instead of the
+/// u8 tag, so third-party envs register by name; version 3 payloads are
+/// rejected by name and never misread.
+pub(crate) const PAYLOAD_VERSION: u8 = 4;
+/// Frozen hash-layout version written by `hash_state`. The world hash must
+/// not move when the payload encoding does (P4-M1), so this stays 3 and the
+/// hash keeps the u8 tag bytes below.
+const HASH_LAYOUT_VERSION: u8 = 3;
+/// Hash tag byte for the arena (frozen hash layout, see above).
 pub(crate) const ARENA_TAG: u8 = 1;
-/// Environment tag inside the payload.
+/// Hash tag byte for forage (frozen hash layout, see above).
 pub(crate) const FORAGE_TAG: u8 = 2;
 
 /// Rotation of the body's local +Z axis around the Y axis.
@@ -78,7 +84,7 @@ pub(crate) fn hash_state(
 ) -> WorldHash {
     WORLD_HASHES.with(|count| count.set(count.get().wrapping_add(1)));
     let mut hasher = CanonicalHasher::new();
-    hasher.write_u8(PAYLOAD_VERSION);
+    hasher.write_u8(HASH_LAYOUT_VERSION);
     hasher.write_u8(tag);
     hasher.write_bytes(config_hash.as_bytes());
     hasher.write_bool(done);
@@ -92,7 +98,7 @@ pub(crate) fn hash_state(
 
 /// Builds the inner payload shared by every environment snapshot.
 pub(crate) fn build_payload(
-    tag: u8,
+    tag: &str,
     header: impl FnOnce(&mut CanonicalWriter),
     clock: &SimClock,
     rng: &DeterministicRng,
@@ -105,7 +111,7 @@ pub(crate) fn build_payload(
         .map_err(|error| CoreError::Snapshot(error.to_string()))?;
     let mut writer = CanonicalWriter::with_capacity(256 + physics_bytes.len());
     writer.write_u8(PAYLOAD_VERSION);
-    writer.write_u8(tag);
+    writer.write_str(tag);
     header(&mut writer);
     clock.encode(&mut writer);
     rng.state().encode(&mut writer);

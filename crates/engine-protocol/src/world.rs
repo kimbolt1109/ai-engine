@@ -264,6 +264,12 @@ fn physics_error(error: impl std::fmt::Display) -> RpcError {
     RpcError::invalid_params(error.to_string())
 }
 
+/// The env's physics world; third-party envs have none to query.
+fn physics_world(env: &AnyEnv) -> Result<&engine_physics::PhysicsWorld, RpcError> {
+    env.physics()
+        .ok_or_else(|| RpcError::internal("environment has no physics world"))
+}
+
 // ---- world/describe ------------------------------------------------------------
 
 pub(crate) fn describe(
@@ -335,8 +341,7 @@ pub(crate) fn raycast(
     let direction = vector(required(map, "direction")?, "direction")?;
     let max_distance = range(map, "max_distance", false)?.unwrap_or(DEFAULT_RANGE as f32);
     let exclude = optional_entity(map, "exclude")?;
-    let hit = env
-        .physics()
+    let hit = physics_world(env)?
         .raycast(origin, direction, max_distance, true, exclude)
         .map_err(physics_error)?;
     let mut result = json!({"env_id": env_id, "tick": env.tick(), "hit": hit.is_some()});
@@ -377,12 +382,9 @@ pub(crate) fn overlap(
     let limit = limit(map, 256)?;
     let mut found = Vec::new();
     match half_height {
-        None => env
-            .physics()
-            .overlap_sphere(center, radius, &mut found, exclude),
+        None => physics_world(env)?.overlap_sphere(center, radius, &mut found, exclude),
         Some(half_height) => {
-            env.physics()
-                .overlap_capsule_y(center, half_height, radius, &mut found, exclude)
+            physics_world(env)?.overlap_capsule_y(center, half_height, radius, &mut found, exclude)
         }
     }
     .map_err(physics_error)?;
@@ -523,7 +525,7 @@ fn sight_blocker(
     if total <= 2.0 * SIGHT_TOLERANCE {
         return Ok(None);
     }
-    let physics = env.physics();
+    let physics = physics_world(env)?;
     let mut hit = physics
         .raycast(start, delta, total, true, from_entity)
         .map_err(physics_error)?;

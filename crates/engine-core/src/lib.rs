@@ -27,7 +27,7 @@ pub use clock::SimClock;
 pub use ecs::{Component, World};
 pub use entity::{EntityAllocator, EntityId};
 pub use env::{
-    AdvanceOutcome, HashPolicy, SimEnv, SimEvent, Snapshotable, StepOutcome, StepResult,
+    AdvanceOutcome, DynEnv, HashPolicy, SimEnv, SimEvent, Snapshotable, StepOutcome, StepResult,
 };
 pub use error::{CoreError, EnvError};
 pub use hash::{CanonicalHasher, WorldHash};
