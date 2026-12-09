@@ -63,6 +63,7 @@ pub(crate) fn run(mode: &str) -> BenchResult<Value> {
         "vision" => vision(),
         "dyn64" => dyn64(),
         "scene_bench" => scene_bench(),
+        "door" => door_bench(),
         other => Err(format!("unknown child mode `{other}`").into()),
     }
 }
@@ -757,6 +758,64 @@ fn scene_bench() -> BenchResult<Value> {
             0.0
         },
     );
+    Ok(response(metrics))
+}
+
+/// P4-M3 PR-b door workload (report-only): a motorised revolute door
+/// (post + panel, PD motor to 1.2 rad) stepped 10,000 ticks.
+fn door_bench() -> BenchResult<Value> {
+    use engine_core::EntityId as BenchEntityId;
+    use engine_physics::{
+        BodyDesc, BodyKind, ColliderShape, JointDesc, JointKindSpec, JointMotorSpec, PhysicsWorld,
+    };
+    fn entity(raw: u64) -> BenchResult<BenchEntityId> {
+        BenchEntityId::from_raw(raw).ok_or_else(|| format!("invalid entity {raw}").into())
+    }
+    let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0])?;
+    let post = entity(1)?;
+    world.insert_body(
+        BodyDesc::new(post, BodyKind::Fixed, ColliderShape::cuboid(0.2, 1.0, 0.2))
+            .at([-1.2, 1.0, 0.0]),
+    )?;
+    let door = entity(2)?;
+    let mut door_desc = BodyDesc::new(
+        door,
+        BodyKind::Dynamic,
+        ColliderShape::cuboid(1.0, 1.0, 0.05),
+    )
+    .at([0.0, 1.0, 0.0]);
+    door_desc.linear_damping = 0.1;
+    world.insert_body(door_desc)?;
+    let mut joint = JointDesc::new(
+        post,
+        door,
+        JointKindSpec::Revolute {
+            axis: [0.0, 1.0, 0.0],
+        },
+    )
+    .anchors([0.2, 0.0, 0.0], [-1.0, 0.0, 0.0])
+    .with_limits([-0.1, 1.5])
+    .with_motor(JointMotorSpec {
+        target_pos: 1.2,
+        stiffness: 50.0,
+        damping: 8.0,
+        max_force: 500.0,
+    });
+    joint.contacts_enabled = false;
+    world.insert_joint(joint)?;
+    let started = Instant::now();
+    for _ in 0..10_000 {
+        world.step()?;
+    }
+    let elapsed = started.elapsed();
+    let rotation = world.body_state(door).ok_or("door body missing")?.rotation;
+    let sin_yaw = 2.0 * (rotation[0] * rotation[2] + rotation[3] * rotation[1]);
+    let mut metrics = BTreeMap::new();
+    metrics.insert(
+        "door.ticks_per_sec".into(),
+        10_000.0 / elapsed.as_secs_f64(),
+    );
+    metrics.insert("door.final_sin_yaw".into(), sin_yaw as f64);
     Ok(response(metrics))
 }
 

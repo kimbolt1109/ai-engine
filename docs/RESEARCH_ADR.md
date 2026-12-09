@@ -579,3 +579,27 @@ in this PR (physics-level shapes only; scene terms for the new shapes
 are a later format decision). Kinematic bodies are the building block
 PR-b's joints and PR-c's world edits stand on; edits made through
 future protocol tools will need the same validation-before-parry rule.
+
+**PR-b addendum (compounds and impulse joints).** Multi-collider bodies
+arrive as `BodyDesc.colliders` (empty = the single-collider wrapper): each
+collider carries its own shape, local pose, material, sensor flag,
+semantic and collision groups, validated and built before the body is
+inserted so a bad collider cannot orphan a body. Records store every
+collider's canonical shape; the hash writes the primary collider exactly
+as before and appends an extension block (marker 0xE2) only for bodies
+with more than one collider. Impulse joints (`JointId`, session-local)
+cover fixed/revolute/prismatic/spherical/spring with PD position motors
+and limits on the revolute/prismatic axes; descs are validated (finite
+anchors/axes/params, motor/limits only where rapier motors exist,
+stiffness/damping/max_force nonnegative, spring rest/stiffness
+positive) and *canonicalised from the live `GenericJoint` data* at insert
+(anchors from frames, axis from `local_axis1`, motor/limits from their
+axis slots), which is what makes snapshot rebuilds hash-identical
+without a payload format change: rapier's bincode already carries the
+joint sets, joint records rebuild by extracting the same canonical descs
+(sorting by the hash key to assign ids), and the hash (marker 0xE3, only
+when joints exist) sorts by that same key. Worlds with no compounds and
+no joints hash byte-identically to PR-a, so no golden regeneration and
+no snapshot bump were needed in PR-b either. The physics module split
+remains deferred (compounds/joints landed in the single file behind the
+same wrapper API).

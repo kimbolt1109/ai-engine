@@ -148,6 +148,12 @@ pub struct BodyDesc {
     pub lock_rotation_xz: bool,
     /// Collision-group membership/filter (default: interacts with all).
     pub groups: CollisionGroups,
+    /// Compound colliders. Empty (the default) means the single-collider
+    /// wrapper: `shape` plus the material fields above. When non-empty,
+    /// each entry's shape/pose/material/groups are used and the
+    /// single-collider fields above are ignored (except `semantic`,
+    /// which stays the body's user-data semantic).
+    pub colliders: Vec<ColliderDesc>,
 }
 
 impl BodyDesc {
@@ -169,6 +175,7 @@ impl BodyDesc {
             semantic: 0,
             lock_rotation_xz: false,
             groups: CollisionGroups::ALL,
+            colliders: Vec::new(),
         }
     }
 
@@ -207,6 +214,15 @@ impl BodyDesc {
         self.groups = groups;
         self
     }
+
+    /// A compound body: `colliders` are attached at their local poses.
+    /// The `shape` field is unused in this form (a placeholder ball is
+    /// stored so the single-collider fields stay readable).
+    pub fn compound(entity: EntityId, kind: BodyKind, colliders: Vec<ColliderDesc>) -> Self {
+        let mut desc = Self::new(entity, kind, ColliderShape::ball(0.1));
+        desc.colliders = colliders;
+        desc
+    }
 }
 
 /// Collision-group membership/filter bitmasks (rapier `InteractionGroups`
@@ -235,6 +251,161 @@ impl CollisionGroups {
 impl Default for CollisionGroups {
     fn default() -> Self {
         Self::ALL
+    }
+}
+
+/// Opaque joint handle assigned by [`PhysicsWorld::insert_joint`].
+/// Session-local: ids are reassigned in canonical order on snapshot
+/// restore, so never persist them across a snapshot boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct JointId(pub u64);
+
+impl JointId {
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// PD position motor for a revolute/prismatic joint (rapier
+/// `MotorModel::AccelerationBased`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointMotorSpec {
+    pub target_pos: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+    pub max_force: f32,
+}
+
+/// Closed impulse-joint kinds (PR-b). Multibody joints are out of scope.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum JointKindSpec {
+    Fixed,
+    Revolute {
+        axis: [f32; 3],
+    },
+    Prismatic {
+        axis: [f32; 3],
+    },
+    Spherical,
+    Spring {
+        rest_length: f32,
+        stiffness: f32,
+        damping: f32,
+    },
+}
+
+/// One impulse joint between two bodies, by canonical entity id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointDesc {
+    pub body_a: EntityId,
+    pub body_b: EntityId,
+    /// Anchor expressed in body A's local space.
+    pub anchor_a: [f32; 3],
+    /// Anchor expressed in body B's local space.
+    pub anchor_b: [f32; 3],
+    pub kind: JointKindSpec,
+    /// `[min, max]` joint limits (revolute/prismatic only).
+    pub limits: Option<[f32; 2]>,
+    /// PD motor (revolute/prismatic only).
+    pub motor: Option<JointMotorSpec>,
+    pub contacts_enabled: bool,
+}
+
+impl JointDesc {
+    pub fn new(body_a: EntityId, body_b: EntityId, kind: JointKindSpec) -> Self {
+        Self {
+            body_a,
+            body_b,
+            anchor_a: [0.0; 3],
+            anchor_b: [0.0; 3],
+            kind,
+            limits: None,
+            motor: None,
+            contacts_enabled: true,
+        }
+    }
+
+    pub fn anchors(mut self, anchor_a: [f32; 3], anchor_b: [f32; 3]) -> Self {
+        self.anchor_a = anchor_a;
+        self.anchor_b = anchor_b;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: [f32; 2]) -> Self {
+        self.limits = Some(limits);
+        self
+    }
+
+    pub fn with_motor(mut self, motor: JointMotorSpec) -> Self {
+        self.motor = Some(motor);
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+struct JointRecord {
+    handle: ImpulseJointHandle,
+    desc: JointDesc,
+}
+
+/// One collider of a (possibly compound) body: shape, local pose relative
+/// to the body, material, sensor flag, semantic id and collision groups.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColliderDesc {
+    pub shape: ColliderShape,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub friction: f32,
+    pub restitution: f32,
+    pub density: f32,
+    pub sensor: bool,
+    pub semantic: u16,
+    pub groups: CollisionGroups,
+}
+
+impl ColliderDesc {
+    pub fn new(shape: ColliderShape) -> Self {
+        Self {
+            shape,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            friction: 0.6,
+            restitution: 0.0,
+            density: 1.0,
+            sensor: false,
+            semantic: 0,
+            groups: CollisionGroups::ALL,
+        }
+    }
+
+    pub fn at(mut self, translation: [f32; 3]) -> Self {
+        self.translation = translation;
+        self
+    }
+
+    pub fn with_rotation(mut self, rotation: [f32; 4]) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    pub fn with_friction(mut self, friction: f32) -> Self {
+        self.friction = friction;
+        self
+    }
+
+    pub fn with_semantic(mut self, semantic: u16) -> Self {
+        self.semantic = semantic;
+        self
+    }
+
+    pub fn with_groups(mut self, groups: CollisionGroups) -> Self {
+        self.groups = groups;
+        self
+    }
+
+    pub fn as_sensor(mut self, sensor: bool) -> Self {
+        self.sensor = sensor;
+        self
     }
 }
 
@@ -474,11 +645,21 @@ pub struct BodyState {
 }
 
 #[derive(Clone)]
+struct ColliderRecord {
+    handle: ColliderHandle,
+    shape: ColliderShape,
+    semantic: u16,
+}
+
+#[derive(Clone)]
 struct BodyRecord {
     body: RigidBodyHandle,
-    collider: ColliderHandle,
+    /// Attached colliders in insertion order (index 0 is the primary).
+    colliders: Vec<ColliderRecord>,
     kind: BodyKind,
+    /// Primary collider's canonical shape (see `colliders[0]`).
     shape: ColliderShape,
+    /// Primary collider's sensor flag.
     sensor: bool,
     semantic: u16,
 }
@@ -513,6 +694,8 @@ struct SimState {
     /// Entities removed in this episode (never reinserted; not persisted
     /// in snapshot bytes — a restore rewinds the episode timeline).
     removed: std::collections::BTreeSet<EntityId>,
+    joints: BTreeMap<JointId, JointRecord>,
+    next_joint_id: u64,
 }
 
 impl SimState {
@@ -533,6 +716,8 @@ impl SimState {
             records: world.records.clone(),
             queries_ready: world.queries_ready,
             removed: world.removed.clone(),
+            joints: world.joints.clone(),
+            next_joint_id: world.next_joint_id,
         }
     }
 
@@ -543,11 +728,15 @@ impl SimState {
             records,
             queries_ready,
             removed,
+            joints,
+            next_joint_id,
             ..
         } = world;
         let mut state = Self::from_rapier(inner, records);
         state.queries_ready = queries_ready;
         state.removed = removed;
+        state.joints = joints;
+        state.next_joint_id = next_joint_id;
         state
     }
 
@@ -565,6 +754,7 @@ impl SimState {
             soft_bodies,
             ..
         } = inner;
+        let (joints, next_joint_id) = rebuild_joints(&impulse_joints, &records);
         Self {
             gravity,
             integration_parameters,
@@ -579,6 +769,8 @@ impl SimState {
             records,
             queries_ready: false,
             removed: std::collections::BTreeSet::new(),
+            joints,
+            next_joint_id,
         }
     }
 
@@ -619,6 +811,8 @@ pub struct PhysicsWorld {
     queries_ready: bool,
     /// Entities removed by `remove_body` in this episode (never reused).
     removed: std::collections::BTreeSet<EntityId>,
+    joints: BTreeMap<JointId, JointRecord>,
+    next_joint_id: u64,
 }
 
 impl PhysicsWorld {
@@ -642,6 +836,8 @@ impl PhysicsWorld {
             events: Vec::new(),
             queries_ready: false,
             removed: std::collections::BTreeSet::new(),
+            joints: BTreeMap::new(),
+            next_joint_id: 1,
         })
     }
 
@@ -676,11 +872,12 @@ impl PhysicsWorld {
             .bodies
             .get(record.body)
             .is_some_and(|body| body.is_enabled())
-            && self
-                .inner
-                .colliders
-                .get(record.collider)
-                .is_some_and(|collider| collider.is_enabled())
+            && record.colliders.iter().any(|collider| {
+                self.inner
+                    .colliders
+                    .get(collider.handle)
+                    .is_some_and(|live| live.is_enabled())
+            })
     }
 
     pub fn body_info(&self, entity: EntityId) -> Option<BodyInfo> {
@@ -746,9 +943,6 @@ impl PhysicsWorld {
                 desc.entity.raw()
             )));
         }
-        if !desc.shape.is_valid() {
-            return Err(PhysicsError::InvalidShape);
-        }
         if !desc
             .translation
             .iter()
@@ -761,6 +955,71 @@ impl PhysicsWorld {
             ));
         }
         let rotation = unit_quat(desc.rotation)?;
+        // Resolve the collider list first (single-collider wrapper when
+        // `colliders` is empty) and validate/build every collider before
+        // inserting the body, so a bad collider cannot orphan a body.
+        let collider_descs: Vec<ColliderDesc> = if desc.colliders.is_empty() {
+            if !desc.shape.is_valid() {
+                return Err(PhysicsError::InvalidShape);
+            }
+            vec![ColliderDesc {
+                shape: desc.shape.clone(),
+                translation: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                friction: desc.friction,
+                restitution: desc.restitution,
+                density: desc.density,
+                sensor: desc.sensor,
+                semantic: desc.semantic,
+                groups: desc.groups,
+            }]
+        } else {
+            desc.colliders.clone()
+        };
+        let mut prepared: Vec<(ColliderBuilder, ColliderShape, u16, bool)> =
+            Vec::with_capacity(collider_descs.len());
+        for collider_desc in &collider_descs {
+            if !collider_desc.shape.is_valid() {
+                return Err(PhysicsError::InvalidShape);
+            }
+            if !collider_desc
+                .translation
+                .iter()
+                .all(|value| value.is_finite())
+            {
+                return Err(PhysicsError::InvalidData(
+                    "collider translation must be finite".to_string(),
+                ));
+            }
+            let collider_rotation = unit_quat(collider_desc.rotation)?;
+            let (builder, canonical) = build_collider(&collider_desc.shape)?;
+            let builder = builder
+                .position(Pose::from_parts(
+                    Vector::new(
+                        collider_desc.translation[0],
+                        collider_desc.translation[1],
+                        collider_desc.translation[2],
+                    ),
+                    collider_rotation,
+                ))
+                .friction(collider_desc.friction.max(0.0))
+                .restitution(collider_desc.restitution.clamp(0.0, 1.0))
+                .density(collider_desc.density.max(0.0001))
+                .collision_groups(InteractionGroups::new(
+                    rapier3d::geometry::Group::from_bits_truncate(collider_desc.groups.memberships),
+                    rapier3d::geometry::Group::from_bits_truncate(collider_desc.groups.filter),
+                    rapier3d::geometry::InteractionTestMode::And,
+                ))
+                .sensor(collider_desc.sensor)
+                .active_events(ActiveEvents::COLLISION_EVENTS)
+                .user_data(pack_user_data(desc.entity, collider_desc.semantic));
+            prepared.push((
+                builder,
+                canonical,
+                collider_desc.semantic,
+                collider_desc.sensor,
+            ));
+        }
 
         let mut builder = match desc.kind {
             BodyKind::Fixed => RigidBodyBuilder::fixed(),
@@ -788,33 +1047,29 @@ impl PhysicsWorld {
         }
         let body_handle = self.inner.bodies.insert(builder);
 
-        let (collider_builder, canonical_shape) = build_collider(&desc.shape)?;
-        let collider_builder = collider_builder
-            .friction(desc.friction.max(0.0))
-            .restitution(desc.restitution.clamp(0.0, 1.0))
-            .density(desc.density.max(0.0001))
-            .collision_groups(InteractionGroups::new(
-                rapier3d::geometry::Group::from_bits_truncate(desc.groups.memberships),
-                rapier3d::geometry::Group::from_bits_truncate(desc.groups.filter),
-                rapier3d::geometry::InteractionTestMode::And,
-            ))
-            .sensor(desc.sensor)
-            .active_events(ActiveEvents::COLLISION_EVENTS)
-            .user_data(pack_user_data(desc.entity, desc.semantic));
-        let collider_handle = self.inner.colliders.insert_with_parent(
-            collider_builder,
-            body_handle,
-            &mut self.inner.bodies,
-        );
-
+        let mut colliders = Vec::with_capacity(prepared.len());
+        for (collider_builder, canonical_shape, semantic, _sensor) in prepared {
+            let handle = self.inner.colliders.insert_with_parent(
+                collider_builder,
+                body_handle,
+                &mut self.inner.bodies,
+            );
+            colliders.push(ColliderRecord {
+                handle,
+                shape: canonical_shape,
+                semantic,
+            });
+        }
+        let shape = colliders[0].shape.clone();
+        let sensor = collider_descs[0].sensor;
         self.records.insert(
             desc.entity,
             BodyRecord {
                 body: body_handle,
-                collider: collider_handle,
+                colliders,
                 kind: desc.kind,
-                shape: canonical_shape,
-                sensor: desc.sensor,
+                shape,
+                sensor,
                 semantic: desc.semantic,
             },
         );
@@ -1037,7 +1292,7 @@ impl PhysicsWorld {
             if Some(*entity) == exclude || !self.record_queryable(record) {
                 continue;
             }
-            let Some(collider) = self.inner.colliders.get(record.collider) else {
+            let Some(collider) = self.inner.colliders.get(record.colliders[0].handle) else {
                 continue;
             };
             let result = intersection_test(&pose, &ball, collider.position(), collider.shape())
@@ -1073,7 +1328,7 @@ impl PhysicsWorld {
             if Some(*entity) == exclude || !self.record_queryable(record) {
                 continue;
             }
-            let Some(collider) = self.inner.colliders.get(record.collider) else {
+            let Some(collider) = self.inner.colliders.get(record.colliders[0].handle) else {
                 continue;
             };
             let result = intersection_test(&pose, &capsule, collider.position(), collider.shape())
@@ -1198,6 +1453,201 @@ impl PhysicsWorld {
         self.events
             .retain(|event| event.a != entity && event.b != entity);
         self.removed.insert(entity);
+        Ok(())
+    }
+
+    /// Inserts an impulse joint between two existing bodies. The desc is
+    /// validated before rapier sees it (finite anchors, sane motor/limits
+    /// per kind, canonical axis), then canonicalised from the live joint
+    /// data so records, hash and snapshot rebuilds agree.
+    pub fn insert_joint(&mut self, desc: JointDesc) -> Result<JointId, PhysicsError> {
+        let record_a = self
+            .records
+            .get(&desc.body_a)
+            .ok_or(PhysicsError::UnknownEntity(desc.body_a))?;
+        let record_b = self
+            .records
+            .get(&desc.body_b)
+            .ok_or(PhysicsError::UnknownEntity(desc.body_b))?;
+        if desc.body_a == desc.body_b {
+            return Err(PhysicsError::InvalidData(
+                "a joint cannot attach a body to itself".to_string(),
+            ));
+        }
+        if !desc
+            .anchor_a
+            .iter()
+            .chain(desc.anchor_b.iter())
+            .all(|value| value.is_finite())
+        {
+            return Err(PhysicsError::InvalidData(
+                "joint anchors must be finite".to_string(),
+            ));
+        }
+        let handle_a = record_a.body;
+        let handle_b = record_b.body;
+        let anchor_a = Vector::new(desc.anchor_a[0], desc.anchor_a[1], desc.anchor_a[2]);
+        let anchor_b = Vector::new(desc.anchor_b[0], desc.anchor_b[1], desc.anchor_b[2]);
+        let generic: GenericJoint = match &desc.kind {
+            JointKindSpec::Fixed => FixedJointBuilder::new()
+                .local_anchor1(anchor_a)
+                .local_anchor2(anchor_b)
+                .contacts_enabled(desc.contacts_enabled)
+                .build()
+                .into(),
+            JointKindSpec::Revolute { axis } => {
+                validate_axis(*axis)?;
+                validate_limits_motor(&desc, true)?;
+                let mut builder = RevoluteJointBuilder::new(Vector::new(axis[0], axis[1], axis[2]))
+                    .local_anchor1(anchor_a)
+                    .local_anchor2(anchor_b)
+                    .contacts_enabled(desc.contacts_enabled);
+                if let Some(limits) = desc.limits {
+                    builder = builder.limits(limits);
+                }
+                if let Some(spec) = desc.motor {
+                    builder = builder
+                        .motor_position(spec.target_pos, spec.stiffness, spec.damping)
+                        .motor_max_force(spec.max_force);
+                }
+                builder.build().into()
+            }
+            JointKindSpec::Prismatic { axis } => {
+                validate_axis(*axis)?;
+                validate_limits_motor(&desc, true)?;
+                let mut builder =
+                    PrismaticJointBuilder::new(Vector::new(axis[0], axis[1], axis[2]))
+                        .local_anchor1(anchor_a)
+                        .local_anchor2(anchor_b)
+                        .contacts_enabled(desc.contacts_enabled);
+                if let Some(limits) = desc.limits {
+                    builder = builder.limits(limits);
+                }
+                if let Some(spec) = desc.motor {
+                    builder = builder
+                        .set_motor(spec.target_pos, 0.0, spec.stiffness, spec.damping)
+                        .motor_max_force(spec.max_force);
+                }
+                builder.build().into()
+            }
+            JointKindSpec::Spherical => {
+                validate_limits_motor(&desc, false)?;
+                SphericalJointBuilder::new()
+                    .local_anchor1(anchor_a)
+                    .local_anchor2(anchor_b)
+                    .contacts_enabled(desc.contacts_enabled)
+                    .build()
+                    .into()
+            }
+            JointKindSpec::Spring {
+                rest_length,
+                stiffness,
+                damping,
+            } => {
+                validate_limits_motor(&desc, false)?;
+                if !rest_length.is_finite() || *rest_length <= 0.0 {
+                    return Err(PhysicsError::InvalidData(
+                        "spring rest_length must be finite and positive".to_string(),
+                    ));
+                }
+                if !stiffness.is_finite() || *stiffness <= 0.0 {
+                    return Err(PhysicsError::InvalidData(
+                        "spring stiffness must be finite and positive".to_string(),
+                    ));
+                }
+                if !damping.is_finite() || *damping < 0.0 {
+                    return Err(PhysicsError::InvalidData(
+                        "spring damping must be finite and nonnegative".to_string(),
+                    ));
+                }
+                SpringJointBuilder::new(*rest_length, *stiffness, *damping)
+                    .local_anchor1(anchor_a)
+                    .local_anchor2(anchor_b)
+                    .contacts_enabled(desc.contacts_enabled)
+                    .build()
+                    .into()
+            }
+        };
+        let handle = self
+            .inner
+            .impulse_joints
+            .insert(handle_a, handle_b, generic, true);
+        let canonical = desc_from_live(self, handle).ok_or_else(|| {
+            PhysicsError::InvalidData("joint could not be read back after insert".to_string())
+        })?;
+        let id = JointId(self.next_joint_id);
+        self.next_joint_id = self.next_joint_id.saturating_add(1);
+        self.joints.insert(
+            id,
+            JointRecord {
+                handle,
+                desc: canonical,
+            },
+        );
+        Ok(id)
+    }
+
+    /// All live joints in id order.
+    pub fn joints(&self) -> Vec<(JointId, JointDesc)> {
+        self.joints
+            .iter()
+            .map(|(id, record)| (*id, record.desc.clone()))
+            .collect()
+    }
+
+    /// Removes a joint by id.
+    pub fn remove_joint(&mut self, id: JointId) -> Result<(), PhysicsError> {
+        let record = self
+            .joints
+            .remove(&id)
+            .ok_or_else(|| PhysicsError::InvalidData(format!("unknown joint {}", id.raw())))?;
+        let _ = self.inner.impulse_joints.remove(record.handle, true);
+        Ok(())
+    }
+
+    /// Sets a revolute/prismatic motor's target position (the desc record
+    /// follows, so the hash tracks the change).
+    pub fn set_motor_target(&mut self, id: JointId, target_pos: f32) -> Result<(), PhysicsError> {
+        if !target_pos.is_finite() {
+            return Err(PhysicsError::InvalidData(
+                "motor target must be finite".to_string(),
+            ));
+        }
+        let record = self
+            .joints
+            .get_mut(&id)
+            .ok_or_else(|| PhysicsError::InvalidData(format!("unknown joint {}", id.raw())))?;
+        let axis = match record.desc.kind {
+            JointKindSpec::Revolute { .. } => JointAxis::AngX,
+            JointKindSpec::Prismatic { .. } => JointAxis::LinX,
+            _ => {
+                return Err(PhysicsError::InvalidData(
+                    "only revolute/prismatic joints have motors".to_string(),
+                ))
+            }
+        };
+        if record.desc.motor.is_none() {
+            return Err(PhysicsError::InvalidData("joint has no motor".to_string()));
+        }
+        let handle = record.handle;
+        record.desc.motor = record.desc.motor.map(|mut motor| {
+            motor.target_pos = target_pos;
+            motor
+        });
+        let joint =
+            self.inner
+                .impulse_joints
+                .get_mut(handle, true)
+                .ok_or(PhysicsError::InvalidData(
+                    "joint handle missing".to_string(),
+                ))?;
+        let (stiffness, damping) = match joint.data.motor(axis) {
+            Some(motor) => (motor.stiffness, motor.damping),
+            None => return Err(PhysicsError::InvalidData("joint has no motor".to_string())),
+        };
+        joint
+            .data
+            .set_motor_position(axis, target_pos, stiffness, damping);
         Ok(())
     }
 
@@ -1327,6 +1777,84 @@ impl PhysicsWorld {
         sink.finish();
     }
 
+    fn write_shape_hash<S: HashSink>(&self, hasher: &mut S, shape: &ColliderShape) {
+        match shape {
+            ColliderShape::Cuboid { half_extents } => {
+                hasher.write_u8(0);
+                for value in half_extents {
+                    hasher.write_f32(*value);
+                }
+            }
+            ColliderShape::Ball { radius } => {
+                hasher.write_u8(1);
+                hasher.write_f32(*radius);
+            }
+            ColliderShape::CapsuleY {
+                half_height,
+                radius,
+            } => {
+                hasher.write_u8(2);
+                hasher.write_f32(*half_height);
+                hasher.write_f32(*radius);
+            }
+            ColliderShape::Cylinder {
+                half_height,
+                radius,
+            } => {
+                hasher.write_u8(3);
+                hasher.write_f32(*half_height);
+                hasher.write_f32(*radius);
+            }
+            ColliderShape::ConvexHull { vertices } => {
+                hasher.write_u8(4);
+                hasher.write_u32(vertices.len() as u32);
+                for vertex in vertices {
+                    hasher.write_f32s(vertex);
+                }
+            }
+            ColliderShape::Heightfield {
+                heights,
+                nx,
+                nz,
+                cell_size,
+            } => {
+                hasher.write_u8(5);
+                hasher.write_u32(*nx);
+                hasher.write_u32(*nz);
+                hasher.write_f32(*cell_size);
+                hasher.write_f32s(heights);
+            }
+            ColliderShape::HalfSpace { normal } => {
+                hasher.write_u8(6);
+                hasher.write_f32s(normal);
+            }
+        }
+    }
+
+    fn emit_collider_hash<S: HashSink>(&self, hasher: &mut S, handle: ColliderHandle) {
+        match self.inner.colliders.get(handle) {
+            Some(collider) => {
+                hasher.write_bool(true);
+                hasher.write_bool(collider.is_enabled());
+                let (values, len) = collider_float_values(collider);
+                hasher.write_f32s(&values[..len]);
+                hasher.write_u8(collider.friction_combine_rule() as u8);
+                hasher.write_u8(collider.restitution_combine_rule() as u8);
+                hasher.write_bool(collider.is_sensor());
+                hasher.write_bool(collider.position_wrt_parent().is_some());
+                hasher.write_u32(collider.active_hooks().bits());
+                hasher.write_u32(collider.active_events().bits());
+                hasher.write_u16(collider.active_collision_types().bits());
+                for groups in [collider.collision_groups(), collider.solver_groups()] {
+                    hasher.write_u32(groups.memberships.bits());
+                    hasher.write_u32(groups.filter.bits());
+                    hasher.write_u8(groups.test_mode as u8);
+                }
+            }
+            None => hasher.write_bool(false),
+        }
+    }
+
     fn emit_hash<S: HashSink>(&self, hasher: &mut S) {
         hasher.write_u8(HASH_LAYOUT_VERSION);
         hasher.write_f32(self.dt);
@@ -1385,57 +1913,7 @@ impl PhysicsWorld {
             hasher.write_u8(record.kind.tag());
             hasher.write_u16(record.semantic);
             hasher.write_bool(record.sensor);
-            match &record.shape {
-                ColliderShape::Cuboid { half_extents } => {
-                    hasher.write_u8(0);
-                    for value in half_extents {
-                        hasher.write_f32(*value);
-                    }
-                }
-                ColliderShape::Ball { radius } => {
-                    hasher.write_u8(1);
-                    hasher.write_f32(*radius);
-                }
-                ColliderShape::CapsuleY {
-                    half_height,
-                    radius,
-                } => {
-                    hasher.write_u8(2);
-                    hasher.write_f32(*half_height);
-                    hasher.write_f32(*radius);
-                }
-                ColliderShape::Cylinder {
-                    half_height,
-                    radius,
-                } => {
-                    hasher.write_u8(3);
-                    hasher.write_f32(*half_height);
-                    hasher.write_f32(*radius);
-                }
-                ColliderShape::ConvexHull { vertices } => {
-                    hasher.write_u8(4);
-                    hasher.write_u32(vertices.len() as u32);
-                    for vertex in vertices {
-                        hasher.write_f32s(vertex);
-                    }
-                }
-                ColliderShape::Heightfield {
-                    heights,
-                    nx,
-                    nz,
-                    cell_size,
-                } => {
-                    hasher.write_u8(5);
-                    hasher.write_u32(*nx);
-                    hasher.write_u32(*nz);
-                    hasher.write_f32(*cell_size);
-                    hasher.write_f32s(heights);
-                }
-                ColliderShape::HalfSpace { normal } => {
-                    hasher.write_u8(6);
-                    hasher.write_f32s(normal);
-                }
-            }
+            self.write_shape_hash(hasher, &record.shape);
             match self.inner.bodies.get(record.body) {
                 Some(body) => {
                     hasher.write_bool(true);
@@ -1460,26 +1938,17 @@ impl PhysicsWorld {
                 }
                 None => hasher.write_bool(false),
             }
-            match self.inner.colliders.get(record.collider) {
-                Some(collider) => {
-                    hasher.write_bool(true);
-                    hasher.write_bool(collider.is_enabled());
-                    let (values, len) = collider_float_values(collider);
-                    hasher.write_f32s(&values[..len]);
-                    hasher.write_u8(collider.friction_combine_rule() as u8);
-                    hasher.write_u8(collider.restitution_combine_rule() as u8);
-                    hasher.write_bool(collider.is_sensor());
-                    hasher.write_bool(collider.position_wrt_parent().is_some());
-                    hasher.write_u32(collider.active_hooks().bits());
-                    hasher.write_u32(collider.active_events().bits());
-                    hasher.write_u16(collider.active_collision_types().bits());
-                    for groups in [collider.collision_groups(), collider.solver_groups()] {
-                        hasher.write_u32(groups.memberships.bits());
-                        hasher.write_u32(groups.filter.bits());
-                        hasher.write_u8(groups.test_mode as u8);
-                    }
+            self.emit_collider_hash(hasher, record.colliders[0].handle);
+            // Extension (PR-b): compound colliders beyond the primary,
+            // only when present, so single-collider bodies hash as before.
+            if record.colliders.len() > 1 {
+                hasher.write_u8(0xE2);
+                hasher.write_u32(record.colliders.len() as u32);
+                for extra in &record.colliders[1..] {
+                    self.write_shape_hash(hasher, &extra.shape);
+                    hasher.write_u16(extra.semantic);
+                    self.emit_collider_hash(hasher, extra.handle);
                 }
-                None => hasher.write_bool(false),
             }
             // Extension (PR-a): only kinematic-position bodies, so every
             // pre-existing body's hash stream is unchanged.
@@ -1491,6 +1960,56 @@ impl PhysicsWorld {
                         hasher.write_f32s(&pose_floats(body.next_position()));
                     }
                     None => hasher.write_bool(false),
+                }
+            }
+
+            // Extension (PR-b): joints, only when present.
+            if !self.joints.is_empty() {
+                hasher.write_u8(0xE3);
+                let mut sorted: Vec<&JointRecord> = self.joints.values().collect();
+                sorted.sort_by_key(|record| joint_sort_key(&record.desc));
+                hasher.write_u64(sorted.len() as u64);
+                for record in sorted {
+                    let desc = &record.desc;
+                    hasher.write_u64(desc.body_a.raw());
+                    hasher.write_u64(desc.body_b.raw());
+                    hasher.write_u8(kind_tag(&desc.kind));
+                    hasher.write_f32s(&desc.anchor_a);
+                    hasher.write_f32s(&desc.anchor_b);
+                    match &desc.kind {
+                        JointKindSpec::Revolute { axis } | JointKindSpec::Prismatic { axis } => {
+                            hasher.write_f32s(axis);
+                        }
+                        JointKindSpec::Spring {
+                            rest_length,
+                            stiffness,
+                            damping,
+                        } => {
+                            hasher.write_f32(*rest_length);
+                            hasher.write_f32(*stiffness);
+                            hasher.write_f32(*damping);
+                        }
+                        _ => {}
+                    }
+                    match desc.limits {
+                        Some([min, max]) => {
+                            hasher.write_bool(true);
+                            hasher.write_f32(min);
+                            hasher.write_f32(max);
+                        }
+                        None => hasher.write_bool(false),
+                    }
+                    match desc.motor {
+                        Some(motor) => {
+                            hasher.write_bool(true);
+                            hasher.write_f32(motor.target_pos);
+                            hasher.write_f32(motor.stiffness);
+                            hasher.write_f32(motor.damping);
+                            hasher.write_f32(motor.max_force);
+                        }
+                        None => hasher.write_bool(false),
+                    }
+                    hasher.write_bool(desc.contacts_enabled);
                 }
             }
         }
@@ -1554,6 +2073,8 @@ impl PhysicsWorld {
             events: Vec::new(),
             queries_ready: state.queries_ready,
             removed: state.removed,
+            joints: state.joints,
+            next_joint_id: state.next_joint_id,
         }
     }
 
@@ -1588,6 +2109,8 @@ impl PhysicsWorld {
         self.inner.soft_bodies = state.soft_bodies;
         self.records = state.records;
         self.removed = state.removed;
+        self.joints = state.joints;
+        self.next_joint_id = state.next_joint_id;
         self.events.clear();
         self.queries_ready = state.queries_ready;
         self.inner.ccd_solver.invalidate_fixed_targets_cache();
@@ -1611,21 +2134,24 @@ impl PhysicsWorld {
             if Some(*entity) == exclude || !self.record_queryable(record) {
                 continue;
             }
-            let Some(collider) = self.inner.colliders.get(record.collider) else {
-                continue;
-            };
-            let Some(hit) = cast_ray_on_collider(collider, ray, max_distance, solid) else {
-                continue;
-            };
-            let better = match &best {
-                None => true,
-                Some((_, best_hit, best_entity)) => {
-                    hit.time_of_impact < best_hit.time_of_impact
-                        || (hit.time_of_impact == best_hit.time_of_impact && *entity < *best_entity)
+            for collider_record in &record.colliders {
+                let Some(collider) = self.inner.colliders.get(collider_record.handle) else {
+                    continue;
+                };
+                let Some(hit) = cast_ray_on_collider(collider, ray, max_distance, solid) else {
+                    continue;
+                };
+                let better = match &best {
+                    None => true,
+                    Some((_, best_hit, best_entity)) => {
+                        hit.time_of_impact < best_hit.time_of_impact
+                            || (hit.time_of_impact == best_hit.time_of_impact
+                                && *entity < *best_entity)
+                    }
+                };
+                if better {
+                    best = Some((collider_record.handle, hit, *entity));
                 }
-            };
-            if better {
-                best = Some((record.collider, hit, *entity));
             }
         }
         best.map(|(handle, hit, _)| (handle, hit))
@@ -1642,20 +2168,24 @@ impl PhysicsWorld {
             if Some(*entity) == exclude || !self.record_queryable(record) {
                 continue;
             }
-            let Some(collider) = self.inner.colliders.get(record.collider) else {
-                continue;
-            };
-            let Some(distance) = cast_ray_distance_on_collider(collider, ray, max_distance) else {
-                continue;
-            };
-            let better = match best {
-                None => true,
-                Some((best_distance, best_entity)) => {
-                    distance < best_distance || (distance == best_distance && *entity < best_entity)
+            for collider_record in &record.colliders {
+                let Some(collider) = self.inner.colliders.get(collider_record.handle) else {
+                    continue;
+                };
+                let Some(distance) = cast_ray_distance_on_collider(collider, ray, max_distance)
+                else {
+                    continue;
+                };
+                let better = match best {
+                    None => true,
+                    Some((best_distance, best_entity)) => {
+                        distance < best_distance
+                            || (distance == best_distance && *entity < best_entity)
+                    }
+                };
+                if better {
+                    best = Some((distance, *entity));
                 }
-            };
-            if better {
-                best = Some((distance, *entity));
             }
         }
         best.map(|(distance, _)| distance)
@@ -2095,6 +2625,220 @@ fn shape_from_dyn(shape: &dyn Shape) -> Result<ColliderShape, PhysicsError> {
     Err(PhysicsError::UnsupportedShape)
 }
 
+fn validate_axis(axis: [f32; 3]) -> Result<(), PhysicsError> {
+    if !axis
+        .iter()
+        .all(|value| value.is_finite() && value.abs() <= 1e6)
+    {
+        return Err(PhysicsError::InvalidData(
+            "joint axis components must be finite".to_string(),
+        ));
+    }
+    let length = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    if !length.is_finite() || length < 1e-6 {
+        return Err(PhysicsError::InvalidData(
+            "joint axis must be non-zero".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_limits_motor(desc: &JointDesc, motorised_kind: bool) -> Result<(), PhysicsError> {
+    if desc.limits.is_some() && !motorised_kind {
+        return Err(PhysicsError::InvalidData(
+            "limits are only supported on revolute/prismatic joints".to_string(),
+        ));
+    }
+    if let Some([min, max]) = desc.limits {
+        if !min.is_finite() || !max.is_finite() || min > max {
+            return Err(PhysicsError::InvalidData(
+                "joint limits must be finite with min <= max".to_string(),
+            ));
+        }
+    }
+    if desc.motor.is_some() && !motorised_kind {
+        return Err(PhysicsError::InvalidData(
+            "motors are only supported on revolute/prismatic joints".to_string(),
+        ));
+    }
+    if let Some(motor) = desc.motor {
+        if !motor.target_pos.is_finite()
+            || !motor.stiffness.is_finite()
+            || motor.stiffness < 0.0
+            || !motor.damping.is_finite()
+            || motor.damping < 0.0
+            || !motor.max_force.is_finite()
+            || motor.max_force < 0.0
+        {
+            return Err(PhysicsError::InvalidData(
+                "joint motor parameters must be finite (stiffness/damping/max_force >= 0)"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn motor_spec(motor: &JointMotor) -> JointMotorSpec {
+    JointMotorSpec {
+        target_pos: motor.target_pos,
+        stiffness: motor.stiffness,
+        damping: motor.damping,
+        max_force: motor.max_force,
+    }
+}
+
+/// Canonical desc extracted from live joint data (the single source of
+/// truth for records, hash and snapshot rebuilds).
+fn desc_from_generic(data: &GenericJoint, body_a: EntityId, body_b: EntityId) -> Option<JointDesc> {
+    let anchor_a = vector_to_array(data.local_frame1.translation);
+    let anchor_b = vector_to_array(data.local_frame2.translation);
+    let locked = data.locked_axes;
+    let kind = if locked == JointAxesMask::LOCKED_FIXED_AXES {
+        JointKindSpec::Fixed
+    } else if locked == JointAxesMask::LOCKED_REVOLUTE_AXES {
+        JointKindSpec::Revolute {
+            axis: normalised(data.local_axis1()),
+        }
+    } else if locked == JointAxesMask::LOCKED_PRISMATIC_AXES {
+        JointKindSpec::Prismatic {
+            axis: normalised(data.local_axis1()),
+        }
+    } else if locked == JointAxesMask::LOCKED_SPHERICAL_AXES {
+        JointKindSpec::Spherical
+    } else if locked == JointAxesMask::empty() && data.motor_axes.contains(JointAxesMask::LIN_X) {
+        let motor = data.motor(JointAxis::LinX)?;
+        JointKindSpec::Spring {
+            rest_length: motor.target_pos,
+            stiffness: motor.stiffness,
+            damping: motor.damping,
+        }
+    } else {
+        return None;
+    };
+    let limits = match kind {
+        JointKindSpec::Revolute { .. } if data.limit_axes.contains(JointAxesMask::ANG_X) => {
+            let limits = &data.limits[3];
+            Some([limits.min, limits.max])
+        }
+        JointKindSpec::Prismatic { .. } if data.limit_axes.contains(JointAxesMask::LIN_X) => {
+            let limits = &data.limits[0];
+            Some([limits.min, limits.max])
+        }
+        _ => None,
+    };
+    let motor = match kind {
+        JointKindSpec::Revolute { .. } if data.motor_axes.contains(JointAxesMask::ANG_X) => {
+            data.motor(JointAxis::AngX).map(motor_spec)
+        }
+        JointKindSpec::Prismatic { .. } if data.motor_axes.contains(JointAxesMask::LIN_X) => {
+            data.motor(JointAxis::LinX).map(motor_spec)
+        }
+        _ => None,
+    };
+    Some(JointDesc {
+        body_a,
+        body_b,
+        anchor_a,
+        anchor_b,
+        kind,
+        limits,
+        motor,
+        contacts_enabled: data.contacts_enabled,
+    })
+}
+
+fn desc_from_live(world: &PhysicsWorld, handle: ImpulseJointHandle) -> Option<JointDesc> {
+    let joint = world.inner.impulse_joints.get(handle)?;
+    let body_a = world.entity_for_body(joint.body1())?;
+    let body_b = world.entity_for_body(joint.body2())?;
+    desc_from_generic(&joint.data, body_a, body_b)
+}
+
+fn kind_tag(kind: &JointKindSpec) -> u8 {
+    match kind {
+        JointKindSpec::Fixed => 0,
+        JointKindSpec::Revolute { .. } => 1,
+        JointKindSpec::Prismatic { .. } => 2,
+        JointKindSpec::Spherical => 3,
+        JointKindSpec::Spring { .. } => 4,
+    }
+}
+
+/// Canonical sort key for joint hashing/rebuild id assignment: the exact
+/// float bit patterns in hash-write order, so live and restored worlds
+/// sort identically.
+fn joint_sort_key(desc: &JointDesc) -> (u64, u64, u8, Vec<u32>) {
+    let mut bits = Vec::new();
+    let mut push = |value: f32| bits.push(value.to_bits());
+    for value in desc.anchor_a.iter().chain(desc.anchor_b.iter()) {
+        push(*value);
+    }
+    match &desc.kind {
+        JointKindSpec::Revolute { axis } | JointKindSpec::Prismatic { axis } => {
+            for value in axis {
+                push(*value);
+            }
+        }
+        JointKindSpec::Spring {
+            rest_length,
+            stiffness,
+            damping,
+        } => {
+            push(*rest_length);
+            push(*stiffness);
+            push(*damping);
+        }
+        _ => {}
+    }
+    if let Some([min, max]) = desc.limits {
+        push(min);
+        push(max);
+    }
+    if let Some(motor) = desc.motor {
+        push(motor.target_pos);
+        push(motor.stiffness);
+        push(motor.damping);
+        push(motor.max_force);
+    }
+    bits.push(u32::from(desc.contacts_enabled));
+    (
+        desc.body_a.raw(),
+        desc.body_b.raw(),
+        kind_tag(&desc.kind),
+        bits,
+    )
+}
+
+fn rebuild_joints(
+    joint_set: &ImpulseJointSet,
+    records: &BTreeMap<EntityId, BodyRecord>,
+) -> (BTreeMap<JointId, JointRecord>, u64) {
+    let entity_of = |handle: RigidBodyHandle| {
+        records
+            .iter()
+            .find(|(_, record)| record.body == handle)
+            .map(|(entity, _)| *entity)
+    };
+    let mut extracted: Vec<(ImpulseJointHandle, JointDesc)> = Vec::new();
+    for (handle, joint) in joint_set.iter() {
+        let (Some(body_a), Some(body_b)) = (entity_of(joint.body1()), entity_of(joint.body2()))
+        else {
+            continue;
+        };
+        if let Some(desc) = desc_from_generic(&joint.data, body_a, body_b) {
+            extracted.push((handle, desc));
+        }
+    }
+    extracted.sort_by_key(|(_, desc)| joint_sort_key(desc));
+    let mut map = BTreeMap::new();
+    for (index, (handle, desc)) in extracted.into_iter().enumerate() {
+        map.insert(JointId(index as u64 + 1), JointRecord { handle, desc });
+    }
+    let next = map.keys().next_back().map_or(1, |id| id.raw() + 1);
+    (map, next)
+}
+
 fn rebuild_records(inner: &RapierWorld) -> Result<BTreeMap<EntityId, BodyRecord>, PhysicsError> {
     require_finite(
         integration_floats(&inner.integration_parameters),
@@ -2129,19 +2873,40 @@ fn rebuild_records(inner: &RapierWorld) -> Result<BTreeMap<EntityId, BodyRecord>
         }
         let (entity, semantic) =
             unpack_user_data(body.user_data).ok_or(PhysicsError::InvalidUserData)?;
-        let collider_handle = *body
-            .colliders()
-            .first()
-            .ok_or(PhysicsError::MissingCollider)?;
-        let collider = inner
-            .colliders
-            .get(collider_handle)
-            .ok_or(PhysicsError::MissingCollider)?;
-        let shape = shape_from_dyn(collider.shape())?;
-        if !shape.is_valid() {
-            return Err(PhysicsError::InvalidShape);
+        let mut colliders = Vec::new();
+        let mut primary_shape = None;
+        let mut primary_sensor = false;
+        for collider_handle in body.colliders() {
+            let collider = inner
+                .colliders
+                .get(*collider_handle)
+                .ok_or(PhysicsError::MissingCollider)?;
+            let shape = shape_from_dyn(collider.shape())?;
+            if !shape.is_valid() {
+                return Err(PhysicsError::InvalidShape);
+            }
+            require_finite(collider_floats(collider), "collider state")?;
+            let (collider_entity, semantic) =
+                unpack_user_data(collider.user_data).ok_or(PhysicsError::InvalidUserData)?;
+            if collider_entity != entity {
+                return Err(PhysicsError::InvalidUserData);
+            }
+            if colliders.is_empty() {
+                primary_shape = Some(shape.clone());
+                primary_sensor = collider.is_sensor();
+            }
+            colliders.push(ColliderRecord {
+                handle: *collider_handle,
+                shape,
+                semantic,
+            });
         }
-        require_finite(collider_floats(collider), "collider state")?;
+        if colliders.is_empty() {
+            return Err(PhysicsError::MissingCollider);
+        }
+        let Some(shape) = primary_shape else {
+            return Err(PhysicsError::MissingCollider);
+        };
         let kind = match body.body_type() {
             RigidBodyType::Dynamic => BodyKind::Dynamic,
             RigidBodyType::KinematicPositionBased => BodyKind::KinematicPosition,
@@ -2157,10 +2922,10 @@ fn rebuild_records(inner: &RapierWorld) -> Result<BTreeMap<EntityId, BodyRecord>
             entity,
             BodyRecord {
                 body: handle,
-                collider: collider_handle,
+                colliders,
                 kind,
                 shape,
-                sensor: collider.is_sensor(),
+                sensor: primary_sensor,
                 semantic,
             },
         );
@@ -3050,15 +3815,27 @@ mod tests {
             let record = &variant.records[&agent];
             match parameter {
                 0 => {
-                    let collider = variant.inner.colliders.get_mut(record.collider).unwrap();
+                    let collider = variant
+                        .inner
+                        .colliders
+                        .get_mut(record.colliders[0].handle)
+                        .unwrap();
                     collider.set_friction(next_ulp(collider.friction()));
                 }
                 1 => {
-                    let collider = variant.inner.colliders.get_mut(record.collider).unwrap();
+                    let collider = variant
+                        .inner
+                        .colliders
+                        .get_mut(record.colliders[0].handle)
+                        .unwrap();
                     collider.set_restitution(next_ulp(collider.restitution()));
                 }
                 2 => {
-                    let collider = variant.inner.colliders.get_mut(record.collider).unwrap();
+                    let collider = variant
+                        .inner
+                        .colliders
+                        .get_mut(record.colliders[0].handle)
+                        .unwrap();
                     collider.set_density(next_ulp(collider.density()));
                 }
                 3 => {

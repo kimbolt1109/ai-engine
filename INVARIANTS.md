@@ -275,3 +275,17 @@ are unchanged by this PR.
 | S5 | Degenerate shape input is rejected before any parry constructor runs (hull vertex count/finiteness/bounding volume, heightfield dims/length/finiteness/cell, cylinder positivity, half-space normal length/bounds): a panic on user input is a bug. Snapshot rebuild rejects soft-frame bodies by name | `physics::tests::degenerate_shapes_are_rejected_not_panics` (16 cases) |
 | D8 | Removal is canonical: twin worlds removing the same five bodies at tick 50 stay hash-identical for 500 ticks, removed bodies never raycast again, and removed entity ids cannot be reused or re-removed within the episode. Sleeping stays disabled; no pipeline is shared across worlds | `physics::tests::remove_body_is_canonical` |
 | D13 | Golden fixtures (trajectories and both sealed snapshots) are unchanged by PR-a: no regeneration was needed because the hash extension preserves every existing body's byte stream | `engine-envs/tests/golden.rs::*`; `git diff --exit-code -- crates/engine-envs/tests/golden` |
+
+## P4-M3 PR-b amendments (2026-12-09)
+
+Compound bodies and impulse joints (ADR-010 addendum). Hash extensions
+(compound colliders 0xE2, joints 0xE3) are written only by bodies/joints
+that use the new features, so jointless/compound-free worlds hash
+exactly as at PR-a and the golden fixtures did not move (no
+regeneration, no snapshot-version bump in PR-b either).
+
+| # | Invariant | Enforced by |
+|---|-----------|-------------|
+| D11 | The hash covers every collider and every joint: compound colliders beyond the primary (shape, semantic, live collider state incl. groups), and each joint canonicalised from its live data (kind, anchors, axis or spring params, limits, motor target/stiffness/damping/max_force, contacts flag), sorted by the canonical key so live and restored worlds hash identically | `joints::compound_body_moves_as_one_and_hashes_every_collider`, `joints::hash_covers_joint_state` (motor target/stiffness/limit/anchor 1-ULP variants all change the hash); golden fixtures byte-identical |
+| D6 | Joint scenes are twin- and rollback-bit-exact: the motorised door and the 4-joint spherical chain produce identical hashes over 1,000 ticks in twin worlds, after a snapshot at tick 300 replayed to 1,000, and across 1 vs 4 build/step threads. No `PhysicsPipeline` is shared across worlds (each world keeps its own; rapier's joint-selection memo is pipeline-owned) | `joints::twin_and_rollback_bit_exact`, `joints::joint_thread_parity` |
+| S5 | Joint and compound descriptions are validated before rapier sees them (finite anchors/axes with bounded length, finite limits with min <= max, nonnegative motor stiffness/damping/max_force, positive spring rest/stiffness, motor/limits only on revolute/prismatic axes, bodies exist and differ): invalid input is a typed error, never a panic. Unsupported joint masks in crafted snapshots are skipped at rebuild and then fail the envelope hash check on load | `joints::compound_body_moves_as_one_and_hashes_every_collider` (invalid compound cases); `physics::tests::degenerate_shapes_are_rejected_not_panics` (PR-a) |
