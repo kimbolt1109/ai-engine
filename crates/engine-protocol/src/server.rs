@@ -2544,8 +2544,10 @@ mod tests {
             .unwrap();
         assert_eq!(bytes.len(), 768 * 2);
         let semantic: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         assert_eq!(semantic.len(), 768);
         let observer_pixels = semantic

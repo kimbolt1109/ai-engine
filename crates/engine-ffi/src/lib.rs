@@ -980,8 +980,9 @@ pub extern "C" fn ai_engine_vec_world_hashes32(
         let hashes = handle.world.compute_world_hashes();
         // SAFETY: validated non-null and exactly `expected` writable bytes.
         let out = unsafe { slice::from_raw_parts_mut(out_hashes, expected) };
-        for (slot, hash) in out.chunks_exact_mut(32).zip(hashes) {
-            slot.copy_from_slice(hash.as_bytes());
+        // `expected` is `num_envs * 32`, so the slice splits into whole slots.
+        for (slot, hash) in out.as_chunks_mut::<32>().0.iter_mut().zip(hashes) {
+            *slot = *hash.as_bytes();
         }
         Ok(())
     })
@@ -1214,11 +1215,11 @@ pub extern "C" fn ai_engine_branch_rollout(
             // SAFETY: see above.
             let hashes =
                 unsafe { slice::from_raw_parts_mut(outputs.final_hash, num_branches * 32) };
-            for (slot, result) in hashes.chunks_exact_mut(32).zip(&results) {
+            for (slot, result) in hashes.as_chunks_mut::<32>().0.iter_mut().zip(&results) {
                 let hash = result
                     .final_hash
                     .ok_or_else(|| FfiError::engine("rollout omitted a requested hash"))?;
-                slot.copy_from_slice(hash.as_bytes());
+                *slot = *hash.as_bytes();
             }
         }
         if obs_buf.is_some() {

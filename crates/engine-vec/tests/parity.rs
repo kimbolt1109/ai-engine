@@ -343,7 +343,7 @@ const FORAGE_OBS_PER_AGENT: usize = 23;
 /// right is `(cos yaw, -sin yaw)` in the horizontal plane.
 fn seek_actions(observation: &[f32]) -> Vec<f32> {
     let mut actions = Vec::new();
-    for row in observation.chunks_exact(FORAGE_OBS_PER_AGENT) {
+    for row in observation.as_chunks::<FORAGE_OBS_PER_AGENT>().0 {
         let (dx, dz) = if row[8] > 0.5 {
             (row[13], row[15])
         } else {

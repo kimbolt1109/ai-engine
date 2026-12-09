@@ -252,8 +252,10 @@ fn search() -> BenchResult<Value> {
     let (snapshot, _) = protocol_call(&mut server, "snapshot/create", json!({"env_id": env_id}))?;
     let snapshot_id = protocol_u64(&snapshot, "snapshot_id")?;
     let actions: Vec<Vec<f32>> = scripted_actions(3)
-        .chunks_exact(3)
-        .map(<[f32]>::to_vec)
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|action| action.to_vec())
         .collect();
     let warm_sequential = sequential_search(&mut server, snapshot_id, &actions)?;
     let warm_rollout = rollout_search(&mut server, snapshot_id, &actions)?;
