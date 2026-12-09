@@ -291,10 +291,30 @@ pub(crate) fn verify_trace(text: &str, registry: &Registry) -> Value {
         .unwrap_or_default();
     let seed = header.get("seed").and_then(json_u64).unwrap_or(0);
     let config = header.get("config").cloned().unwrap_or_else(|| json!({}));
-    let mut env = match registry.create(env_type, &config) {
-        Ok(env) => AnyEnv::from_dyn(env),
-        Err(error) => {
-            return fail(None, error.message, ticks, calls, &hashes);
+    // Scene traces carry the whole spec in the header config (`{scene}`),
+    // written by `env/create {scene}`; other traces go through the registry.
+    let mut env = if env_type.starts_with("scene:") {
+        let scene_value = config.get("scene").cloned().unwrap_or(Value::Null);
+        let spec: Result<engine_scene::SceneSpec, String> =
+            serde_json::from_value(scene_value.clone())
+                .map_err(|error| format!("invalid scene spec in trace header: {error}"));
+        match spec {
+            Ok(spec) => match engine_scene::SceneEnv::new(spec) {
+                Ok(env) => AnyEnv::from_dyn(Box::new(env)),
+                Err(error) => {
+                    return fail(None, error.to_string(), ticks, calls, &hashes);
+                }
+            },
+            Err(message) => {
+                return fail(None, message, ticks, calls, &hashes);
+            }
+        }
+    } else {
+        match registry.create(env_type, &config) {
+            Ok(env) => AnyEnv::from_dyn(env),
+            Err(error) => {
+                return fail(None, error.message, ticks, calls, &hashes);
+            }
         }
     };
     if let Err(error) = env.reset(seed) {

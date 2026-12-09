@@ -273,6 +273,35 @@ impl EngineServer {
         &self.registry
     }
 
+    /// Restores a sealed snapshot through the registry, or through
+    /// `SceneEnv` when the payload tag is a scene tag (`scene:<name>`,
+    /// stage 3): scene envs are built from their embedded spec, not from a
+    /// registered factory. The envelope is decoded twice on this path
+    /// (peek + restore); snapshot bytes are small and this path is cold.
+    fn restore_any(&self, bytes: &[u8]) -> Result<AnyEnv, RpcError> {
+        let snapshot =
+            WorldSnapshot::decode(bytes).map_err(|error| RpcError::internal(error.to_string()))?;
+        let mut reader = engine_core::CanonicalReader::new(&snapshot.payload);
+        let version = reader
+            .read_u8()
+            .map_err(|error| RpcError::internal(error.to_string()))?;
+        if version != engine_envs::util::PAYLOAD_VERSION {
+            return Err(engine_core::CoreError::Snapshot(format!(
+                "unsupported env payload version {version}"
+            ))
+            .into());
+        }
+        let tag = reader
+            .read_str()
+            .map_err(|error| RpcError::internal(error.to_string()))?;
+        if tag.starts_with("scene:") {
+            return Ok(AnyEnv::from_dyn(Box::new(
+                engine_scene::SceneEnv::from_snapshot(bytes)?,
+            )));
+        }
+        Ok(AnyEnv::from_dyn(self.registry.restore(bytes)?))
+    }
+
     /// Handles one newline-delimited request. Returns the response line, or
     /// `None` for notifications and empty input.
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
@@ -389,6 +418,8 @@ impl EngineServer {
             "snapshot/diff" => self.snapshot_diff(params),
             "sensor/capture" => self.sensor_capture(params),
             "env/metrics" => self.env_metrics(params),
+            "scene/validate" => self.scene_validate(params),
+            "scene/schema" => self.scene_schema(params),
             "events/poll" => self.events_poll(params),
             "trace/start" => self.trace_start(params),
             "trace/export" => self.trace_export(params),
@@ -481,7 +512,7 @@ impl EngineServer {
                 "snapshot/list", "snapshot/delete", "search/rollout", "snapshot/diff",
                 "world/describe", "world/raycast", "world/overlap", "world/nearest",
                 "world/line_of_sight", "events/poll", "trace/start", "trace/export",
-                "trace/verify"
+                "trace/verify", "scene/validate", "scene/schema"
             ],
             "mcp": {
                 "supported_versions": tools::SUPPORTED_VERSIONS,
@@ -495,38 +526,86 @@ impl EngineServer {
 
     fn env_create(&mut self, params: &Value) -> Result<Value, RpcError> {
         let map = as_object(params)?;
-        let env_type = map
-            .get("env_type")
-            .and_then(Value::as_str)
-            .ok_or_else(|| RpcError::invalid_params("`env_type` must be a string"))?;
-        // The pre-registry alias stays accepted and canonicalises to the
-        // registered name.
-        let env_type = if env_type == "multi_agent_forage_3d" {
-            "multi_agent_forage"
-        } else {
-            env_type
-        };
-        if !self.registry.contains(env_type) {
-            return Err(RpcError::invalid_params(format!(
-                "unknown env_type `{env_type}`"
-            )));
-        }
         let seed = optional_u64(map, "seed")?.unwrap_or(1);
-        let config = map.get("config").cloned().unwrap_or(Value::Null);
         self.check_env_capacity()?;
         self.touched_env.set(None);
-        let env = AnyEnv::from_dyn(
-            self.registry
-                .create(env_type, &config)
-                .map_err(config_rpc_error)?,
-        );
+        // Scene mode (P4-M2 stage 3): `env/create {scene}` builds a
+        // `SceneEnv` from the inline spec; it is exclusive with
+        // `env_type`/`config` (the schema cannot state this at the root).
+        let (env, env_type_label, slot_config) = if let Some(scene_value) = map.get("scene") {
+            if map.contains_key("env_type") || map.contains_key("config") {
+                let present: Vec<&str> = ["env_type", "config"]
+                    .into_iter()
+                    .filter(|key| map.contains_key(*key))
+                    .collect();
+                return Err(RpcError::invalid_params(
+                    "`scene` is exclusive with `env_type` and `config`",
+                )
+                .with_data(json!({"expected": "only scene", "got": present})));
+            }
+            let spec: engine_scene::SceneSpec = serde_json::from_value(scene_value.clone())
+                .map_err(|error| {
+                    RpcError::invalid_params(format!("invalid scene spec: {error}")).with_data(
+                        json!({"expected": "ai-engine/scene@1 object", "got": scene_value}),
+                    )
+                })?;
+            engine_scene::validate(&spec).map_err(|error| {
+                RpcError::invalid_params(error.to_string()).with_data(json!({
+                    "pointer": error.pointer,
+                    "expected": "valid ai-engine/scene@1 spec",
+                    "got": scene_value,
+                }))
+            })?;
+            let label = format!("scene:{}", spec.name);
+            let slot_config = json!({
+                "scene": serde_json::to_value(&spec)
+                    .map_err(|error| RpcError::internal(error.to_string()))?
+            });
+            (
+                AnyEnv::from_dyn(Box::new(engine_scene::SceneEnv::new(spec)?)),
+                label,
+                slot_config,
+            )
+        } else {
+            let env_type = map
+                .get("env_type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("`env_type` must be a string"))?;
+            // The pre-registry alias stays accepted and canonicalises to the
+            // registered name.
+            let env_type = if env_type == "multi_agent_forage_3d" {
+                "multi_agent_forage"
+            } else {
+                env_type
+            };
+            if !self.registry.contains(env_type) {
+                return Err(RpcError::invalid_params(format!(
+                    "unknown env_type `{env_type}`"
+                )));
+            }
+            let config = map.get("config").cloned().unwrap_or(Value::Null);
+            let slot_config = if config.is_null() {
+                json!({})
+            } else {
+                config.clone()
+            };
+            (
+                AnyEnv::from_dyn(
+                    self.registry
+                        .create(env_type, &config)
+                        .map_err(config_rpc_error)?,
+                ),
+                env_type.to_string(),
+                slot_config,
+            )
+        };
         let env_id = self.next_env_id;
         self.next_env_id = self.next_env_id.saturating_add(1);
         let mut env = env;
         env.reset(seed)?;
         let result = json!({
             "env_id": env_id,
-            "env_type": env_type,
+            "env_type": env_type_label.as_str(),
             "seed": seed,
             "observation_spec": env.observation_spec(),
             "action_spec": env.action_spec(),
@@ -548,8 +627,8 @@ impl EngineServer {
                 resets: 1,
                 steps: 0,
                 micros: 0,
-                env_type: env_type.to_string(),
-                config: if config.is_null() { json!({}) } else { config },
+                env_type: env_type_label,
+                config: slot_config,
                 ring,
                 trace: None,
                 #[cfg(test)]
@@ -593,7 +672,7 @@ impl EngineServer {
             let slot = self.slot(*env_id)?;
             envs.push(json!({
                 "env_id": env_id,
-                "env_type": slot.env.kind(),
+                "env_type": slot.env_type.as_str(),
                 "tick": slot.env.tick(),
                 "done": slot.env.is_done(),
                 "snapshots": slot.store.len(),
@@ -836,9 +915,7 @@ impl EngineServer {
                 .ok_or_else(|| RpcError::snapshot_not_found(id))?;
             (
                 reference.env_id,
-                Some(AnyEnv::from_dyn(
-                    self.registry.restore(&snapshot.snapshot.encode()?)?,
-                )),
+                Some(self.restore_any(&snapshot.snapshot.encode()?)?),
             )
         } else {
             (required_u64(map, "env_id")?, None)
@@ -985,7 +1062,7 @@ impl EngineServer {
                 .store
                 .get(reference.local_id)
                 .ok_or_else(|| RpcError::snapshot_not_found(id))?;
-            let env = AnyEnv::from_dyn(self.registry.restore(&stored.snapshot.encode()?)?);
+            let env = self.restore_any(&stored.snapshot.encode()?)?;
             Ok((stored, env))
         };
         let (a, env_a) = load("snapshot_a")?;
@@ -1264,23 +1341,23 @@ impl EngineServer {
             snapshot.encode()?
         };
         self.touched_env.set(None);
-        let env = AnyEnv::from_dyn(self.registry.restore(&bytes)?);
+        let env = self.restore_any(&bytes)?;
         let env_id = self.next_env_id;
         self.next_env_id = self.next_env_id.saturating_add(1);
+        let (env_type, config) = {
+            let source = self.slot(reference.env_id)?;
+            (source.env_type.clone(), source.config.clone())
+        };
         let result = json!({
             "snapshot_id": snapshot_id,
             "new_env_id": env_id,
-            "env_type": env.kind(),
+            "env_type": env_type.as_str(),
             "tick": env.tick(),
             "observation": env.observation(),
             "observation_spec": env.observation_spec(),
             "action_spec": env.action_spec(),
             "world_hash": env.world_hash().to_hex(),
         });
-        let (env_type, config) = {
-            let source = self.slot(reference.env_id)?;
-            (source.env_type.clone(), source.config.clone())
-        };
         self.envs.insert(
             env_id,
             EnvSlot {
@@ -1401,7 +1478,7 @@ impl EngineServer {
             self.touched_env.set(Some(*env_id));
             per_env.push(json!({
                 "env_id": env_id,
-                "env_type": slot.env.kind(),
+                "env_type": slot.env_type.as_str(),
                 "tick": slot.env.tick(),
                 "steps": slot.steps,
                 "avg_step_micros": if slot.steps == 0 { 0.0 } else { slot.micros as f64 / slot.steps as f64 },
@@ -1502,6 +1579,44 @@ impl EngineServer {
                     .with_data(json!({"expected": "string", "got": map.get("trace").cloned().unwrap_or(Value::Null)}))
             })?;
         Ok(crate::trace::verify_trace(text, &self.registry))
+    }
+
+    fn scene_validate(&self, params: &Value) -> Result<Value, RpcError> {
+        let map = as_object(params)?;
+        let scene = map.get("scene").ok_or_else(|| {
+            RpcError::invalid_params("`scene` is required")
+                .with_data(json!({"expected": "scene object", "got": Value::Null}))
+        })?;
+        if !scene.is_object() {
+            return Err(RpcError::invalid_params("`scene` must be an object")
+                .with_data(json!({"expected": "ai-engine/scene@1 object", "got": scene})));
+        }
+        // A malformed *object* is a validation answer (`valid: false` at
+        // the root pointer), not a protocol error: this tool's whole job
+        // is reporting spec problems as data.
+        let spec = match serde_json::from_value::<engine_scene::SceneSpec>(scene.clone()) {
+            Ok(spec) => spec,
+            Err(error) => {
+                return Ok(json!({
+                    "valid": false,
+                    "errors": [{"pointer": "", "message": error.to_string()}],
+                }));
+            }
+        };
+        Ok(match engine_scene::validate(&spec) {
+            Ok(()) => json!({"valid": true, "errors": []}),
+            Err(error) => json!({
+                "valid": false,
+                "errors": [{"pointer": error.pointer, "message": error.message}],
+            }),
+        })
+    }
+
+    fn scene_schema(&self, params: &Value) -> Result<Value, RpcError> {
+        if !params.is_null() {
+            as_object(params)?;
+        }
+        Ok(json!({"schema": engine_scene::schema_json()}))
     }
 
     fn slot(&self, env_id: u64) -> Result<&EnvSlot, RpcError> {
@@ -4976,6 +5091,8 @@ mod p2m4_tests {
             "events_poll",
             "trace_export",
             "trace_verify",
+            "scene_validate",
+            "scene_schema",
         ];
         let mut names = Vec::new();
         for tool in tools::catalogue() {
@@ -7163,5 +7280,136 @@ mod p3m3_tests {
             seqs.first().unwrap_or(&0),
             seqs.last().unwrap_or(&0)
         );
+    }
+}
+
+#[cfg(test)]
+mod p4m2_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    fn rpc(server: &mut EngineServer, method: &str, params: Value) -> Value {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let line = server.handle_line(&request.to_string()).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn ok(server: &mut EngineServer, method: &str, params: Value) -> Value {
+        let response = rpc(server, method, params);
+        assert!(
+            response.get("error").is_none(),
+            "{method} failed: {response}"
+        );
+        response["result"].clone()
+    }
+
+    const ARENA_SCENE: &str = include_str!("../../../scenes/physics_arena_3d.scene.json");
+    const PUSH_BOX_SCENE: &str = include_str!("../../../scenes/push_box.scene.json");
+
+    #[test]
+    fn scene_validate_and_schema_tools() {
+        let mut server = EngineServer::new();
+        let arena: Value = serde_json::from_str(ARENA_SCENE).unwrap();
+        let good = ok(&mut server, "scene/validate", json!({"scene": arena}));
+        assert_eq!(good["valid"], true, "{good}");
+        assert_eq!(good["errors"], json!([]));
+        let mut bad = arena.clone();
+        bad["format"] = json!("nope");
+        let rejected = ok(&mut server, "scene/validate", json!({"scene": bad}));
+        assert_eq!(rejected["valid"], false);
+        assert_eq!(rejected["errors"][0]["pointer"], "/format");
+        let schema = ok(&mut server, "scene/schema", json!({}));
+        assert_eq!(
+            schema["schema"]["properties"]["format"]["const"],
+            "ai-engine/scene@1"
+        );
+        assert!(schema["schema"]["$defs"]["SpawnerSpec"]["properties"]
+            .as_object()
+            .unwrap()
+            .contains_key("placement"));
+    }
+
+    #[test]
+    fn new_env_from_json_only() {
+        let scene: Value = serde_json::from_str(PUSH_BOX_SCENE).unwrap();
+        let mut server = EngineServer::new();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let created = ok(
+                &mut server,
+                "env/create",
+                json!({"scene": scene, "seed": 42}),
+            );
+            assert_eq!(created["env_type"], "scene:push_box");
+            ids.push(created["env_id"].as_u64().unwrap());
+        }
+        let mut hashes: Vec<Vec<String>> = vec![Vec::new(), Vec::new()];
+        let mut executed = [0u64; 2];
+        let mut episode = 0u64;
+        while executed[0] < 1000 {
+            for (slot, env_id) in ids.iter().enumerate() {
+                let stepped = ok(
+                    &mut server,
+                    "env/step",
+                    json!({"env_id": env_id, "action": [0.0, 0.0, 0.0], "ticks": 50}),
+                );
+                executed[slot] += stepped["ticks_executed"].as_u64().unwrap();
+                hashes[slot].push(stepped["world_hash"].as_str().unwrap().to_string());
+                if stepped["terminated"].as_bool().unwrap()
+                    || stepped["truncated"].as_bool().unwrap()
+                {
+                    ok(
+                        &mut server,
+                        "env/reset",
+                        json!({"env_id": env_id, "seed": 42 + episode}),
+                    );
+                }
+            }
+            episode += 1;
+        }
+        assert_eq!(executed, [1000, 1000]);
+        assert_eq!(hashes[0], hashes[1], "twin scene envs diverged");
+        println!(
+            "new_env_from_json_only batches={} hashes={}",
+            hashes[0].len(),
+            hashes[0].len()
+        );
+    }
+
+    #[test]
+    fn scene_snapshot_fork_round_trips() {
+        let scene: Value = serde_json::from_str(ARENA_SCENE).unwrap();
+        let mut server = EngineServer::new();
+        let env_id = ok(
+            &mut server,
+            "env/create",
+            json!({"scene": scene, "seed": 3}),
+        )["env_id"]
+            .as_u64()
+            .unwrap();
+        ok(
+            &mut server,
+            "env/step",
+            json!({"env_id": env_id, "action": [0.25, 0.0, 0.0], "ticks": 10}),
+        );
+        let at_snapshot = ok(&mut server, "world/hash", json!({"env_id": env_id}));
+        let snapshot_id = ok(&mut server, "snapshot/create", json!({"env_id": env_id}))
+            ["snapshot_id"]
+            .as_u64()
+            .unwrap();
+        ok(
+            &mut server,
+            "env/step",
+            json!({"env_id": env_id, "action": [0.25, 0.0, 0.0], "ticks": 5}),
+        );
+        let forked = ok(
+            &mut server,
+            "snapshot/fork",
+            json!({"snapshot_id": snapshot_id}),
+        );
+        assert_eq!(forked["tick"], at_snapshot["tick"]);
+        assert_eq!(forked["world_hash"], at_snapshot["world_hash"]);
+        assert_eq!(forked["env_type"], "scene:physics_arena_3d");
     }
 }

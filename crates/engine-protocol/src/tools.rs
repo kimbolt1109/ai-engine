@@ -500,8 +500,9 @@ fn create_input() -> Value {
                     json!({"anyOf": [{"$ref": "#/$defs/arena"}, {"$ref": "#/$defs/forage"}]}),
                     "Metres; omitted keys use defaults. First schema: physics_arena_3d, second: multi_agent_forage; the other's keys are rejected.",
                 ),
+                "scene": object(),
             }),
-            &["env_type"],
+            &[],
         ),
         "$defs",
         json!({
@@ -577,7 +578,7 @@ fn build() -> Vec<Tool> {
             "engine/info",
             "Engine info",
             ReadOnly,
-            "Engine version, env types with observation/action specs, supported MCP versions. Call first.",
+            "Engine version, env types and specs, MCP versions. Call first.",
             no_args(),
             core(json!({
                 "name": text(), "version": text(),
@@ -589,7 +590,7 @@ fn build() -> Vec<Tool> {
             "env/create",
             "Create env",
             Mutating,
-            "Creates and resets a deterministic env; same seed and config replay identically. env_id stays valid until env_close; at most 1024 envs.",
+            "Creates/resets a deterministic env (same seed+config replay identically); env_id valid until env_close, max 1024 envs. Give env_type+config, or scene instead.",
             create_input(),
             core(json!({
                 "env_id": int(), "env_type": text(), "tick": int(),
@@ -603,7 +604,7 @@ fn build() -> Vec<Tool> {
             "env/close",
             "Close env",
             Mutating,
-            "Frees an env and its snapshots; their ids become invalid.",
+            "Frees an env and its snapshots.",
             env_only(),
             core(json!({"closed": flag(), "env_count": int()})),
         ),
@@ -621,7 +622,7 @@ fn build() -> Vec<Tool> {
             "env/reset",
             "Reset env",
             Mutating,
-            "Starts a new episode; without seed the next derived seed is used.",
+            "Starts a new episode (derived seed when omitted).",
             closed(
                 json!({
                     "env_id": uint(), "seed": described(uint(), "Explicit seed."),
@@ -657,7 +658,7 @@ fn build() -> Vec<Tool> {
             "env/step_batch",
             "Step envs",
             Mutating,
-            "Steps distinct envs in parallel; entries are validated first. Results keep entry order.",
+            "Steps distinct envs in parallel (validated first, order kept).",
             batch_input(),
             core(json!({"results": array()})),
         ),
@@ -666,7 +667,7 @@ fn build() -> Vec<Tool> {
             "search/rollout",
             "Branch search",
             Mutating,
-            "Runs many action sequences from one root in parallel; root unchanged, no env created. Each keep stores a snapshot to snapshot_delete.",
+            "Runs action sequences from one root in parallel; root unchanged, no env created. keep stores snapshots.",
             rollout_input(),
             core(json!({"results": array(), "kept": array()})),
         ),
@@ -675,7 +676,7 @@ fn build() -> Vec<Tool> {
             "world/query",
             "Query world",
             ReadOnly,
-            "Entities with role, pose, flags; filter by id, role, semantic or sphere; sort by distance; project fields.",
+            "Entities by role/pose/flags; filter id/role/semantic/sphere, sort by distance, project fields.",
             query_input(),
             core(json!({"tick": int(), "count": int(), "entities": array()})),
         ),
@@ -684,7 +685,7 @@ fn build() -> Vec<Tool> {
             "world/describe",
             "Describe world",
             ReadOnly,
-            "Planner summary from one agent's view: pose, goal or drop site, k nearest entities, what lies ahead.",
+            "Planner summary: pose, goal/drop site, k nearest, ahead.",
             closed(
                 json!({
                     "env_id": env_id(),
@@ -751,7 +752,7 @@ fn build() -> Vec<Tool> {
             "world/nearest",
             "Nearest entities",
             ReadOnly,
-            "The k entities nearest a point or entity, never itself, optionally of one role.",
+            "k nearest entities to a point/entity, never itself, optional role.",
             closed(
                 json!({
                     "env_id": env_id(),
@@ -768,7 +769,7 @@ fn build() -> Vec<Tool> {
             "world/line_of_sight",
             "Line of sight",
             ReadOnly,
-            "Whether the line between two entities or points is clear; else the first blocker.",
+            "Whether a line between entities/points is clear, else first blocker.",
             closed(
                 json!({
                     "env_id": env_id(),
@@ -787,7 +788,7 @@ fn build() -> Vec<Tool> {
             "world/hash",
             "World hash",
             ReadOnly,
-            "Hash of the complete state; equal hashes mean identical futures under equal actions.",
+            "Complete-state hash; equal hashes mean identical futures.",
             env_only(),
             core(json!({
                 "tick": int(),
@@ -799,7 +800,7 @@ fn build() -> Vec<Tool> {
             "snapshot/create",
             "Create snapshot",
             Mutating,
-            "Stores the full env state. snapshot_id stays valid until snapshot_delete, FIFO eviction past 64 per env, or env_close.",
+            "Stores full env state; valid until snapshot_delete, FIFO past 64/env, or env_close.",
             env_only(),
             core(json!({"snapshot_id": int(), "tick": int(), "world_hash": text()})),
         ),
@@ -808,7 +809,7 @@ fn build() -> Vec<Tool> {
             "snapshot/restore",
             "Restore snapshot",
             Mutating,
-            "Rewinds the snapshot's own env to the stored state; the snapshot stays valid.",
+            "Rewinds the snapshot's env to stored state; snapshot stays valid.",
             closed(
                 json!({"snapshot_id": snapshot_id(), "env_id": handle("Optional; must own the snapshot.")}),
                 &["snapshot_id"],
@@ -849,7 +850,7 @@ fn build() -> Vec<Tool> {
             "snapshot/diff",
             "Diff snapshots",
             ReadOnly,
-            "Entity-level diff of two snapshots: moved, spawned, despawned, velocity-changed.",
+            "Entity diff of two snapshots: moved/spawned/despawned/velocity-changed.",
             closed(
                 json!({"snapshot_a": handle("Earlier snapshot."), "snapshot_b": handle("Later snapshot.")}),
                 &["snapshot_a", "snapshot_b"],
@@ -865,7 +866,7 @@ fn build() -> Vec<Tool> {
             "sensor/capture",
             "Capture frame",
             ReadOnly,
-            "CPU raycast depth and semantic frame from an agent's viewpoint, excluding the agent.",
+            "CPU depth+semantic frame from an agent, excluding it.",
             capture_input(),
             core(json!({
                 "width": int(), "height": int(),
@@ -878,7 +879,7 @@ fn build() -> Vec<Tool> {
             "events/poll",
             "Poll events",
             ReadOnly,
-            "Events with seq > after_seq (default 0), oldest first, at most max (default 1024, max 4096). Ring keeps the last 65536.",
+            "Events with seq > after_seq (default 0), oldest first, max 4096 (default 1024). Ring holds last 65536.",
             closed(
                 json!({
                     "env_id": env_id(),
@@ -900,7 +901,7 @@ fn build() -> Vec<Tool> {
             "trace/start",
             "Start trace",
             Mutating,
-            "Start recording reset/step calls; checkpoint hash every checkpoint_every ticks (default 100, 0 disables). Verifies when started at tick 0.",
+            "Record reset/step calls; hash checkpoint every checkpoint_every ticks (default 100, 0 off). Start at tick 0 to verify.",
             closed(
                 json!({
                     "env_id": env_id(),
@@ -942,11 +943,35 @@ fn build() -> Vec<Tool> {
             ),
         ),
         tool(
+            "scene_validate",
+            "scene/validate",
+            "Validate scene",
+            ReadOnly,
+            "Validates a SceneSpec without building it; errors carry JSON pointers.",
+            closed(
+                json!({"scene": described(object(), "SceneSpec object.")}),
+                &["scene"],
+            ),
+            partial(
+                &["valid", "errors"],
+                json!({"valid": flag(), "errors": array()}),
+            ),
+        ),
+        tool(
+            "scene_schema",
+            "scene/schema",
+            "Scene schema",
+            ReadOnly,
+            "The checked-in SceneSpec JSON Schema (ai-engine/scene@1).",
+            no_args(),
+            core(json!({"schema": object()})),
+        ),
+        tool(
             "env_metrics",
             "env/metrics",
             "Metrics",
             ReadOnly,
-            "Process memory, uptime, limits, snapshot totals, per-env step counters.",
+            "Process memory, uptime, limits, snapshot totals, per-env steps.",
             closed(json!({"env_id": env_id()}), &[]),
             core(json!({
                 "env_count": int(), "snapshot_count": int(), "total_steps": int(),

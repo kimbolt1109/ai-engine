@@ -47,6 +47,8 @@ re-drawn by `semantic_ok` when a random configuration breaks them.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import json
 import os
 import random
@@ -71,7 +73,7 @@ READ_ONLY = {
     "engine_info", "env_list", "world_query", "world_hash",
     "snapshot_list", "snapshot_diff", "sensor_capture", "env_metrics",
     "world_describe", "world_raycast", "world_overlap", "world_nearest", "world_line_of_sight",
-    "events_poll", "trace_export", "trace_verify",
+    "events_poll", "trace_export", "trace_verify", "scene_validate", "scene_schema",
 }
 HANDLES = {"env_id", "snapshot_id", "snapshot_a", "snapshot_b"}
 # (schema accepts, server accepts) for each drift class, see Conformance.phase_drift.
@@ -82,6 +84,11 @@ DRIFT = {
     "both accept": (True, True),
 }
 ROOT_COMBINATORS = ("oneOf", "anyOf", "allOf")
+ARENA_SCENE = json.loads(
+    (Path(__file__).resolve().parent.parent / "scenes" / "physics_arena_3d.scene.json").read_text(
+        encoding="utf-8"
+    )
+)
 # Arguments a call must carry exactly one group of, per tool. The input schemas
 # state this in prose only (no root combinator), so the generator takes it here.
 CALL_SHAPES = {
@@ -706,7 +713,7 @@ class Conformance:
             "world_query", "world_describe", "world_raycast", "world_overlap", "world_nearest",
             "world_line_of_sight", "world_hash", "snapshot_create", "snapshot_list", "snapshot_restore",
             "snapshot_fork", "snapshot_diff", "search_rollout", "sensor_capture", "env_metrics",
-            "events_poll", "trace_start", "trace_export", "trace_verify",
+            "events_poll", "trace_start", "trace_export", "trace_verify", "scene_validate", "scene_schema",
             "snapshot_delete", "env_close",
         ]
         order = [name for name in order if name in self.tools] + [n for n in self.tools if n not in order]
@@ -968,6 +975,40 @@ class Conformance:
                 bool(verified) and verified.get("ok") is True and verified.get("ticks") == 13,
                 "trace_verify replays the scripted trace", json.dumps(verified)[:240],
             )
+        # SceneSpec path (P4-M2 stage 3): validate/schema tools and a
+        # scene-created env stepped through the same protocol.
+        validated = self.ok("scene_validate", {"scene": ARENA_SCENE}, "arena scene")
+        self.report.check(
+            bool(validated) and validated.get("valid") is True,
+            "scene_validate accepts the arena scene", json.dumps(validated)[:200],
+        )
+        bad_scene = dict(ARENA_SCENE)
+        bad_scene["format"] = "nope"
+        rejected_scene = self.ok("scene_validate", {"scene": bad_scene}, "bad format")
+        self.report.check(
+            bool(rejected_scene)
+            and rejected_scene.get("valid") is False
+            and rejected_scene["errors"][0]["pointer"] == "/format",
+            "scene_validate reports the format pointer", json.dumps(rejected_scene)[:200],
+        )
+        schema_out = self.ok("scene_schema", {}, "schema")
+        self.report.check(
+            bool(schema_out)
+            and schema_out["schema"]["properties"]["format"]["const"] == "ai-engine/scene@1",
+            "scene_schema returns the checked-in schema", json.dumps(schema_out)[:200],
+        )
+        scene_env = self.ok("env_create", {"scene": ARENA_SCENE, "seed": 5}, "scene env")
+        if scene_env:
+            stepped = self.ok(
+                "env_step",
+                {"env_id": scene_env["env_id"], "action": [0.25, 0.0, 0.0], "ticks": 3},
+                "scene env step",
+            )
+            self.report.check(
+                bool(stepped) and stepped.get("tick") == 3,
+                "scene-created env steps", json.dumps(stepped)[:200],
+            )
+            self.ok("env_close", {"env_id": scene_env["env_id"]}, "scene env close")
         for env_id in forks:
             self.ok("env_close", {"env_id": env_id}, "fork")
         self.scripted_envs = envs
@@ -1242,6 +1283,10 @@ class Conformance:
             ("trace missing", {}), ("trace a number", {"trace": 5}), ("trace null", {"trace": None}),
         ):
             self.drift("both reject", f"trace_verify {label}", "trace_verify", arguments)
+        for label, arguments in (
+            ("scene missing", {}), ("scene a number", {"scene": 5}), ("scene null", {"scene": None}),
+        ):
+            self.drift("both reject", f"scene_validate {label}", "scene_validate", arguments)
         # The rules only the parser enforces: schema-valid, still refused.
         self.drift("parser only", "world_describe agent_index past the agents", "world_describe",
                    {"env_id": env_id, "agent_index": 1})
@@ -1271,6 +1316,15 @@ class Conformance:
                    {"env_id": env_id, "sort_by_distance_from": 987654})
         self.drift("parser only", "events_poll on an unknown env", "events_poll", {"env_id": 987654})
         self.drift("parser only", "trace_export without trace/start", "trace_export", {"env_id": env_id})
+        self.drift("parser only", "env_create with neither env_type nor scene", "env_create", {})
+        self.drift("parser only", "env_create with env_type and scene", "env_create",
+                   {"env_type": "physics_arena_3d", "scene": ARENA_SCENE})
+        self.drift("parser only", "env_create with scene and config", "env_create",
+                   {"scene": ARENA_SCENE, "config": {}})
+        self.drift("parser only", "env_create with a scene missing fields", "env_create",
+                   {"scene": {}})
+        self.drift("parser only", "env_create with a bad scene format", "env_create",
+                   {"scene": {**ARENA_SCENE, "format": "nope"}})
         self.drift("parser only", "env_step with neither action nor schedule", "env_step", {"env_id": env_id})
         self.drift("parser only", "env_step action with schedule", "env_step", step(schedule=[segment]))
         self.drift("parser only", "env_step schedule with ticks", "env_step",
@@ -1353,6 +1407,17 @@ class Conformance:
             bool(garbage) and garbage.get("ok") is False,
             "both accept: a garbage trace verifies false, not an error", json.dumps(garbage)[:200],
         )
+        # SceneSpec tools (P4-M2 stage 3): validate/schema answer as data,
+        # and a scene-created env is stepped then closed.
+        scene_checked = self.accepted("scene_validate", {"scene": ARENA_SCENE}, "arena scene")
+        self.report.check(
+            bool(scene_checked) and scene_checked.get("valid") is True,
+            "both accept: scene_validate accepts the arena scene", json.dumps(scene_checked)[:200],
+        )
+        self.accepted("scene_schema", {}, "schema")
+        scene_created = self.accepted("env_create", {"scene": ARENA_SCENE, "seed": 5}, "scene env")
+        if scene_created:
+            self.ok("env_close", {"env_id": scene_created["env_id"]}, "scene env close")
         # An empty batch is a no-op: the schema has no minItems, so both accept.
         out = self.accepted("env_step_batch", {"batch": []}, "empty batch")
         if out is not None:
@@ -1430,6 +1495,7 @@ class Conformance:
         creates = []
         for kind in self.tools["env_create"]["inputSchema"]["properties"]["env_type"]["enum"]:
             creates.append((kind, lambda kind=kind: {"env_type": kind, "seed": 3, "config": self.random_config(kind)}))
+        creates.append(("scene", lambda: {"scene": ARENA_SCENE, "seed": 3}))
         table: dict[str, list[tuple[str, object]]] = {
             "engine_info": [("none", lambda: {})],
             "env_list": [("none", lambda: {})],
@@ -1504,6 +1570,8 @@ class Conformance:
             "trace_start": [("all options", lambda: {"env_id": a["id"], "checkpoint_every": 10})],
             "trace_export": [("started", trace_export_args)],
             "trace_verify": [("exported", traced_verify_args)],
+            "scene_validate": [("arena scene", lambda: {"scene": ARENA_SCENE})],
+            "scene_schema": [("none", lambda: {})],
         }
         return table.get(name, [])
 

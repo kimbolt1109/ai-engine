@@ -29,3 +29,9 @@ pub use spec::{
     ShapeSpec, SizeRandom, SpawnerSpec, TerminationTerm, SCENE_FORMAT,
 };
 pub use validate::{validate, SpecError};
+
+/// The checked-in JSON Schema for `SceneSpec` (`scene.schema.json`),
+/// parsed once per call (it is a compile-time embedded constant).
+pub fn schema_json() -> serde_json::Value {
+    serde_json::from_str(include_str!("../scene.schema.json")).unwrap_or(serde_json::Value::Null)
+}

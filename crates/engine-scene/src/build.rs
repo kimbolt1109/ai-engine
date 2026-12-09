@@ -99,7 +99,8 @@ pub(crate) fn build_scene(env: &mut SceneEnv) -> Result<(), EnvError> {
     let mut occupied: Vec<[f32; 2]> = Vec::new();
 
     // Agents, in spec order.
-    for (index, agent_spec) in spec.agents.iter().enumerate() {
+    for index in 0..env.spec.agents.len() {
+        let agent_spec = env.spec.agents[index].clone();
         if index > u8::MAX as usize {
             return Err(EnvError::Config("too many agents".to_string()));
         }
@@ -139,7 +140,8 @@ pub(crate) fn build_scene(env: &mut SceneEnv) -> Result<(), EnvError> {
     // Spawners, in list order. Total spawns are bounded so a spec that
     // passes validation cannot make a reset run unbounded (the mutation
     // fuzz relies on build either succeeding finitely or erroring).
-    for spawner in &spec.spawners {
+    for spawner_index in 0..env.spec.spawners.len() {
+        let spawner = env.spec.spawners[spawner_index].clone();
         if env.role_entities.len() + spawner.count as usize > 100_000 {
             return Err(EnvError::Config(
                 "scene spawns more than 100000 entities".to_string(),
@@ -276,7 +278,7 @@ pub(crate) fn build_scene(env: &mut SceneEnv) -> Result<(), EnvError> {
 
     // DistanceState for the first DistancePotential term (arena parity:
     // inserted after all spawns, previous = current horizontal distance).
-    if let Some(target_role) = spec.rewards.iter().find_map(|term| match term {
+    if let Some(target_role) = env.spec.rewards.iter().find_map(|term| match term {
         RewardTerm::DistancePotential { target_role, .. } => Some(*target_role),
         _ => None,
     }) {

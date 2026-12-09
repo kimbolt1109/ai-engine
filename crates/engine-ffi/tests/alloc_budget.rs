@@ -59,12 +59,21 @@ const SCRIPT_VALUES: [f32; 32] = [
 ];
 
 fn allocations_per_tick(scripted: bool) -> f64 {
+    allocations_for(PhysicsArena::new(ArenaConfig::default()).unwrap(), scripted)
+}
+
+fn scene_allocations_per_tick(scripted: bool) -> f64 {
+    let text = include_str!("../../../scenes/physics_arena_3d.scene.json");
+    let spec: engine_scene::SceneSpec = serde_json::from_str(text).unwrap();
+    allocations_for(engine_scene::SceneEnv::new(spec).unwrap(), scripted)
+}
+
+fn allocations_for<E: SimEnv>(mut env: E, scripted: bool) -> f64 {
     const WARMUP: usize = 100;
     const TICKS: usize = 500;
-    let mut env = PhysicsArena::new(ArenaConfig::default()).unwrap();
     env.reset(42).unwrap();
     let mut action = vec![0.0; env.action_spec().dim];
-    let step = |env: &mut PhysicsArena, tick: usize, action: &mut [f32]| {
+    let step = |env: &mut E, tick: usize, action: &mut [f32]| {
         if scripted {
             for (column, value) in action.iter_mut().enumerate() {
                 *value =
@@ -178,4 +187,29 @@ fn ffi_step2_adds_no_allocations_to_the_environment_tick() {
         (per_call - environment).abs() < 0.05,
         "step2 allocated {per_call}/call against {environment}/tick for the environment alone"
     );
+}
+
+/// P4-M2/M1 extension: the generic `SceneEnv` built from the arena scene
+/// must not allocate more per tick than the hand-written arena it mirrors
+/// (same-run comparison, both action modes, plus the absolute budget).
+#[test]
+fn scene_env_allocations_per_tick_within_arena() {
+    let budget = if cfg!(debug_assertions) {
+        DEBUG_BUDGET
+    } else {
+        RELEASE_BUDGET
+    };
+    for scripted in [true, false] {
+        let arena = allocations_per_tick(scripted);
+        let scene = scene_allocations_per_tick(scripted);
+        println!("scripted={scripted}: arena allocations/tick {arena:.6}, scene {scene:.6} (budget {budget})");
+        assert!(
+            scene <= arena,
+            "scene allocations/tick {scene} > arena {arena} (scripted={scripted})"
+        );
+        assert!(
+            scene <= budget,
+            "scene allocations/tick {scene} > budget {budget} (scripted={scripted})"
+        );
+    }
 }

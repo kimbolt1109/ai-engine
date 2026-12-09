@@ -426,3 +426,82 @@ report serde's message (`invalid config: ...`) instead of the hand-rolled
 `key must be ...` text; unknown-key and validation errors keep their
 structured data. No existing ADR is reversed; ADR-003's envelope and
 ADR-007's two branch paths are unchanged in behaviour.
+
+## ADR-009 — SceneSpec v1: worlds as data, proven against the arena oracle
+
+**Context.** After P4-M1, new env *types* register in one line, but a new
+*task* still needed a new Rust env. The roadmap's generality goal is tasks
+as data: a hashed JSON spec that builds a generic env, with the
+hand-written arena as a bit-exact oracle so the generic machinery cannot
+drift from the proven behaviour.
+
+**Decision.**
+
+1. **Closed term set, no expression language.** `SceneSpec`
+   (`ai-engine/scene@1`, `deny_unknown_fields` everywhere) composes a room,
+   agents (shape/spawn/controller), spawners (fixed, uniform-box and
+   rejection placement with origin/occupied avoidance and spiral/point
+   fallbacks, size draws), observations (lidar rings, ego pose, linvel,
+   yaw sin/cos, angular-velocity axis, relative vector), rewards
+   (distance potential, per-tick, contact penalty, reach bonus) and
+   terminations (within-distance, tick limit, below height). Anything
+   outside the set is a serde parse error, not a new feature.
+2. **Validation with JSON pointers.** `engine-scene::validate` bounds
+   every numeric leaf and checks cross-references (room vs agent radius,
+   marker radii, target roles, spawner-name uniqueness). Rejections carry
+   the exact pointer (`/spawners/1/placement/attempts`).
+3. **Canonical spec hash in the world hash (D16).** `canonical.rs` encodes
+   every field in declaration order; the hash occupies the `SimCore`
+   config-hash slot, so any numeric leaf change — 1 ULP included — changes
+   the reset world hash. Spec bytes (JSON) are embedded in the snapshot
+   payload header under a `scene:<name>` tag, making snapshots
+   self-describing and restorable without external state.
+4. **Parity is the acceptance test.** `SceneEnv` mirrors the arena's build
+   operation for operation (entity allocation, Rapier insertion, RNG draw
+   order including fallbacks, float op order, component names/encodings
+   reused from the arena types). The parity test compares observation
+   bits, reward bits, flags, events and the physics digest on every tick
+   for seeds 0..64 x 900 ticks and is never loosened.
+5. **Protocol surface.** `env/create {scene}` (exclusive with
+   `env_type`/`config`, enforced by the parser — the schema cannot state
+   it at the root), `scene/validate` (answers `valid` + pointer errors as
+   data; malformed objects are `valid: false`, non-objects stay protocol
+   errors) and `scene/schema` (the checked-in `scene.schema.json`, kept
+   honest by a cross-check test). Scene snapshots restore through a
+   `scene:`-tag fallback in the server (`restore_any`); named env types
+   still restore through the registry. Scenes are data, not registry
+   types, so the registry itself is unchanged by this milestone
+   (`crates/engine-envs/src/lib.rs` gained only the stage-1 visibility
+   widening `pub mod core`/`pub mod util` that the new crate needs).
+6. **Perf guards.** Buffers are preallocated at construction (parsing the
+   spec once, never per reset); the counting-allocator test asserts
+   `SceneEnv(arena)` allocates no more per tick than `PhysicsArena`
+   (measured identical: 5.778 scripted / 5.000 zero per tick in release,
+   budget 9). The same-run bench (`--child scene_bench`): ticks ratio
+   1.045-1.104 (two runs), reset ratio 0.58-0.75, KB/env ratio 1.06 —
+   targets >= 0.90 / <= 1.2 / <= 1.10 all met. Spawner counts are bounded
+   ([1, 4096], 100,000 total spawns) so fuzzed specs error instead of
+   hanging a reset.
+
+**Evidence.** Parity: 57,600 ticks bit-identical (first run, unloosed).
+Leaf hashing: 87 canonical numeric leaves / 80 JSON leaves all change
+the hash. Validation: 32 mutated specs rejected at exact pointers.
+Mutation fuzz: 10,000 deterministic mutations, 0 panics (8,373 rejected,
+1,627 ran 100 finite ticks). Protocol: `new_env_from_json_only` runs
+push_box to 1,000 executed ticks twin-identically (20 batches of 50) and
+a scene snapshot fork restores hash-equal. Conformance: 28 tools
+(29 vision-cpu), 2,994 checks, drift 25/116/13/37, sweep lenient set
+unchanged at 14 (24); `tools/list` fits the 24,576 cap in both eras and
+builds (vision-cpu stateless headroom 191 bytes after trimming tool
+description text only — no schema constraint was dropped).
+
+**Consequences.** New tasks are JSON files (`scenes/*.scene.json`) until
+they outgrow the closed term set; growing the set is a format decision
+(a new `scene@2`), not an additive tweak, because the canonical hash
+covers every leaf. `PhysicsArena` stays the reference oracle and the
+golden fixtures are untouched by this milestone. Scene snapshots are
+only restorable through `SceneEnv` loading (registry restore alone
+cannot know a scene), which the protocol's `restore_any` handles.
+Previous-distance state for reward terms beyond the first potential
+term is not persisted in snapshots (it re-derives from current distance
+on load); the arena's single-term case is exact.

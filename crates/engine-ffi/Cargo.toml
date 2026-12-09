@@ -15,5 +15,8 @@ engine-envs.workspace = true
 engine-vec.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+engine-scene.workspace = true
+
 [lints]
 workspace = true

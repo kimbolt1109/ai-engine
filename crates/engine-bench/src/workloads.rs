@@ -10,6 +10,7 @@ use engine_envs::{AnyEnv, ArenaConfig, EnvKind, PhysicsArena, Registry};
 use engine_physics::{BodyDesc, BodyKind, ColliderShape, PhysicsWorld};
 use engine_protocol::server::ServerLimits;
 use engine_protocol::EngineServer;
+use engine_scene::{SceneEnv, SceneSpec};
 use engine_snapshot::envelope::WorldSnapshot;
 use engine_snapshot::store::SnapshotStore;
 use engine_vec::VecWorld;
@@ -61,6 +62,7 @@ pub(crate) fn run(mode: &str) -> BenchResult<Value> {
         "stability" => stability(),
         "vision" => vision(),
         "dyn64" => dyn64(),
+        "scene_bench" => scene_bench(),
         other => Err(format!("unknown child mode `{other}`").into()),
     }
 }
@@ -681,6 +683,80 @@ fn dyn64() -> BenchResult<Value> {
     metrics.insert("vec64_dyn.concrete_env_steps_per_sec".into(), concrete_med);
     metrics.insert("vec64_dyn.dyn_env_steps_per_sec".into(), dyn_med);
     metrics.insert("vec64_dyn.ratio".into(), dyn_med / concrete_med);
+    Ok(response(metrics))
+}
+
+/// P4-M2 stage-3 same-run comparison: the arena `SceneEnv` (from
+/// `scenes/physics_arena_3d.scene.json`) against the hand-written
+/// `PhysicsArena` — single-thread ticks/s, reset time, and marginal
+/// RSS per env at 64 envs. Run: `--child scene_bench`.
+fn scene_bench() -> BenchResult<Value> {
+    let spec: SceneSpec =
+        serde_json::from_str(include_str!("../../../scenes/physics_arena_3d.scene.json"))?;
+    fn measure<E: SimEnv>(mut env: E) -> BenchResult<(f64, f64)> {
+        let action = [0.5f32, -0.25, 0.1];
+        env.reset(42)?;
+        for _ in 0..100 {
+            let out = env.step(&action)?;
+            if out.terminated || out.truncated {
+                env.reset(43)?;
+            }
+        }
+        let started = Instant::now();
+        let mut seed = 100u64;
+        for _ in 0..3_000 {
+            let out = env.step(&action)?;
+            if out.terminated || out.truncated {
+                seed += 1;
+                env.reset(seed)?;
+            }
+        }
+        let ticks_elapsed = started.elapsed();
+        let started = Instant::now();
+        for i in 0..100u64 {
+            env.reset(1000 + i)?;
+        }
+        let resets_elapsed = started.elapsed();
+        Ok((
+            3_000.0 / ticks_elapsed.as_secs_f64(),
+            resets_elapsed.as_secs_f64() * 1_000.0 / 100.0,
+        ))
+    }
+    let baseline = rss_bytes("scene bench baseline")? as f64;
+    let arena_rss = {
+        let mut world = VecWorld::new(64, 20_261_206, 1, || AnyEnv::new(EnvKind::PhysicsArena3d))?;
+        world.step(&[0.0; 64 * 3])?;
+        rss_bytes("arena vec64")? as f64
+    };
+    let scene_rss = {
+        let spec = spec.clone();
+        let mut world = VecWorld::new(64, 20_261_206, 1, move || {
+            Ok(Box::new(SceneEnv::new(spec.clone())?) as Box<dyn engine_core::DynEnv>)
+        })?;
+        world.step(&[0.0; 64 * 3])?;
+        rss_bytes("scene vec64")? as f64
+    };
+    let (arena_ticks, arena_reset_ms) = measure(PhysicsArena::new(ArenaConfig::default())?)?;
+    let (scene_ticks, scene_reset_ms) = measure(SceneEnv::new(spec)?)?;
+    let arena_kb = (arena_rss - baseline).max(0.0) / 64.0 / 1024.0;
+    let scene_kb = (scene_rss - baseline).max(0.0) / 64.0 / 1024.0;
+    let mut metrics = BTreeMap::new();
+    metrics.insert("scene.arena_ticks_per_sec".into(), arena_ticks);
+    metrics.insert("scene.scene_ticks_per_sec".into(), scene_ticks);
+    metrics.insert("scene.ticks_ratio".into(), scene_ticks / arena_ticks);
+    metrics.insert("scene.arena_reset_ms".into(), arena_reset_ms);
+    metrics.insert("scene.scene_reset_ms".into(), scene_reset_ms);
+    metrics.insert("scene.reset_ratio".into(), scene_reset_ms / arena_reset_ms);
+    metrics.insert("scene.arena_kb_per_env".into(), arena_kb);
+    metrics.insert("scene.scene_kb_per_env".into(), scene_kb);
+    metrics.insert(
+        "scene.kb_ratio".into(),
+        if arena_kb > 0.0 {
+            scene_kb / arena_kb
+        } else {
+            0.0
+        },
+    );
     Ok(response(metrics))
 }
 

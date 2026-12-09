@@ -984,3 +984,29 @@ and struct defaults; unknown keys are still listed before parsing, integral
 floats still count as integers for integer fields, and range/cross-field
 rules remain in each config's `validate`. The protocol's hand-rolled
 `parse_arena_config`/`parse_forage_config` wrappers are gone.
+
+## P4-M2 amendments (2026-12-09)
+
+### SceneSpec v1 and SceneEnv (ADR-009)
+
+`engine-scene` holds the closed `SceneSpec` v1 types (`spec.rs`, serde
+with `deny_unknown_fields`), JSON-pointer validation (`validate.rs`) and
+the canonical spec encoding/hash (`canonical.rs`). `SceneEnv` (`env.rs`,
+`build.rs`, `terms/`) builds on `SimCore` with preallocated buffers: the
+factory parses and validates the spec once, resets only rebuild the
+scene. Placement (fixed/uniform/rejection with spiral/point fallbacks),
+controllers, observations, rewards and terminations mirror the arena's
+hand-written mechanics operation for operation, and the parity test
+(`crates/engine-scene/tests/parity_arena.rs`) pins the arena scene to
+`PhysicsArena` bit-for-bit over 57,600 ticks. The spec hash occupies the
+SimCore config-hash slot (D16), and snapshot payloads embed the spec JSON
+under a `scene:<name>` tag.
+
+Protocol: `env/create {scene}` (exclusive with `env_type`/`config`),
+`scene/validate` (validation as data: `valid` plus pointer errors) and
+`scene/schema` (the checked-in `scene.schema.json`, cross-checked against
+the types in `tests/schema.rs`). Scene snapshots restore through the
+server's `scene:`-tag fallback; named env types still restore through the
+registry. Two scenes are checked in: `scenes/physics_arena_3d.scene.json`
+(the arena) and `scenes/push_box.scene.json` (agent + pushable box +
+goal).

@@ -55,6 +55,7 @@ fn no_nondeterministic_collections_in_sim_paths() {
         "engine-vec",
         "engine-envs",
         "engine-vision",
+        "engine-scene",
     ] {
         for file in crate_sources(crate_name) {
             for (line, code) in code_lines(&file) {
@@ -86,6 +87,7 @@ fn no_ambient_nondeterminism() {
         "engine-vec",
         "engine-envs",
         "engine-vision",
+        "engine-scene",
     ] {
         for file in crate_sources(crate_name) {
             for (line, code) in code_lines(&file) {
@@ -113,6 +115,7 @@ fn unsafe_is_confined_to_engine_ffi() {
         "engine-vision",
         "engine-protocol",
         "engine-bench",
+        "engine-scene",
     ] {
         for file in crate_sources(crate_name) {
             for (line, code) in code_lines(&file) {
@@ -209,6 +212,7 @@ fn no_std_transcendentals_in_sim_paths() {
         "engine-physics",
         "engine-envs",
         "engine-vision",
+        "engine-scene",
     ] {
         for file in crate_sources(crate_name) {
             for (line, code) in code_lines(&file) {

@@ -37,6 +37,16 @@ pub struct SceneEnv {
     pub(crate) prev_distances: Vec<Vec<f32>>,
     pub(crate) lidar_dirs: Vec<[f32; 3]>,
     pub(crate) lidar_dist: Vec<f32>,
+    // Per-tick scratch (preallocated; the allocation budget counts these).
+    pub(crate) positions_buf: Vec<[f32; 3]>,
+    pub(crate) collided_buf: Vec<bool>,
+    pub(crate) reached_buf: Vec<Option<EntityId>>,
+    pub(crate) contacts_buf: Vec<engine_physics::ContactEvent>,
+    /// First entity per reward/observation term target, resolved at build
+    /// (avoids per-tick role scans).
+    pub(crate) reward_targets: Vec<Option<EntityId>>,
+    pub(crate) obs_targets: Vec<Option<EntityId>>,
+    pub(crate) first_potential_term: Option<usize>,
 }
 
 impl SceneEnv {
@@ -56,6 +66,13 @@ impl SceneEnv {
             })
             .max()
             .unwrap_or(0);
+        let agent_count = spec.agents.len();
+        let reward_count = spec.rewards.len();
+        let observation_count = spec.observations.len();
+        let first_potential_term = spec
+            .rewards
+            .iter()
+            .position(|term| matches!(term, crate::spec::RewardTerm::DistancePotential { .. }));
         Ok(Self {
             obs: vec![0.0; obs_spec.dim],
             action_buf: vec![0.0; action_spec.dim],
@@ -69,6 +86,13 @@ impl SceneEnv {
             prev_distances: Vec::new(),
             lidar_dirs: vec![[0.0; 3]; max_rays],
             lidar_dist: vec![0.0; max_rays],
+            positions_buf: vec![[0.0; 3]; agent_count],
+            collided_buf: vec![false; agent_count],
+            reached_buf: vec![None; agent_count],
+            contacts_buf: Vec::new(),
+            reward_targets: vec![None; reward_count],
+            obs_targets: vec![None; observation_count],
+            first_potential_term,
         })
     }
 
@@ -141,7 +165,7 @@ impl SceneEnv {
         let half = self.spec.room.half_extent;
         let yaw = crate::terms::yaw_from_rotation(state.rotation);
         let mut cursor = 0usize;
-        for term in &self.spec.observations {
+        for (term_index, term) in self.spec.observations.iter().enumerate() {
             match term {
                 crate::spec::ObservationTerm::LidarRings {
                     rays,
@@ -205,8 +229,8 @@ impl SceneEnv {
                     }];
                     cursor += 1;
                 }
-                crate::spec::ObservationTerm::RelativeVector { target_role } => {
-                    let target = self.first_of_role(*target_role).ok_or_else(|| {
+                crate::spec::ObservationTerm::RelativeVector { .. } => {
+                    let target = self.obs_targets[term_index].ok_or_else(|| {
                         EnvError::BadState("observation target role not built".to_string())
                     })?;
                     let tpos = self.entity_position(target).ok_or_else(|| {
@@ -282,11 +306,32 @@ impl SceneEnv {
                 }
             }
         }
+        env.refresh_targets();
         env.init_prev_distances_from_world();
         env.core.check_hash(snapshot.world_hash, "scene")?;
         env.write_observation()
             .map_err(|error| CoreError::Snapshot(error.to_string()))?;
         Ok(env)
+    }
+
+    /// Resolves per-term target entities (called at build/load end).
+    pub(crate) fn refresh_targets(&mut self) {
+        for (index, term) in self.spec.rewards.iter().enumerate() {
+            self.reward_targets[index] = match term {
+                crate::spec::RewardTerm::DistancePotential { target_role, .. } => {
+                    self.first_of_role(*target_role)
+                }
+                _ => None,
+            };
+        }
+        for (index, term) in self.spec.observations.iter().enumerate() {
+            self.obs_targets[index] = match term {
+                crate::spec::ObservationTerm::RelativeVector { target_role } => {
+                    self.first_of_role(*target_role)
+                }
+                _ => None,
+            };
+        }
     }
 
     /// Previous distances after a restore: the persisted `DistanceState`
@@ -331,16 +376,19 @@ impl SimEnv for SceneEnv {
     engine_envs::shared_simenv_getters!();
 
     fn reset(&mut self, seed: u64) -> Result<StepOutcome, EnvError> {
-        self.core.reset(seed, Self::fresh_world(&self.spec))?;
-        // SimCore resets at the fixed arena timestep/gravity; a scene's own
-        // dt/gravity replace them so the spec fully determines the tick.
+        // SimCore::reset but at the spec's own dt/gravity (the spec fully
+        // determines the tick; SimCore's fixed pair is the arena default).
+        self.core.world = Self::fresh_world(&self.spec);
         self.core.physics = PhysicsWorld::new(self.spec.dt, self.spec.gravity)
             .map_err(engine_envs::core::physics_error)?;
         self.core.clock = engine_core::SimClock::new(self.spec.dt)?;
+        self.core.rng.reseed_u64(seed);
+        self.core.done = false;
         self.events.clear();
         self.agents.clear();
         self.role_entities.clear();
         build::build_scene(self)?;
+        self.refresh_targets();
         self.init_prev_distances_from_world();
         self.write_observation()?;
         let world_hash = self.compute_hash();
@@ -362,7 +410,6 @@ impl SimEnv for SceneEnv {
         self.action_spec
             .sanitize_into(action, &mut self.action_buf)?;
         self.events.clear();
-        let agent_count = self.agents.len();
         for (index, agent) in self.agents.iter().enumerate() {
             let state = self
                 .core
@@ -390,10 +437,12 @@ impl SimEnv for SceneEnv {
             .map_err(engine_envs::core::physics_error)?;
 
         // Contacts (arena-parity translation; collided flags per agent).
-        let mut collided = vec![false; agent_count];
-        let contacts: Vec<engine_physics::ContactEvent> =
-            self.core.physics.contact_events().to_vec();
-        for event in &contacts {
+        self.collided_buf.fill(false);
+        self.contacts_buf.clear();
+        self.contacts_buf
+            .extend_from_slice(self.core.physics.contact_events());
+        for index in 0..self.contacts_buf.len() {
+            let event = &self.contacts_buf[index];
             if event.sensor {
                 self.events.push(match event.kind {
                     engine_physics::ContactKind::Started => SimEvent::SensorEnter {
@@ -418,7 +467,7 @@ impl SimEnv for SceneEnv {
                 if let Some(other) = other {
                     match event.kind {
                         engine_physics::ContactKind::Started => {
-                            collided[index] = true;
+                            self.collided_buf[index] = true;
                             self.events.push(SimEvent::Collision {
                                 entity: *agent,
                                 other,
@@ -437,9 +486,9 @@ impl SimEnv for SceneEnv {
 
         // Positions and distances after the tick (arena computes these
         // after contact translation, before reward).
-        let mut positions: Vec<[f32; 3]> = Vec::with_capacity(agent_count);
+        self.positions_buf.clear();
         for agent in &self.agents {
-            positions.push(
+            self.positions_buf.push(
                 self.core
                     .physics
                     .translation(*agent)
@@ -447,7 +496,7 @@ impl SimEnv for SceneEnv {
             );
         }
         // Within-distance firings per agent (for ReachBonus + termination).
-        let mut reached: Vec<Option<EntityId>> = vec![None; agent_count];
+        self.reached_buf.fill(None);
         for term in &self.spec.terminations {
             if let crate::spec::TerminationTerm::WithinDistance {
                 target_role,
@@ -463,9 +512,9 @@ impl SimEnv for SceneEnv {
                 ) else {
                     continue;
                 };
-                for (index, pos) in positions.iter().enumerate() {
+                for (index, pos) in self.positions_buf.iter().enumerate() {
                     if horizontal_distance(*pos, tpos) <= threshold {
-                        reached[index] = Some(target);
+                        self.reached_buf[index] = Some(target);
                     }
                 }
             }
@@ -473,7 +522,7 @@ impl SimEnv for SceneEnv {
 
         // Reward fold in term order, per agent in order.
         let mut reward = 0.0f32;
-        for (index, pos) in positions.iter().enumerate() {
+        for (index, pos) in self.positions_buf.iter().enumerate() {
             for (term_index, term) in self.spec.rewards.iter().enumerate() {
                 match term {
                     crate::spec::RewardTerm::DistancePotential { target_role, scale } => {
@@ -491,12 +540,12 @@ impl SimEnv for SceneEnv {
                         reward += amount;
                     }
                     crate::spec::RewardTerm::ContactPenalty { amount } => {
-                        if collided[index] {
+                        if self.collided_buf[index] {
                             reward += amount;
                         }
                     }
                     crate::spec::RewardTerm::ReachBonus { amount } => {
-                        if reached[index].is_some() {
+                        if self.reached_buf[index].is_some() {
                             reward += amount;
                         }
                     }
@@ -507,10 +556,10 @@ impl SimEnv for SceneEnv {
         // DistanceState component for the first potential term), then the
         // GoalReached events (arena order: after contacts, before the
         // episode-ended event).
-        for (index, pos) in positions.iter().enumerate() {
+        for (index, pos) in self.positions_buf.iter().enumerate() {
             for (term_index, term) in self.spec.rewards.iter().enumerate() {
-                if let crate::spec::RewardTerm::DistancePotential { target_role, .. } = term {
-                    if let Some(target) = self.first_of_role(*target_role) {
+                if let crate::spec::RewardTerm::DistancePotential { .. } = term {
+                    if let Some(target) = self.reward_targets[term_index] {
                         if let Some(tpos) = self.entity_position(target) {
                             let distance = horizontal_distance(*pos, tpos);
                             self.prev_distances[index][term_index] = distance;
@@ -532,7 +581,7 @@ impl SimEnv for SceneEnv {
                     }
                 }
             }
-            if let Some(target) = reached[index] {
+            if let Some(target) = self.reached_buf[index] {
                 self.events.push(SimEvent::GoalReached {
                     entity: self.agents[index],
                     target,
@@ -552,7 +601,7 @@ impl SimEnv for SceneEnv {
         for term in &self.spec.terminations {
             match term {
                 crate::spec::TerminationTerm::WithinDistance { .. } => {
-                    if reached.iter().any(|target| target.is_some()) {
+                    if self.reached_buf.iter().any(|target| target.is_some()) {
                         terminated = true;
                     }
                 }
@@ -562,7 +611,7 @@ impl SimEnv for SceneEnv {
                     }
                 }
                 crate::spec::TerminationTerm::BelowHeight { height } => {
-                    if positions.iter().any(|pos| pos[1] < *height) {
+                    if self.positions_buf.iter().any(|pos| pos[1] < *height) {
                         truncated = true;
                     }
                 }
@@ -625,6 +674,13 @@ impl Snapshotable for SceneEnv {
             prev_distances,
             lidar_dirs,
             lidar_dist,
+            positions_buf,
+            collided_buf,
+            reached_buf,
+            contacts_buf,
+            reward_targets,
+            obs_targets,
+            first_potential_term,
         } = fresh;
         self.core.adopt(core);
         self.spec = spec;
@@ -638,6 +694,13 @@ impl Snapshotable for SceneEnv {
         self.prev_distances = prev_distances;
         self.lidar_dirs = lidar_dirs;
         self.lidar_dist = lidar_dist;
+        self.positions_buf = positions_buf;
+        self.collided_buf = collided_buf;
+        self.reached_buf = reached_buf;
+        self.contacts_buf = contacts_buf;
+        self.reward_targets = reward_targets;
+        self.obs_targets = obs_targets;
+        self.first_potential_term = first_potential_term;
         Ok(())
     }
 
@@ -659,6 +722,13 @@ impl Snapshotable for SceneEnv {
             prev_distances: self.prev_distances.clone(),
             lidar_dirs: self.lidar_dirs.clone(),
             lidar_dist: self.lidar_dist.clone(),
+            positions_buf: self.positions_buf.clone(),
+            collided_buf: self.collided_buf.clone(),
+            reached_buf: self.reached_buf.clone(),
+            contacts_buf: self.contacts_buf.clone(),
+            reward_targets: self.reward_targets.clone(),
+            obs_targets: self.obs_targets.clone(),
+            first_potential_term: self.first_potential_term,
         })
     }
 
@@ -676,6 +746,13 @@ impl Snapshotable for SceneEnv {
         self.prev_distances.clone_from(&source.prev_distances);
         self.lidar_dirs.clone_from(&source.lidar_dirs);
         self.lidar_dist.clone_from(&source.lidar_dist);
+        self.positions_buf.clone_from(&source.positions_buf);
+        self.collided_buf.clone_from(&source.collided_buf);
+        self.reached_buf.clone_from(&source.reached_buf);
+        self.contacts_buf.clone_from(&source.contacts_buf);
+        self.reward_targets.clone_from(&source.reward_targets);
+        self.obs_targets.clone_from(&source.obs_targets);
+        self.first_potential_term = source.first_potential_term;
         Ok(())
     }
 }

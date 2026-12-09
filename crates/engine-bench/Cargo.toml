@@ -14,6 +14,7 @@ engine-core.workspace = true
 engine-envs.workspace = true
 engine-physics.workspace = true
 engine-protocol.workspace = true
+engine-scene.workspace = true
 engine-snapshot.workspace = true
 engine-vec.workspace = true
 engine-vision.workspace = true
