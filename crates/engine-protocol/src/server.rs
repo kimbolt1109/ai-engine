@@ -1640,6 +1640,12 @@ impl EngineServer {
                 RpcError::invalid_params("`trace` must be a string")
                     .with_data(json!({"expected": "string", "got": map.get("trace").cloned().unwrap_or(Value::Null)}))
             })?;
+        // Replay work comes from the trace itself, so bound it up front with
+        // the same limit error every other tick-consuming call uses.
+        let planned = crate::trace::planned_work(text);
+        if planned > crate::trace::MAX_VERIFY_TICKS {
+            return Err(RpcError::limit(crate::trace::MAX_VERIFY_TICKS, planned));
+        }
         Ok(crate::trace::verify_trace(text, &self.registry))
     }
 
@@ -7421,6 +7427,57 @@ mod p3m3_tests {
     }
 
     #[test]
+    fn trace_verify_refuses_work_beyond_its_budget() {
+        let mut server = EngineServer::new();
+        let header = json!({
+            "kind": "header", "env_type": "physics_arena_3d",
+            "config": {"max_episode_ticks": 100_000_000u64}, "seed": 1, "tick": 0,
+        });
+        let step = |ticks: u64| json!({"kind": "step", "segments": [{"action": [0.0, 0.0, 0.0], "ticks": ticks}]});
+        let text = |lines: &[Value]| {
+            lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut many_resets = vec![header.clone()];
+        many_resets.extend((0..20_000).map(|_| json!({"kind": "reset", "seed": 1})));
+        let over_budget = [
+            // one segment past the budget, the largest possible one, the same
+            // budget split over several lines, and a flood of cheap resets
+            vec![header.clone(), step(1_000_001)],
+            vec![header.clone(), step(u64::MAX)],
+            vec![header.clone(), step(600_000), step(600_000)],
+            many_resets,
+        ];
+        for (index, lines) in over_budget.iter().enumerate() {
+            let started = std::time::Instant::now();
+            let response = rpc(&mut server, "trace/verify", json!({"trace": text(lines)}));
+            assert_eq!(
+                response["error"]["code"], -32004,
+                "case {index}: {response}"
+            );
+            assert_eq!(
+                response["error"]["data"]["limit"], 1_000_000,
+                "case {index}"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "case {index} must be refused before any replay starts"
+            );
+        }
+        // Honest work well inside the budget still verifies.
+        let verified = ok(
+            &mut server,
+            "trace/verify",
+            json!({"trace": text(&[header.clone(), step(500)])}),
+        );
+        assert_eq!(verified["ok"], true, "{verified}");
+        assert_eq!(verified["ticks"], 500);
+    }
+
+    #[test]
     fn hostile_edits_are_typed_errors_and_leave_replay_intact() {
         let mut server = EngineServer::new();
         let env_id = create_arena(&mut server, 3);
@@ -7856,5 +7913,52 @@ mod p4m2_tests {
         assert_eq!(forked["tick"], at_snapshot["tick"]);
         assert_eq!(forked["world_hash"], at_snapshot["world_hash"]);
         assert_eq!(forked["env_type"], "scene:physics_arena_3d");
+    }
+
+    #[test]
+    fn scene_snapshots_restore_and_fork_at_a_non_default_dt() {
+        // SceneSpec allows any dt in (0, 1]; the snapshot decoder must honour
+        // the scene's own timestep instead of insisting on 1/60.
+        for dt in [0.01, 1.0 / 120.0] {
+            let mut scene: Value = serde_json::from_str(ARENA_SCENE).unwrap();
+            scene["dt"] = json!(dt);
+            let mut server = EngineServer::new();
+            let env_id = ok(
+                &mut server,
+                "env/create",
+                json!({"scene": scene, "seed": 3}),
+            )["env_id"]
+                .as_u64()
+                .unwrap();
+            ok(
+                &mut server,
+                "env/step",
+                json!({"env_id": env_id, "action": [0.25, 0.0, 0.0], "ticks": 10}),
+            );
+            let at_snapshot = ok(&mut server, "world/hash", json!({"env_id": env_id}));
+            let snapshot_id = ok(&mut server, "snapshot/create", json!({"env_id": env_id}))
+                ["snapshot_id"]
+                .as_u64()
+                .unwrap();
+            ok(
+                &mut server,
+                "env/step",
+                json!({"env_id": env_id, "action": [0.25, 0.0, 0.0], "ticks": 5}),
+            );
+            let restored = ok(
+                &mut server,
+                "snapshot/restore",
+                json!({"snapshot_id": snapshot_id, "env_id": env_id}),
+            );
+            assert_eq!(restored["tick"], at_snapshot["tick"], "dt {dt}");
+            let after = ok(&mut server, "world/hash", json!({"env_id": env_id}));
+            assert_eq!(after["world_hash"], at_snapshot["world_hash"], "dt {dt}");
+            let forked = ok(
+                &mut server,
+                "snapshot/fork",
+                json!({"snapshot_id": snapshot_id}),
+            );
+            assert_eq!(forked["world_hash"], at_snapshot["world_hash"], "dt {dt}");
+        }
     }
 }

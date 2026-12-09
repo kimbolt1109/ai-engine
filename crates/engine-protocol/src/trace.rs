@@ -33,6 +33,42 @@ use crate::server::{action_number, json_u64};
 /// Entries retained per env in the pollable event ring.
 pub(crate) const EVENT_RING_CAPACITY: usize = 65_536;
 
+/// Most replay work one `trace/verify` call accepts, in ticks. A live step
+/// call is capped by `max_ticks_per_request`; a recorded trace may span many
+/// calls, so the budget is ten times that, enough for a million-tick session
+/// and small enough that a crafted trace cannot pin the server.
+pub(crate) const MAX_VERIFY_TICKS: u64 = 1_000_000;
+
+/// Work charged for a reset or an edit line, in ticks (building a world costs
+/// far more than one tick; this keeps a flood of cheap-looking lines bounded).
+const NON_STEP_COST_TICKS: u64 = 100;
+
+/// The replay work a trace asks for, computed from its text alone, before any
+/// env is built: every step segment's ticks, plus a fixed charge per reset or
+/// edit line. Unparseable lines cost nothing here; `verify_trace` reports
+/// them. Saturates instead of overflowing.
+pub(crate) fn planned_work(text: &str) -> u64 {
+    let mut total = 0u64;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match value.get("kind").and_then(Value::as_str) {
+            Some("step") => {
+                if let Some(segments) = value.get("segments").and_then(Value::as_array) {
+                    for segment in segments {
+                        let ticks = segment.get("ticks").and_then(json_u64).unwrap_or(0);
+                        total = total.saturating_add(ticks);
+                    }
+                }
+            }
+            Some("reset" | "edit") => total = total.saturating_add(NON_STEP_COST_TICKS),
+            _ => {}
+        }
+    }
+    total
+}
+
 /// Append-only log of one env's events with monotonic sequence numbers.
 #[derive(Debug)]
 pub(crate) struct EventRing {

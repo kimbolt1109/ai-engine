@@ -204,10 +204,13 @@ impl SimCore {
 
     /// Decodes the shared payload shape: version, string tag, the caller's
     /// config, clock, RNG state, world and physics bytes, and the done flag.
+    /// `expected_dt` names the fixed timestep the decoded config implies (the
+    /// reference envs always run at [`FIXED_DT`]; a scene runs at its own).
     pub fn decode_snapshot<C>(
         payload: &[u8],
         expected_tag: &str,
         decode_config: impl FnOnce(&mut CanonicalReader) -> Result<C, CoreError>,
+        expected_dt: impl FnOnce(&C) -> f32,
     ) -> Result<DecodedSnapshot<C>, CoreError> {
         let mut reader = CanonicalReader::new(payload);
         let version = reader.read_u8()?;
@@ -223,13 +226,14 @@ impl SimCore {
             )));
         }
         let config = decode_config(&mut reader)?;
+        let dt = expected_dt(&config);
         let clock = SimClock::decode(&mut reader)?;
         let rng_state = RngState::decode(&mut reader)?;
         let world_bytes = reader.read_bytes()?.to_vec();
         let physics_bytes = reader.read_bytes()?.to_vec();
         let done = reader.read_bool()?;
         reader.ensure_end()?;
-        if (clock.dt_seconds() - FIXED_DT).abs() > 1e-6 {
+        if (clock.dt_seconds() - dt).abs() > 1e-6 {
             return Err(CoreError::Snapshot(
                 "snapshot clock is not the fixed timestep".to_string(),
             ));

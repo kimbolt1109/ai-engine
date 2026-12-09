@@ -771,6 +771,7 @@ impl MultiAgentForage {
             &snapshot.payload,
             "multi_agent_forage",
             ForageConfig::decode,
+            |_| crate::core::FIXED_DT,
         )?;
         let config = decoded.config;
         let mut env = Self::new(config).map_err(|error| CoreError::Snapshot(error.to_string()))?;

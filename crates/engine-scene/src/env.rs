@@ -279,11 +279,17 @@ impl SceneEnv {
                 "snapshot tag {tag} is not a scene env"
             )));
         }
-        let decoded = SimCore::decode_snapshot(&snapshot.payload, tag, |reader| {
-            let bytes = reader.read_bytes()?;
-            serde_json::from_slice::<SceneSpec>(bytes)
-                .map_err(|error| CoreError::Snapshot(error.to_string()))
-        })?;
+        let decoded = SimCore::decode_snapshot(
+            &snapshot.payload,
+            tag,
+            |reader| {
+                let bytes = reader.read_bytes()?;
+                serde_json::from_slice::<SceneSpec>(bytes)
+                    .map_err(|error| CoreError::Snapshot(error.to_string()))
+            },
+            // A scene runs at its own timestep, fixed by its spec.
+            |spec| spec.dt,
+        )?;
         let mut env = Self::new(decoded.config.clone())
             .map_err(|error| CoreError::Snapshot(error.to_string()))?;
         env.core.install_decoded(decoded)?;

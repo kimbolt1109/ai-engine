@@ -653,8 +653,12 @@ impl PhysicsArena {
     /// Builds an environment from an envelope whose checksum was already
     /// verified, so callers that peeked at the tag do not verify it twice.
     pub(crate) fn load_opened(snapshot: &WorldSnapshot) -> Result<Self, CoreError> {
-        let decoded =
-            SimCore::decode_snapshot(&snapshot.payload, "physics_arena_3d", ArenaConfig::decode)?;
+        let decoded = SimCore::decode_snapshot(
+            &snapshot.payload,
+            "physics_arena_3d",
+            ArenaConfig::decode,
+            |_| crate::core::FIXED_DT,
+        )?;
         let config = decoded.config;
         let mut env = Self::new(config).map_err(|error| CoreError::Snapshot(error.to_string()))?;
         env.core.install_decoded(decoded)?;
