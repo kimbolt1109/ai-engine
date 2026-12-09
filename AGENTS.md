@@ -22,8 +22,7 @@ and every session can be recorded as a trace that replays bit-exactly.
 
 ## 2. Install
 
-You need a Rust toolchain (<https://rustup.rs>). The code is tested on Rust 1.95 and on current stable (CI floats on
-`stable`; `as_chunks` needs 1.88 or newer).
+You need a Rust toolchain (<https://rustup.rs>). CI pins Rust 1.95.0, and the whole suite also passes on 1.100.0; `as_chunks` needs 1.88 or newer.
 
 **Option A, one command, no clone** (installs the `engine-server` binary into `~/.cargo/bin`; takes a few minutes):
 
