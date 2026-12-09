@@ -1421,7 +1421,7 @@ impl PhysicsWorld {
                 origin: origin_vector,
                 dir,
             };
-            out[index] = if self.queries_ready {
+            let distance = if self.queries_ready {
                 pipeline
                     .cast_ray(&ray, max_distance, true)
                     .map_or(max_distance, |(_, distance)| distance)
@@ -1429,6 +1429,11 @@ impl PhysicsWorld {
                 self.direct_raycast_distance(&ray, max_distance, exclude)
                     .unwrap_or(max_distance)
             };
+            // A zero distance is always `+0.0`. The sign of a zero out of
+            // rapier/parry depends on the compiler (+0.0 under rustc 1.95,
+            // -0.0 under 1.100), and observations are compared bitwise, so the
+            // guarantee is made here instead of inherited.
+            out[index] = if distance == 0.0 { 0.0 } else { distance };
         }
         Ok(())
     }
