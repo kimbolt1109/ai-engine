@@ -14,8 +14,10 @@ jobs:
         include:
           - os: ubuntu-latest
             python: python3
+            exe: ''
           - os: windows-latest
             python: python
+            exe: .exe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -32,9 +34,39 @@ jobs:
         run: cargo test --workspace
       - name: Tests (vision-cpu)
         run: cargo test --workspace --features vision-cpu
+      - name: Allocation budget (release)
+        run: cargo test --release -p engine-ffi --test alloc_budget
+      - name: Golden fixtures (cross-OS)
+        run: cargo test -p engine-envs --test golden
+      - name: Golden fixtures unchanged
+        run: git diff --exit-code -- crates/engine-envs/tests/golden
       - name: Headless dependency audit
         run: ${{ matrix.python }} scripts/check_headless_deps.py
       - name: FFI build
         run: cargo build -p engine-ffi
       - name: FFI smoke test
         run: ${{ matrix.python }} scripts/test_ffi.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Python package tests (numpy only)
+        run: |
+          python -m pip install numpy pytest
+          python -I -m pytest python/tests
+      - name: Python adapters (Gymnasium check_env, PettingZoo parallel_api_test)
+        run: |
+          python -m pip install gymnasium pettingzoo
+          python -I -m pytest python/tests/test_gym.py
+      - name: MCP conformance (release server)
+        run: |
+          cargo build --release -p engine-protocol
+          python -m pip install jsonschema
+          python -I scripts/check_mcp_conformance.py target/release/engine-server${{ matrix.exe }}
+      - name: Agent scorecard replay gate
+        run: python -I scripts/agent_eval.py target/release/engine-server${{ matrix.exe }} --seeds 20
+      - name: Installer (the path an AI agent takes from the repository link)
+        run: python scripts/install.py
+      - name: MCP conformance (vision-cpu server)
+        run: |
+          cargo build -p engine-protocol --features vision-cpu --bin engine-server
+          python -I scripts/check_mcp_conformance.py target/debug/engine-server${{ matrix.exe }}

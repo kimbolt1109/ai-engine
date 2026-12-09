@@ -6,14 +6,15 @@
 //! There is no hash map iteration anywhere in the simulation path.
 //!
 //! ```
-//! use engine_core::{Component, World, CanonicalWriter, CanonicalReader, CoreError};
+//! use engine_core::{Component, World, CanonicalReader, CoreError};
+//! use engine_core::binio::CanonicalSink;
 //!
 //! #[derive(Clone, Debug, PartialEq)]
 //! struct Health(f32);
 //!
 //! impl Component for Health {
 //!     const NAME: &'static str = "demo::Health";
-//!     fn encode(&self, w: &mut CanonicalWriter) { w.write_f32(self.0); }
+//!     fn encode<S: CanonicalSink + ?Sized>(&self, w: &mut S) { w.write_f32(self.0); }
 //!     fn decode(r: &mut CanonicalReader<'_>) -> Result<Self, CoreError> {
 //!         Ok(Health(r.read_f32()?))
 //!     }
@@ -29,7 +30,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::binio::{CanonicalReader, CanonicalWriter};
+use crate::binio::{CanonicalReader, CanonicalSink, CanonicalWriter};
 use crate::entity::{EntityAllocator, EntityId};
 use crate::error::CoreError;
 use crate::hash::WorldHash;
@@ -40,15 +41,16 @@ pub const WORLD_FORMAT_VERSION: u8 = 1;
 /// A component is plain data with a canonical codec.
 ///
 /// The codec is what makes bit-exact snapshots and hashes possible: floats go
-/// through the canonical writer, which normalises `-0.0` and rejects NaN.
+/// through the canonical sink, which normalises `-0.0` and rejects NaN.
 pub trait Component: Clone + Send + Sync + 'static {
     const NAME: &'static str;
-    fn encode(&self, writer: &mut CanonicalWriter);
+    fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S);
     fn decode(reader: &mut CanonicalReader<'_>) -> Result<Self, CoreError>
     where
         Self: Sized;
 }
 
+#[derive(Clone)]
 struct Column<T: Component> {
     entries: BTreeMap<EntityId, T>,
 }
@@ -64,7 +66,7 @@ impl<T: Component> Default for Column<T> {
 trait ColumnAccess: Send + Sync {
     fn name(&self) -> &'static str;
     fn len(&self) -> usize;
-    fn encode_entries(&self, writer: &mut CanonicalWriter);
+    fn encode_entries(&self, writer: &mut dyn CanonicalSink);
     fn decode_entries(
         &mut self,
         reader: &mut CanonicalReader<'_>,
@@ -73,6 +75,8 @@ trait ColumnAccess: Send + Sync {
     fn remove(&mut self, entity: EntityId) -> bool;
     fn first_dead_entity(&self, alive: &BTreeSet<EntityId>) -> Option<EntityId>;
     fn empty_clone(&self) -> Box<dyn ColumnAccess>;
+    /// Deep copy of the column, entries included.
+    fn clone_box(&self) -> Box<dyn ColumnAccess>;
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
@@ -86,7 +90,7 @@ impl<T: Component> ColumnAccess for Column<T> {
         self.entries.len()
     }
 
-    fn encode_entries(&self, writer: &mut CanonicalWriter) {
+    fn encode_entries(&self, writer: &mut dyn CanonicalSink) {
         for (entity, component) in &self.entries {
             writer.write_u64(entity.raw());
             component.encode(writer);
@@ -127,6 +131,10 @@ impl<T: Component> ColumnAccess for Column<T> {
         Box::new(Self::default())
     }
 
+    fn clone_box(&self) -> Box<dyn ColumnAccess> {
+        Box::new(self.clone())
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -146,6 +154,23 @@ pub struct World {
 impl Default for World {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Deep copy: allocator, live set and every component column. The copy encodes
+/// to the same bytes and hashes to the same digest as the original, and the two
+/// never share state.
+impl Clone for World {
+    fn clone(&self) -> Self {
+        Self {
+            allocator: self.allocator,
+            alive: self.alive.clone(),
+            columns: self
+                .columns
+                .iter()
+                .map(|(name, column)| (*name, column.clone_box()))
+                .collect(),
+        }
     }
 }
 
@@ -293,7 +318,7 @@ impl World {
 
     /// Canonical encoding of the whole world: format version, allocator state,
     /// live ids, then every registered column in name order.
-    pub fn encode(&self, writer: &mut CanonicalWriter) {
+    pub fn encode<S: CanonicalSink>(&self, writer: &mut S) {
         writer.write_u8(WORLD_FORMAT_VERSION);
         writer.write_u64(self.allocator.next_raw());
         writer.write_u32(self.alive.len() as u32);
@@ -416,7 +441,7 @@ mod tests {
 
     impl Component for Position {
         const NAME: &'static str = "test::Position";
-        fn encode(&self, writer: &mut CanonicalWriter) {
+        fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
             writer.write_f32(self.x);
             writer.write_f32(self.y);
             writer.write_f32(self.z);
@@ -437,7 +462,7 @@ mod tests {
 
     impl Component for Label {
         const NAME: &'static str = "test::Label";
-        fn encode(&self, writer: &mut CanonicalWriter) {
+        fn encode<S: CanonicalSink + ?Sized>(&self, writer: &mut S) {
             writer.write_str(&self.name);
         }
         fn decode(reader: &mut CanonicalReader<'_>) -> Result<Self, CoreError> {
@@ -628,5 +653,38 @@ mod tests {
             position.y += 10.0;
         }
         assert_eq!(world.get::<Position>(a).unwrap().y, 12.0);
+    }
+
+    #[test]
+    fn clone_is_deep_and_encodes_identically() {
+        let (mut world, a, b) = demo_world();
+        let copy = world.clone();
+        assert_eq!(copy.encode_to_vec(), world.encode_to_vec());
+        assert_eq!(copy.hash(), world.hash());
+        assert!(copy.is_registered::<Position>() && copy.is_registered::<Label>());
+
+        // Mutating the original in every way must leave the copy untouched.
+        let before = copy.hash();
+        world.get_mut::<Position>(a).unwrap().x = 99.0;
+        assert!(world.despawn(b));
+        let c = world.spawn();
+        world
+            .insert(
+                c,
+                Label {
+                    name: "late".into(),
+                },
+            )
+            .unwrap();
+        assert_ne!(world.hash(), before);
+        assert_eq!(copy.hash(), before);
+        assert_eq!(copy.get::<Position>(a).unwrap().x, 1.0);
+        assert!(copy.is_alive(b));
+
+        // The copy allocates the same next entity id the original would have.
+        let mut copy = copy;
+        let (reference, _, _) = demo_world();
+        let mut reference = reference;
+        assert_eq!(copy.spawn(), reference.spawn());
     }
 }

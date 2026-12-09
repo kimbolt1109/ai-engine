@@ -5,10 +5,19 @@
 //! pool. Each environment's seed is derived from
 //! `(master_seed, env_index, episode_count)` with BLAKE3, so scheduling order
 //! can never change a trajectory.
+//!
+//! By default every step also computes each environment's canonical world hash
+//! ([`HashPolicy::EveryTick`]). Callers that only need hashes now and then can
+//! switch to [`HashPolicy::OnDemand`]: steps skip the hash, and
+//! [`VecWorld::compute_world_hashes`] derives it from the current state when
+//! asked, so a stale hash is never handed out.
 
 use std::sync::Arc;
 
-use engine_core::{ActionSpec, CanonicalWriter, EnvError, ObservationSpec, SimEnv, WorldHash};
+use engine_core::{
+    ActionSpec, AdvanceOutcome, CanonicalWriter, EnvError, HashPolicy, ObservationSpec, SimEnv,
+    WorldHash,
+};
 use rayon::prelude::*;
 use rayon::ThreadPool;
 
@@ -45,6 +54,14 @@ pub enum VecError {
         expected: usize,
         actual: usize,
     },
+    #[error(
+        "environment {index} reports {actual} per-agent rewards, but environment 0 reports {expected}"
+    )]
+    AgentRewardLen {
+        index: usize,
+        expected: usize,
+        actual: usize,
+    },
 }
 
 /// Derives the deterministic child seed for one environment episode.
@@ -66,9 +83,21 @@ pub struct VecWorld<E: SimEnv> {
     final_observations: Vec<f32>,
     actions: Vec<f32>,
     rewards: Vec<f32>,
+    /// `num_envs * agent_stride` per-agent rewards of the last step, taken before
+    /// any auto-reset. Empty-width (`agents_per_env == 0`) for single-agent
+    /// environments, whose buffer is then never read or exposed.
+    agent_rewards: Vec<f32>,
+    agents_per_env: usize,
     terminated: Vec<u8>,
     truncated: Vec<u8>,
     hashes: Vec<WorldHash>,
+    hash_policy: HashPolicy,
+    /// True only while every entry of `hashes` is the hash of its environment's
+    /// current state. Anything that can change an environment without also
+    /// refreshing its hash (an `OnDemand` step, a failed step or reset, and the
+    /// `env_mut`/`envs_mut` accessors) clears it until `compute_world_hashes`
+    /// runs; while false, `hashes` is never exposed.
+    hashes_fresh: bool,
     obs_dim: usize,
     action_dim: usize,
     master_seed: u64,
@@ -149,9 +178,13 @@ impl<E: SimEnv> VecWorld<E> {
             final_observations: vec![0.0; num_envs * obs_dim],
             actions: vec![0.0; num_envs * action_dim],
             rewards: vec![0.0; num_envs],
+            agent_rewards: Vec::new(),
+            agents_per_env: 0,
             terminated: vec![0; num_envs],
             truncated: vec![0; num_envs],
             hashes: vec![WorldHash::of_bytes(b"uninitialized"); num_envs],
+            hash_policy: HashPolicy::EveryTick,
+            hashes_fresh: true,
             obs_dim,
             action_dim,
             master_seed,
@@ -162,7 +195,29 @@ impl<E: SimEnv> VecWorld<E> {
             steps: 0,
         };
         world.reset_all()?;
+        world.size_agent_rewards()?;
         Ok(world)
+    }
+
+    /// Learns the per-agent reward width from the freshly reset environments
+    /// (a multi-agent environment only knows its agent count after `reset`) and
+    /// allocates the per-agent buffer once.
+    fn size_agent_rewards(&mut self) -> Result<(), VecError> {
+        let width = |env: &E| env.agent_rewards().map_or(0, <[f32]>::len);
+        let agents = self.envs.first().map_or(0, width);
+        for (index, env) in self.envs.iter().enumerate() {
+            let actual = width(env);
+            if actual != agents {
+                return Err(VecError::AgentRewardLen {
+                    index,
+                    expected: agents,
+                    actual,
+                });
+            }
+        }
+        self.agents_per_env = agents;
+        self.agent_rewards = vec![0.0; self.envs.len() * agents.max(1)];
+        Ok(())
     }
 
     pub fn num_envs(&self) -> usize {
@@ -217,6 +272,19 @@ impl<E: SimEnv> VecWorld<E> {
         &self.rewards
     }
 
+    /// Agents per environment that report an individual reward, or `0` for
+    /// environments with a single scalar reward.
+    pub fn agents_per_env(&self) -> usize {
+        self.agents_per_env
+    }
+
+    /// Per-agent rewards of the last step as `[env0_agent0, env0_agent1, ...,
+    /// env1_agent0, ...]`, read before any auto-reset, so they belong to the
+    /// transition that ended the episode. Empty when `agents_per_env` is `0`.
+    pub fn agent_rewards(&self) -> &[f32] {
+        &self.agent_rewards[..self.envs.len() * self.agents_per_env]
+    }
+
     pub fn terminated(&self) -> &[u8] {
         &self.terminated
     }
@@ -225,7 +293,57 @@ impl<E: SimEnv> VecWorld<E> {
         &self.truncated
     }
 
+    /// The canonical hash of every environment's current state, or an empty
+    /// slice when they are not known to be current.
+    ///
+    /// Under [`HashPolicy::EveryTick`] every successful step leaves it current.
+    /// Under [`HashPolicy::OnDemand`] it is current only until the next step.
+    /// It is also empty after a failed step or reset and after an environment
+    /// was borrowed mutably through [`Self::env_mut`] or [`Self::envs_mut`];
+    /// [`Self::compute_world_hashes`] fills it. It never returns a stale hash.
     pub fn world_hashes(&self) -> &[WorldHash] {
+        if self.hashes_fresh {
+            &self.hashes
+        } else {
+            &[]
+        }
+    }
+
+    pub fn hash_policy(&self) -> HashPolicy {
+        self.hash_policy
+    }
+
+    /// Chooses whether steps compute the world hash. Switching back to
+    /// `EveryTick` first brings any stale hashes up to date.
+    pub fn set_hash_policy(&mut self, policy: HashPolicy) {
+        self.hash_policy = policy;
+        if policy == HashPolicy::EveryTick {
+            self.compute_world_hashes();
+        }
+    }
+
+    /// Computes (when stale) and returns the hash of every environment's
+    /// current state, byte for byte what `EveryTick` stepping would have
+    /// returned. The result never depends on the thread count.
+    pub fn compute_world_hashes(&mut self) -> &[WorldHash] {
+        if !self.hashes_fresh {
+            let pool = self.pool.clone();
+            let Self { envs, hashes, .. } = self;
+            let refresh = |envs: &mut [E], hashes: &mut [WorldHash]| {
+                envs.par_iter_mut()
+                    .zip(hashes.par_iter_mut())
+                    .for_each(|(env, hash)| *hash = env.world_hash());
+            };
+            match pool {
+                Some(pool) => pool.install(|| refresh(envs, hashes)),
+                None => {
+                    for (env, hash) in envs.iter().zip(hashes.iter_mut()) {
+                        *hash = env.world_hash();
+                    }
+                }
+            }
+            self.hashes_fresh = true;
+        }
         &self.hashes
     }
 
@@ -237,20 +355,31 @@ impl<E: SimEnv> VecWorld<E> {
         self.envs.get(index)
     }
 
+    /// Mutable access to one environment. The caller may change its state, so
+    /// the stored hashes are marked stale until [`Self::compute_world_hashes`].
     pub fn env_mut(&mut self, index: usize) -> Option<&mut E> {
-        self.envs.get_mut(index)
+        let env = self.envs.get_mut(index)?;
+        self.hashes_fresh = false;
+        Some(env)
     }
 
     pub fn envs(&self) -> &[E] {
         &self.envs
     }
 
+    /// Mutable access to every environment. The caller may change any of their
+    /// states, so the stored hashes are marked stale until
+    /// [`Self::compute_world_hashes`].
     pub fn envs_mut(&mut self) -> &mut [E] {
+        self.hashes_fresh = false;
         &mut self.envs
     }
 
     /// Resets every environment with a freshly derived seed.
     pub fn reset_all(&mut self) -> Result<(), VecError> {
+        // A reset that fails part-way leaves earlier environments reset and
+        // later ones untouched, and a failing one reset but not yet hashed.
+        self.hashes_fresh = false;
         let obs_dim = self.obs_dim;
         let master_seed = self.master_seed;
         for index in 0..self.envs.len() {
@@ -267,23 +396,43 @@ impl<E: SimEnv> VecWorld<E> {
             }
             let start = index * obs_dim;
             self.observations[start..start + obs_dim].copy_from_slice(observation);
-            self.rewards[index] = 0.0;
-            self.terminated[index] = 0;
-            self.truncated[index] = 0;
+            self.clear_step_row(index);
             self.hashes[index] = self.envs[index].world_hash();
         }
+        self.hashes_fresh = true;
         self.steps = 0;
         Ok(())
     }
 
     /// Resets one environment with a freshly derived seed.
     pub fn reset_env(&mut self, index: usize) -> Result<(), VecError> {
+        if index >= self.envs.len() {
+            return Err(VecError::Config(format!(
+                "env index {index} is out of range"
+            )));
+        }
+        let seed = child_seed(self.master_seed, index, self.episode_counts[index]);
+        self.episode_counts[index] = self.episode_counts[index].saturating_add(1);
+        self.reset_env_to(index, seed)
+    }
+
+    /// Resets one environment with an explicit seed. The derived seed sequence
+    /// used by `reset_all`, `reset_env` and auto-resets is left untouched, so
+    /// this call changes nothing about any later derived reset.
+    pub fn reset_env_with_seed(&mut self, index: usize, seed: u64) -> Result<(), VecError> {
+        self.reset_env_to(index, seed)
+    }
+
+    fn reset_env_to(&mut self, index: usize, seed: u64) -> Result<(), VecError> {
         let env = self
             .envs
             .get_mut(index)
             .ok_or_else(|| VecError::Config(format!("env index {index} is out of range")))?;
-        let seed = child_seed(self.master_seed, index, self.episode_counts[index]);
-        self.episode_counts[index] = self.episode_counts[index].saturating_add(1);
+        // Only this environment's hash is refreshed on success, so the flag
+        // returns to its previous value then; a failure after `reset` ran
+        // leaves it cleared.
+        let hashes_were_fresh = self.hashes_fresh;
+        self.hashes_fresh = false;
         let _ = env.reset(seed)?;
         if env.observation().len() != self.obs_dim {
             return Err(VecError::ObservationLen {
@@ -294,11 +443,94 @@ impl<E: SimEnv> VecWorld<E> {
         }
         let start = index * self.obs_dim;
         self.observations[start..start + self.obs_dim].copy_from_slice(env.observation());
+        self.hashes[index] = env.world_hash();
+        self.clear_step_row(index);
+        self.hashes_fresh = hashes_were_fresh;
+        Ok(())
+    }
+
+    /// Replaces the master seed and restarts every environment's episode count
+    /// at 0, so every later derived reset (`reset_all`, `reset_env` and the
+    /// auto-resets) is a function of the new seed alone, whatever ran before.
+    /// Environment states, observations, step outputs and hashes are untouched;
+    /// only the seeds of future derived resets change.
+    pub fn reseed(&mut self, master_seed: u64) {
+        self.master_seed = master_seed;
+        self.episode_counts.fill(0);
+    }
+
+    /// Replaces one environment's state with a sealed snapshot of the same kind
+    /// whose observation size, action size and per-agent reward width match this
+    /// world's. The snapshot is decoded and checked first and only then adopted,
+    /// so a corrupt or mismatching snapshot leaves the environment unchanged. A
+    /// snapshot carries its own configuration (episode length and so on), which
+    /// the environment adopts. Its observation row is refreshed and its step
+    /// outputs are cleared; the derived seed sequence is untouched.
+    ///
+    /// A snapshot of a finished episode is rejected too: an environment refuses
+    /// to step once its episode has ended, and this world only auto-resets after
+    /// a step, so adopting it would make every later `step` fail until the caller
+    /// reset that index (each failed call still advancing the other
+    /// environments). Use `reset_env` to start a new episode instead.
+    pub fn restore_env(&mut self, index: usize, bytes: &[u8]) -> Result<(), VecError> {
+        let obs_dim = self.obs_dim;
+        let action_dim = self.action_dim;
+        let agents = self.agents_per_env;
+        let env = self
+            .envs
+            .get_mut(index)
+            .ok_or_else(|| VecError::Config(format!("env index {index} is out of range")))?;
+        let decoded =
+            E::from_snapshot(bytes).map_err(|error| VecError::Env(EnvError::Core(error)))?;
+        if decoded.observation_spec().dim != obs_dim || decoded.action_spec().dim != action_dim {
+            return Err(VecError::Config(format!(
+                "snapshot has observation/action sizes {}/{}, this world uses {obs_dim}/{action_dim}",
+                decoded.observation_spec().dim,
+                decoded.action_spec().dim
+            )));
+        }
+        let decoded_agents = decoded.agent_rewards().map_or(0, <[f32]>::len);
+        if decoded_agents != agents {
+            return Err(VecError::AgentRewardLen {
+                index,
+                expected: agents,
+                actual: decoded_agents,
+            });
+        }
+        if decoded.is_done() {
+            return Err(VecError::Config(
+                "snapshot's episode has ended; use reset_env to start a new episode".to_string(),
+            ));
+        }
+        let hashes_were_fresh = self.hashes_fresh;
+        self.hashes_fresh = false;
+        env.restore_from(&decoded)
+            .map_err(|error| VecError::Env(EnvError::Core(error)))?;
+        if env.observation().len() != obs_dim {
+            return Err(VecError::ObservationLen {
+                index,
+                expected: obs_dim,
+                actual: env.observation().len(),
+            });
+        }
+        let start = index * obs_dim;
+        self.observations[start..start + obs_dim].copy_from_slice(env.observation());
+        self.hashes[index] = env.world_hash();
+        self.clear_step_row(index);
+        self.hashes_fresh = hashes_were_fresh;
+        Ok(())
+    }
+
+    /// Zeroes the reward, flags and per-agent rewards of one environment, as a
+    /// reset or restore leaves them.
+    fn clear_step_row(&mut self, index: usize) {
         self.rewards[index] = 0.0;
         self.terminated[index] = 0;
         self.truncated[index] = 0;
-        self.hashes[index] = env.world_hash();
-        Ok(())
+        let agents = self.agents_per_env;
+        if agents > 0 {
+            self.agent_rewards[index * agents..(index + 1) * agents].fill(0.0);
+        }
     }
 
     /// Steps every environment once. Actions are laid out as
@@ -319,12 +551,16 @@ impl<E: SimEnv> VecWorld<E> {
             return Err(VecError::NonFiniteAction { index });
         }
         self.actions.copy_from_slice(actions);
+        // Even a failed step may have advanced some environments past their
+        // stored hash, under either policy.
+        self.hashes_fresh = false;
         let pool = self.pool.clone();
         if let Some(pool) = pool {
             pool.install(|| self.step_parallel())?;
         } else {
             self.step_sequential()?;
         }
+        self.hashes_fresh = self.hash_policy == HashPolicy::EveryTick;
         self.steps = self.envs.len() as u64;
         self.total_steps = self.total_steps.saturating_add(self.steps);
         Ok(())
@@ -334,12 +570,16 @@ impl<E: SimEnv> VecWorld<E> {
         let obs_dim = self.obs_dim;
         let action_dim = self.action_dim;
         let master_seed = self.master_seed;
+        let policy = self.hash_policy;
+        let agents = self.agents_per_env;
+        let stride = agents.max(1);
         let Self {
             envs,
             observations,
             final_observations,
             actions,
             rewards,
+            agent_rewards,
             terminated,
             truncated,
             hashes,
@@ -355,12 +595,15 @@ impl<E: SimEnv> VecWorld<E> {
                 &mut observations[obs_start..obs_start + obs_dim],
                 &mut final_observations[obs_start..obs_start + obs_dim],
                 &mut rewards[index],
+                &mut agent_rewards[index * stride..(index + 1) * stride],
+                agents,
                 &mut terminated[index],
                 &mut truncated[index],
                 &mut hashes[index],
                 &mut episode_counts[index],
                 master_seed,
                 index,
+                policy,
             )?;
         }
         Ok(())
@@ -370,12 +613,16 @@ impl<E: SimEnv> VecWorld<E> {
         let obs_dim = self.obs_dim;
         let action_dim = self.action_dim;
         let master_seed = self.master_seed;
+        let policy = self.hash_policy;
+        let agents = self.agents_per_env;
+        let stride = agents.max(1);
         let Self {
             envs,
             observations,
             final_observations,
             actions,
             rewards,
+            agent_rewards,
             terminated,
             truncated,
             hashes,
@@ -386,6 +633,7 @@ impl<E: SimEnv> VecWorld<E> {
             .zip(observations.par_chunks_mut(obs_dim))
             .zip(final_observations.par_chunks_mut(obs_dim))
             .zip(rewards.par_iter_mut())
+            .zip(agent_rewards.par_chunks_mut(stride))
             .zip(terminated.par_iter_mut())
             .zip(truncated.par_iter_mut())
             .zip(hashes.par_iter_mut())
@@ -396,7 +644,13 @@ impl<E: SimEnv> VecWorld<E> {
                 |(
                     index,
                     (
-                        (((((((env, obs), final_obs), reward), term), trunc), hash), episodes),
+                        (
+                            (
+                                ((((((env, obs), final_obs), reward), agent_reward), term), trunc),
+                                hash,
+                            ),
+                            episodes,
+                        ),
                         action,
                     ),
                 )| {
@@ -406,12 +660,15 @@ impl<E: SimEnv> VecWorld<E> {
                         obs,
                         final_obs,
                         reward,
+                        agent_reward,
+                        agents,
                         term,
                         trunc,
                         hash,
                         episodes,
                         master_seed,
                         index,
+                        policy,
                     )
                 },
             )
@@ -425,26 +682,52 @@ fn step_one<E: SimEnv>(
     observation: &mut [f32],
     final_observation: &mut [f32],
     reward: &mut f32,
+    agent_rewards: &mut [f32],
+    agents: usize,
     terminated: &mut u8,
     truncated: &mut u8,
     hash: &mut WorldHash,
     episode_count: &mut u64,
     master_seed: u64,
     index: usize,
+    policy: HashPolicy,
 ) -> Result<(), VecError> {
-    let outcome = env.step(action)?;
+    let (outcome, stepped_hash) = match policy {
+        HashPolicy::EveryTick => {
+            let outcome = env.step(action)?;
+            let stepped_hash = outcome.world_hash;
+            (AdvanceOutcome::from(outcome), Some(stepped_hash))
+        }
+        HashPolicy::OnDemand => (env.advance(action)?, None),
+    };
     copy_observation(env.observation(), observation, index)?;
     *reward = outcome.reward;
+    if agents > 0 {
+        // Read before the auto-reset below clears the environment's own copy.
+        let per_agent = env.agent_rewards().unwrap_or(&[]);
+        if per_agent.len() != agents {
+            return Err(VecError::AgentRewardLen {
+                index,
+                expected: agents,
+                actual: per_agent.len(),
+            });
+        }
+        agent_rewards[..agents].copy_from_slice(per_agent);
+    }
     *terminated = u8::from(outcome.terminated);
     *truncated = u8::from(outcome.truncated);
-    *hash = outcome.world_hash;
+    if let Some(stepped_hash) = stepped_hash {
+        *hash = stepped_hash;
+    }
     if outcome.terminated || outcome.truncated {
         copy_observation(env.observation(), final_observation, index)?;
         let seed = child_seed(master_seed, index, *episode_count);
         *episode_count = episode_count.saturating_add(1);
-        let _ = env.reset(seed)?;
+        let reset_outcome = env.reset(seed)?;
         copy_observation(env.observation(), observation, index)?;
-        *hash = env.world_hash();
+        if policy == HashPolicy::EveryTick {
+            *hash = reset_outcome.world_hash;
+        }
     }
     Ok(())
 }
@@ -507,7 +790,7 @@ mod tests {
     }
 
     impl Snapshotable for CountingEnv {
-        fn snapshot(&mut self) -> Result<Vec<u8>, CoreError> {
+        fn snapshot(&self) -> Result<Vec<u8>, CoreError> {
             Ok(self.tick.to_le_bytes().to_vec())
         }
         fn restore(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
@@ -639,6 +922,245 @@ mod tests {
                 expected: 1,
                 actual: 0
             })
+        ));
+    }
+
+    #[test]
+    fn provided_in_memory_methods_default_to_the_envelope_path() {
+        let mut env = CountingEnv::new();
+        env.reset(3).unwrap();
+        env.step(&[0.0]).unwrap();
+        env.step(&[0.0]).unwrap();
+        let fork = env.fork_in_memory().unwrap();
+        assert_eq!(fork.tick(), 2);
+        let mut target = CountingEnv::new();
+        target.restore_from(&env).unwrap();
+        assert_eq!(target.tick(), 2);
+        // The provided `advance` is `step` without the hash field.
+        let advanced = env.advance(&[0.0]).unwrap();
+        assert_eq!(advanced.tick, 3);
+        assert!(advanced.terminated);
+        assert_eq!(advanced.reward, 1.0);
+    }
+
+    #[test]
+    fn hash_policy_switches_never_expose_stale_hashes() {
+        let mut world = VecWorld::new(2, 5, 1, || Ok(CountingEnv::new())).unwrap();
+        assert_eq!(world.hash_policy(), HashPolicy::EveryTick);
+        let initial = world.world_hashes().to_vec();
+        assert_eq!(initial.len(), 2);
+
+        world.set_hash_policy(HashPolicy::OnDemand);
+        assert_eq!(
+            world.world_hashes(),
+            initial.as_slice(),
+            "nothing stepped yet"
+        );
+        world.step(&[0.0, 0.0]).unwrap();
+        assert!(world.world_hashes().is_empty());
+        let expected = WorldHash::of_bytes(&1u64.to_le_bytes());
+        assert_eq!(world.compute_world_hashes(), [expected, expected]);
+        assert_eq!(world.world_hashes(), [expected, expected]);
+
+        world.step(&[0.0, 0.0]).unwrap();
+        assert!(world.world_hashes().is_empty());
+        world.set_hash_policy(HashPolicy::EveryTick);
+        let second = WorldHash::of_bytes(&2u64.to_le_bytes());
+        assert_eq!(world.world_hashes(), [second, second]);
+
+        // A failed OnDemand step must not leave claimed-fresh hashes behind.
+        world.set_hash_policy(HashPolicy::OnDemand);
+        assert!(world.step(&[0.0]).is_err());
+        world.env_mut(0).unwrap().observation_len = Some(0);
+        assert!(world.step(&[0.0, 0.0]).is_err());
+        assert!(world.world_hashes().is_empty());
+        world.env_mut(0).unwrap().observation_len = None;
+        assert_eq!(world.compute_world_hashes().len(), 2);
+    }
+
+    fn assert_hashes_match_the_environments(world: &mut VecWorld<CountingEnv>, context: &str) {
+        let truth: Vec<WorldHash> = world.envs().iter().map(|env| env.world_hash()).collect();
+        assert_eq!(world.compute_world_hashes(), truth.as_slice(), "{context}");
+        assert_eq!(world.world_hashes(), truth.as_slice(), "{context}");
+    }
+
+    #[test]
+    fn mutable_environment_access_never_leaves_stale_hashes() {
+        for policy in [HashPolicy::EveryTick, HashPolicy::OnDemand] {
+            let mut world = VecWorld::new(3, 5, 1, || Ok(CountingEnv::new())).unwrap();
+            world.set_hash_policy(policy);
+            world.step(&[0.0; 3]).unwrap();
+            assert_hashes_match_the_environments(&mut world, "after a step");
+
+            // One environment advanced through `env_mut`.
+            world.env_mut(1).unwrap().step(&[0.0]).unwrap();
+            assert!(
+                world.world_hashes().is_empty(),
+                "{policy:?}: env_mut must invalidate the hashes"
+            );
+            assert_hashes_match_the_environments(&mut world, "after env_mut");
+            assert_eq!(
+                world.env(1).unwrap().tick(),
+                2,
+                "the hash must reflect the mutated environment"
+            );
+
+            // Every environment rewound through `envs_mut`.
+            for env in world.envs_mut() {
+                env.reset(9).unwrap();
+            }
+            assert!(
+                world.world_hashes().is_empty(),
+                "{policy:?}: envs_mut must invalidate the hashes"
+            );
+            assert_hashes_match_the_environments(&mut world, "after envs_mut");
+            assert!(world.envs().iter().all(|env| env.tick() == 0));
+
+            // An out-of-range index borrows nothing and keeps the hashes.
+            assert!(world.env_mut(3).is_none());
+            assert_eq!(world.world_hashes().len(), 3);
+
+            // A step makes an EveryTick world current again by itself; an
+            // OnDemand world stays empty until asked.
+            world.step(&[0.0; 3]).unwrap();
+            match policy {
+                HashPolicy::EveryTick => assert_hashes_match_the_environments(&mut world, "step"),
+                HashPolicy::OnDemand => {
+                    assert!(world.world_hashes().is_empty());
+                    assert_hashes_match_the_environments(&mut world, "OnDemand step");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_steps_and_resets_never_leave_stale_hashes() {
+        let mut world = VecWorld::new(2, 5, 1, || Ok(CountingEnv::new())).unwrap();
+        world.step(&[0.0, 0.0]).unwrap();
+        world.env_mut(0).unwrap().observation_len = Some(0);
+        assert_hashes_match_the_environments(&mut world, "before the failure");
+
+        // Environment 0 advances, then its observation is rejected, so the
+        // default EveryTick policy never stored its new hash.
+        assert!(world.step(&[0.0, 0.0]).is_err());
+        assert!(world.world_hashes().is_empty(), "failed EveryTick step");
+        assert_eq!(world.env(0).unwrap().tick(), 2);
+        assert_hashes_match_the_environments(&mut world, "after the failed step");
+
+        // `reset` runs on environment 0 before its observation is rejected.
+        assert!(world.reset_all().is_err());
+        assert!(world.world_hashes().is_empty(), "failed reset_all");
+        assert_eq!(world.env(0).unwrap().tick(), 0);
+        assert_hashes_match_the_environments(&mut world, "after the failed reset_all");
+
+        world.env_mut(0).unwrap().tick = 2;
+        assert_hashes_match_the_environments(&mut world, "before the failed reset_env");
+        assert!(world.reset_env(0).is_err());
+        assert!(world.world_hashes().is_empty(), "failed reset_env");
+        assert_hashes_match_the_environments(&mut world, "after the failed reset_env");
+
+        // A successful single reset keeps current hashes current and leaves
+        // stale ones stale.
+        world.env_mut(0).unwrap().observation_len = None;
+        assert_hashes_match_the_environments(&mut world, "before reset_env");
+        world.step(&[0.0, 0.0]).unwrap();
+        world.reset_env(1).unwrap();
+        assert_hashes_match_the_environments(&mut world, "after reset_env");
+        world.set_hash_policy(HashPolicy::OnDemand);
+        world.step(&[0.0, 0.0]).unwrap();
+        world.reset_env(1).unwrap();
+        assert!(world.world_hashes().is_empty(), "reset_env on stale hashes");
+        assert_hashes_match_the_environments(&mut world, "after reset_env on stale hashes");
+    }
+
+    #[test]
+    fn explicit_seed_reset_leaves_the_derived_sequence_alone() {
+        let mut world = VecWorld::new(2, 5, 1, || Ok(CountingEnv::new())).unwrap();
+        let counts = world.episode_counts().to_vec();
+        world.step(&[0.0, 0.0]).unwrap();
+        world.reset_env_with_seed(1, 777).unwrap();
+        assert_eq!(world.env(1).unwrap().seed, 777);
+        assert_eq!(world.env(1).unwrap().tick(), 0);
+        assert_eq!(world.episode_counts(), counts.as_slice());
+        assert_eq!(world.observations(), [1.0, 0.0]);
+        assert_eq!(world.rewards(), [1.0, 0.0], "only the reset row is cleared");
+        assert!(world.reset_env_with_seed(2, 1).is_err());
+
+        // The next derived reset still uses (master, index, episode_count).
+        world.reset_env(1).unwrap();
+        assert_eq!(world.env(1).unwrap().seed, child_seed(5, 1, counts[1]));
+        assert_eq!(world.episode_counts()[1], counts[1] + 1);
+    }
+
+    #[test]
+    fn reseed_restarts_the_derived_sequence_without_touching_state() {
+        let mut world = VecWorld::new(2, 5, 1, || Ok(CountingEnv::new())).unwrap();
+        for _ in 0..4 {
+            world.step(&[0.0, 0.0]).unwrap();
+        }
+        assert_eq!(world.episode_counts(), [2, 2], "one auto-reset each");
+        let hashes = world.world_hashes().to_vec();
+        let observations = world.observations().to_vec();
+        let ticks = [world.env(0).unwrap().tick(), world.env(1).unwrap().tick()];
+
+        world.reseed(9);
+        assert_eq!(world.master_seed(), 9);
+        assert_eq!(world.episode_counts(), [0, 0]);
+        assert_eq!(world.world_hashes(), hashes.as_slice());
+        assert_eq!(world.observations(), observations.as_slice());
+        assert_eq!(
+            [world.env(0).unwrap().tick(), world.env(1).unwrap().tick()],
+            ticks
+        );
+
+        // Derived resets now come from the new master seed, counting from 0.
+        world.reset_all().unwrap();
+        assert_eq!(world.env(0).unwrap().seed, child_seed(9, 0, 0));
+        assert_eq!(world.env(1).unwrap().seed, child_seed(9, 1, 0));
+        assert_eq!(world.episode_counts(), [1, 1]);
+        for _ in 0..3 {
+            world.step(&[0.0, 0.0]).unwrap();
+        }
+        assert_eq!(
+            world.env(0).unwrap().seed,
+            child_seed(9, 0, 1),
+            "the auto-reset used (new master, env, count 1)"
+        );
+        assert_eq!(world.episode_counts(), [2, 2]);
+    }
+
+    #[test]
+    fn restore_env_adopts_a_snapshot_atomically_and_refreshes_its_row() {
+        let mut world = VecWorld::new(2, 5, 1, || Ok(CountingEnv::new())).unwrap();
+        world.step(&[0.0, 0.0]).unwrap();
+        world.step(&[0.0, 0.0]).unwrap();
+        let bytes = world.env(0).unwrap().snapshot().unwrap();
+        let at_two = WorldHash::of_bytes(&2u64.to_le_bytes());
+        world.reset_env(0).unwrap();
+        assert_eq!(world.env(0).unwrap().tick(), 0);
+
+        world.restore_env(0, &bytes).unwrap();
+        assert_eq!(world.env(0).unwrap().tick(), 2);
+        assert_eq!(world.rewards()[0], 0.0);
+        assert_eq!(world.terminated()[0], 0);
+        assert_eq!(world.truncated()[0], 0);
+        assert_eq!(world.world_hashes()[0], at_two);
+        assert_eq!(
+            world.env(1).unwrap().tick(),
+            2,
+            "the other env is untouched"
+        );
+
+        // A snapshot that does not decode leaves the environment as it was.
+        assert!(matches!(
+            world.restore_env(0, &[1, 2, 3]),
+            Err(VecError::Env(_))
+        ));
+        assert_eq!(world.env(0).unwrap().tick(), 2);
+        assert_eq!(world.world_hashes()[0], at_two);
+        assert!(matches!(
+            world.restore_env(2, &bytes),
+            Err(VecError::Config(_))
         ));
     }
 }

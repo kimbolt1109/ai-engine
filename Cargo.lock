@@ -176,6 +176,8 @@ dependencies = [
  "engine-core",
  "engine-envs",
  "engine-physics",
+ "engine-protocol",
+ "engine-scene",
  "engine-snapshot",
  "engine-vec",
  "engine-vision",
@@ -191,6 +193,7 @@ dependencies = [
  "rand",
  "rand_chacha",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -198,9 +201,15 @@ dependencies = [
 name = "engine-envs"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "engine-core",
  "engine-physics",
+ "engine-protocol",
  "engine-snapshot",
+ "engine-vec",
+ "libm",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -209,7 +218,9 @@ version = "0.1.0"
 dependencies = [
  "engine-core",
  "engine-envs",
+ "engine-scene",
  "engine-vec",
+ "serde_json",
 ]
 
 [[package]]
@@ -229,9 +240,26 @@ dependencies = [
  "base64",
  "engine-core",
  "engine-envs",
+ "engine-physics",
+ "engine-scene",
  "engine-snapshot",
+ "engine-vec",
  "engine-vision",
  "memory-stats",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
+name = "engine-scene"
+version = "0.1.0"
+dependencies = [
+ "engine-core",
+ "engine-envs",
+ "engine-physics",
+ "engine-snapshot",
+ "libm",
+ "serde",
  "serde_json",
 ]
 
@@ -261,6 +289,7 @@ version = "0.1.0"
 dependencies = [
  "engine-core",
  "engine-physics",
+ "libm",
  "thiserror",
 ]
 

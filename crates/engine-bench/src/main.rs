@@ -1,217 +1,127 @@
 #![forbid(unsafe_code)]
-//! Release benchmark and verifier.
-//!
-//! The parent process re-runs itself once per measurement (`--child <mode>`) so
-//! every RSS reading comes from a fresh OS process instead of inheriting the
-//! allocator's high-water mark from an earlier benchmark. Results are written
-//! to `BENCHMARKS.md` and to the marked section of `README.md`.
+//! Repeated, process-isolated benchmarks with explicit host-contention evidence.
 
+mod workloads;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use engine_core::{EntityId, SimEnv, Snapshotable};
-use engine_envs::{AnyEnv, EnvKind};
-use engine_physics::{BodyDesc, BodyKind, ColliderShape, PhysicsWorld};
-use engine_snapshot::envelope::WorldSnapshot;
-use engine_snapshot::store::SnapshotStore;
-use engine_vec::VecWorld;
 use serde_json::{json, Value};
 
 type BenchResult<T> = Result<T, Box<dyn std::error::Error>>;
+const LOAD_THRESHOLD: f64 = 25.0;
+const USAGE: &str = "Usage: engine-bench [--no-write] [--json PATH] [--reps N] [--suite S]\n\
+  --no-write   Write only the optional JSON path; leave reports unchanged\n\
+  --json PATH  Write the full JSON report (creates parent directories)\n\
+  --reps N     Repetitions, 1..=100 (default: 5)\n\
+  --suite S    throughput, snapshot, search, memory, vision, all (default: all)\n\
+  --help, -h   Print this help";
+const ALL_SUITES: [&str; 5] = ["throughput", "snapshot", "search", "memory", "vision"];
 
-const MB: f64 = 1_048_576.0;
+#[derive(Debug, PartialEq, Eq)]
+struct Config {
+    no_write: bool,
+    json_path: Option<PathBuf>,
+    reps: usize,
+    suites: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Parsed {
+    Help,
+    Run(Config),
+}
+
+fn parse_cli(args: &[String]) -> Result<Parsed, String> {
+    let mut no_write = false;
+    let mut json_path = None;
+    let mut reps = 5;
+    let mut suite = "all".to_string();
+    let mut help = false;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--help" | "-h" => help = true,
+            "--no-write" => no_write = true,
+            "--json" | "--reps" | "--suite" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .filter(|value| !value.starts_with('-') && !value.is_empty())
+                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                match flag {
+                    "--json" => json_path = Some(PathBuf::from(value)),
+                    "--reps" => {
+                        reps = value
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| (1..=100).contains(n))
+                            .ok_or_else(|| "--reps must be an integer in 1..=100".to_string())?;
+                    }
+                    _ => {
+                        if value != "all" && !ALL_SUITES.contains(&value.as_str()) {
+                            return Err(format!("unknown suite `{value}`"));
+                        }
+                        suite.clone_from(value);
+                    }
+                }
+            }
+            _ => return Err(format!("unknown flag `{flag}`")),
+        }
+        index += 1;
+    }
+    if help {
+        return Ok(Parsed::Help);
+    }
+    let suites = if suite == "all" {
+        ALL_SUITES.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        vec![suite]
+    };
+    Ok(Parsed::Run(Config {
+        no_write,
+        json_path,
+        reps,
+        suites,
+    }))
+}
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.len() >= 3 && args[1] == "--child" {
-        match run_child(&args[2]) {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--child") {
+        let result = match args.as_slice() {
+            [_, mode] => workloads::run(mode),
+            _ => Err("invalid private child invocation".into()),
+        };
+        match result {
             Ok(value) => println!("{value}"),
             Err(error) => {
-                eprintln!("engine-bench child `{}` failed: {error}", args[2]);
+                eprintln!("engine-bench child failed: {error}");
                 std::process::exit(1);
             }
         }
         return;
     }
-    if let Err(error) = run_parent() {
-        eprintln!("engine-bench failed: {error}");
-        std::process::exit(1);
+    match parse_cli(&args) {
+        Ok(Parsed::Help) => println!("{USAGE}"),
+        Ok(Parsed::Run(config)) => match run_parent(&config) {
+            Ok(true) => {}
+            Ok(false) => std::process::exit(1),
+            Err(error) => {
+                eprintln!("engine-bench failed: {error}");
+                std::process::exit(1);
+            }
+        },
+        Err(error) => {
+            eprintln!("error: {error}\n\n{USAGE}");
+            std::process::exit(2);
+        }
     }
-}
-
-fn run_child(mode: &str) -> BenchResult<Value> {
-    match mode {
-        "single100" => child_single(100),
-        "single1000" => child_single(1_000),
-        "vec128" => child_vec(128),
-        "vec256" => child_vec(256),
-        "throughput" => child_throughput(),
-        "snapshots" => child_snapshots(),
-        "stability" => child_stability(),
-        "vision" => child_vision(),
-        other => Err(format!("unknown child mode `{other}`").into()),
-    }
-}
-
-fn rss_bytes(label: &str) -> BenchResult<u64> {
-    match memory_stats::memory_stats() {
-        Some(stats) if stats.physical_mem > 0 => Ok(stats.physical_mem as u64),
-        _ => Err(format!("real OS RSS was unavailable during `{label}`").into()),
-    }
-}
-
-fn build_world(bodies: usize) -> BenchResult<PhysicsWorld> {
-    let mut world = PhysicsWorld::new(1.0 / 60.0, [0.0, -9.81, 0.0])?;
-    let floor = EntityId::from_raw(1).ok_or("invalid floor entity id")?;
-    world.insert_body(
-        BodyDesc::new(
-            floor,
-            BodyKind::Fixed,
-            ColliderShape::cuboid(60.0, 0.1, 60.0),
-        )
-        .at([0.0, -0.1, 0.0])
-        .with_semantic(1),
-    )?;
-    for index in 0..bodies {
-        let entity = EntityId::from_raw(index as u64 + 2).ok_or("invalid entity id")?;
-        let x = (index % 10) as f32 * 0.7 - 3.0;
-        let z = ((index / 10) % 10) as f32 * 0.7 - 3.0;
-        let y = 0.4 + (index / 100) as f32 * 0.7;
-        world.insert_body(
-            BodyDesc::new(
-                entity,
-                BodyKind::Dynamic,
-                ColliderShape::cuboid(0.25, 0.25, 0.25),
-            )
-            .at([x, y, z])
-            .with_semantic(5),
-        )?;
-    }
-    Ok(world)
-}
-
-fn child_single(bodies: usize) -> BenchResult<Value> {
-    let mut world = build_world(bodies)?;
-    for _ in 0..60 {
-        world.step()?;
-    }
-    Ok(json!({
-        "bodies": bodies,
-        "tick": 60,
-        "rss_bytes": rss_bytes("single world")?,
-    }))
-}
-
-fn child_vec(envs: usize) -> BenchResult<Value> {
-    let mut world = VecWorld::new(envs, 20_261_206, 1, || AnyEnv::new(EnvKind::PhysicsArena3d))?;
-    let actions = vec![0.0f32; envs * world.action_dim()];
-    world.step(&actions)?;
-    Ok(json!({
-        "envs": envs,
-        "rss_bytes": rss_bytes("vectorized world")?,
-        "obs_dim": world.obs_dim(),
-    }))
-}
-
-fn child_throughput() -> BenchResult<Value> {
-    let mut single = VecWorld::new(1, 7, 1, || AnyEnv::new(EnvKind::PhysicsArena3d))?;
-    let action_dim = single.action_dim();
-    let actions = vec![0.0f32; single.num_envs() * action_dim];
-    for _ in 0..30 {
-        single.step(&actions)?;
-    }
-    let ticks = 300u64;
-    let started = Instant::now();
-    for _ in 0..ticks {
-        single.step(&actions)?;
-    }
-    let single_ticks_per_sec = ticks as f64 / started.elapsed().as_secs_f64();
-    drop(single);
-
-    let threads = std::thread::available_parallelism()
-        .map(|value| value.get())
-        .unwrap_or(1)
-        .min(256);
-    let num_envs = 64usize;
-    let mut multi = VecWorld::new(num_envs, 8, threads, || {
-        AnyEnv::new(EnvKind::PhysicsArena3d)
-    })?;
-    let actions = vec![0.0f32; num_envs * multi.action_dim()];
-    for _ in 0..10 {
-        multi.step(&actions)?;
-    }
-    let ticks = 60u64;
-    let started = Instant::now();
-    for _ in 0..ticks {
-        multi.step(&actions)?;
-    }
-    let elapsed = started.elapsed().as_secs_f64();
-    let env_steps_per_sec = (num_envs as u64 * ticks) as f64 / elapsed;
-    Ok(json!({
-        "single_thread_ticks_per_sec": single_ticks_per_sec,
-        "multi_thread_env_steps_per_sec": env_steps_per_sec,
-        "threads": threads,
-        "num_envs": num_envs,
-    }))
-}
-
-fn child_snapshots() -> BenchResult<Value> {
-    let mut env = AnyEnv::new(EnvKind::PhysicsArena3d)?;
-    env.reset(42)?;
-    for _ in 0..100 {
-        env.step(&[0.1, 0.0, 0.05])?;
-    }
-    let mut store = SnapshotStore::new(256);
-    let iterations = 200usize;
-    let mut create_micros = Vec::with_capacity(iterations);
-    let mut restore_micros = Vec::with_capacity(iterations);
-    let mut fork_micros = Vec::with_capacity(iterations);
-    let mut snapshot_bytes = 0usize;
-
-    for _ in 0..iterations {
-        let started = Instant::now();
-        let sealed = env.snapshot()?;
-        let snapshot = WorldSnapshot::decode(&sealed)?;
-        snapshot_bytes = sealed.len();
-        let id = store.create(snapshot);
-        create_micros.push(started.elapsed().as_nanos() as f64 / 1_000.0);
-
-        let sealed = store
-            .restore_payload(id)
-            .ok_or("snapshot disappeared from the store")?
-            .encode()?;
-        let started = Instant::now();
-        env.restore(&sealed)?;
-        restore_micros.push(started.elapsed().as_nanos() as f64 / 1_000.0);
-
-        let sealed = store
-            .restore_payload(id)
-            .ok_or("snapshot disappeared from the store")?
-            .encode()?;
-        let started = Instant::now();
-        let forked = <AnyEnv as Snapshotable>::from_snapshot(&sealed)?;
-        fork_micros.push(started.elapsed().as_nanos() as f64 / 1_000.0);
-        std::hint::black_box(forked);
-    }
-
-    Ok(json!({
-        "snapshot_bytes": snapshot_bytes,
-        "iterations": iterations,
-        "create": latency(create_micros),
-        "restore": latency(restore_micros),
-        "fork": latency(fork_micros),
-    }))
-}
-
-fn latency(values: Vec<f64>) -> Value {
-    json!({
-        "p50_micros": percentile(&values, 0.50),
-        "p95_micros": percentile(&values, 0.95),
-        "p99_micros": percentile(&values, 0.99),
-    })
 }
 
 fn percentile(values: &[f64], fraction: f64) -> f64 {
@@ -219,308 +129,536 @@ fn percentile(values: &[f64], fraction: f64) -> f64 {
         return 0.0;
     }
     let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let index = ((sorted.len() - 1) as f64 * fraction).round() as usize;
-    sorted[index.min(sorted.len() - 1)]
+    sorted.sort_by(f64::total_cmp);
+    let pos = (sorted.len() - 1) as f64 * fraction;
+    let lower = pos.floor() as usize;
+    let upper = pos.ceil() as usize;
+    sorted[lower] + (sorted[upper] - sorted[lower]) * (pos - lower as f64)
 }
 
-fn child_stability() -> BenchResult<Value> {
-    let mut world = build_world(100)?;
-    for _ in 0..1_000 {
-        world.step()?;
+fn spread(p10: f64, p90: f64) -> Option<f64> {
+    if p10 > 0.0 {
+        Some(p90 / p10 - 1.0)
+    } else if p90 == p10 {
+        Some(0.0)
+    } else {
+        None
     }
-    let before = rss_bytes("stability warmup")?;
-    for _ in 0..10_000 {
-        world.step()?;
-    }
-    let after = rss_bytes("stability steady state")?;
-    Ok(json!({
-        "rss_before_bytes": before,
-        "rss_after_bytes": after,
-        "delta_bytes": after as i64 - before as i64,
-        "ticks": 10_000,
-    }))
 }
 
-#[cfg(feature = "vision-cpu")]
-fn child_vision() -> BenchResult<Value> {
-    let mut env = AnyEnv::new(EnvKind::PhysicsArena3d)?;
-    env.reset(5)?;
-    let (origin, yaw) = env.camera_pose(0).ok_or("environment has no camera")?;
-    let mut camera = engine_vision::RaycastCamera::new(engine_vision::CameraConfig {
-        width: 64,
-        height: 64,
-        fov_y_degrees: 60.0,
-        max_distance: 50.0,
-    })?;
-    for _ in 0..3 {
-        camera.capture(env.physics(), origin, yaw, 0.3)?;
+fn metric_metadata(name: &str) -> (&'static str, &'static str) {
+    if name.ends_with("ticks_per_sec") {
+        ("ticks/s", "higher")
+    } else if name.ends_with("env_steps_per_sec") {
+        ("env-steps/s", "higher")
+    } else if name.ends_with("rss_mb") {
+        ("MB", "lower")
+    } else if name.ends_with("kb_per_env") {
+        ("KB/env", "lower")
+    } else if name.ends_with("bytes") {
+        ("bytes", "lower")
+    } else if name.ends_with("_ms") {
+        ("ms", "lower")
+    } else if name.ends_with("_calls") {
+        ("calls", "lower")
+    } else if name.ends_with("_env_delta") {
+        ("envs", "lower")
+    } else {
+        ("us", "lower")
     }
-    let frames = 20u32;
-    let started = Instant::now();
-    for _ in 0..frames {
-        camera.capture(env.physics(), origin, yaw, 0.3)?;
-    }
-    Ok(json!({
-        "vision_frame_micros": started.elapsed().as_micros() as f64 / f64::from(frames),
-        "width": 64,
-        "height": 64,
-    }))
 }
 
-#[cfg(not(feature = "vision-cpu"))]
-fn child_vision() -> BenchResult<Value> {
-    Ok(json!({"vision_frame_micros": Value::Null}))
+fn aggregate(samples: BTreeMap<String, Vec<f64>>) -> BTreeMap<String, Value> {
+    samples
+        .into_iter()
+        .map(|(name, samples)| {
+            let p10 = percentile(&samples, 0.1);
+            let median = percentile(&samples, 0.5);
+            let p90 = percentile(&samples, 0.9);
+            let (unit, better) = metric_metadata(&name);
+            let value = json!({
+                "unit": unit, "better": better, "samples": samples,
+                "p10": p10, "median": median, "p90": p90, "spread": spread(p10, p90),
+            });
+            (name, value)
+        })
+        .collect()
 }
 
-fn run_parent() -> BenchResult<()> {
-    let executable = env::current_exe()?;
-    let run = |mode: &str| -> BenchResult<Value> {
-        let output = Command::new(&executable)
-            .arg("--child")
-            .arg(mode)
-            .output()?;
-        if !output.status.success() {
-            return Err(format!(
-                "child `{mode}` failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )
-            .into());
-        }
-        let text = String::from_utf8(output.stdout)?;
-        Ok(serde_json::from_str(text.trim())?)
-    };
-
-    let single100 = run("single100")?;
-    let single1000 = run("single1000")?;
-    let vec128 = run("vec128")?;
-    let vec256 = run("vec256")?;
-    let throughput = run("throughput")?;
-    let snapshots = run("snapshots")?;
-    let stability = run("stability")?;
-    let vision = run("vision")?;
-
-    let single100_rss = as_u64(&single100, "rss_bytes")?;
-    let single1000_rss = as_u64(&single1000, "rss_bytes")?;
-    let vec128_rss = as_u64(&vec128, "rss_bytes")?;
-    let vec256_rss = as_u64(&vec256, "rss_bytes")?;
-    let marginal_kb = (vec256_rss as f64 - vec128_rss as f64) / 128.0 / 1024.0;
-    let stability_delta = stability
-        .get("delta_bytes")
-        .and_then(Value::as_i64)
-        .ok_or("missing stability delta")?;
-
-    let checks = [
-        (
-            "single 100-body world RSS < 32 MB".to_string(),
-            single100_rss < 32 * 1024 * 1024,
-        ),
-        (
-            "steady-state RSS delta after 10,000 ticks < 4 MiB".to_string(),
-            stability_delta.unsigned_abs() < 4 * 1024 * 1024,
-        ),
-        (
-            "all RSS readings are real and non-zero".to_string(),
-            single100_rss > 0 && single1000_rss > 0 && vec128_rss > 0 && vec256_rss > 0,
-        ),
-    ];
-    let all_pass = checks.iter().all(|(_, passed)| *passed);
-
-    let cpu = cpu_model();
-    let rust = command_line("rustc", &["--version"]).unwrap_or_else(|| "unknown".to_string());
-    let commit = command_line("git", &["rev-parse", "--short", "HEAD"])
-        .unwrap_or_else(|| "uncommitted".into());
-    let date = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-
-    let raw = json!({
-        "single100": single100,
-        "single1000": single1000,
-        "vec128": vec128,
-        "vec256": vec256,
-        "throughput": throughput,
-        "snapshots": snapshots,
-        "stability": stability,
-        "vision": vision,
-        "marginal_kb_per_env": marginal_kb,
-        "checks": checks.iter().map(|(name, passed)| json!({"check": name, "passed": passed})).collect::<Vec<_>>(),
-    });
-
-    let markdown = format!(
-        "# Benchmarks\n\n\
-Generated by `cargo run --release -p engine-bench`.\n\n\
-- **Date:** unix {date}\n\
-- **Host:** {os} {arch}, {cpu}\n\
-- **Rust:** {rust}\n\
-- **Git commit:** `{commit}`\n\
-- **Profile:** release (`lto = \"thin\"`, `codegen-units = 1`)\n\n\
-## Memory (real OS process RSS, fresh process per row)\n\n\
-| Scenario | RSS |\n|---|---|\n\
-| Single physics world, 100 bodies | {single100_mb:.2} MB |\n\
-| Single physics world, 1,000 bodies | {single1000_mb:.2} MB |\n\
-| VecWorld, 128 arena envs | {vec128_mb:.2} MB |\n\
-| VecWorld, 256 arena envs | {vec256_mb:.2} MB |\n\
-| Marginal per environment (256 vs 128) | {marginal_kb:.1} KB |\n\n\
-## Throughput\n\n\
-| Measurement | Value |\n|---|---|\n\
-| Single-thread `VecWorld<1>` ticks/sec | {single_tps:.0} |\n\
-| {threads}-thread `VecWorld<{num_envs}>` env-steps/sec | {multi_eps:.0} |\n\n\
-## Snapshot latency (arena at tick 100, 200 iterations)\n\n\
-| Operation | p50 | p95 | p99 |\n|---|---:|---:|---:|\n\
-| create | {create_p50:.1} µs | {create_p95:.1} µs | {create_p99:.1} µs |\n\
-| restore | {restore_p50:.1} µs | {restore_p95:.1} µs | {restore_p99:.1} µs |\n\
-| fork | {fork_p50:.1} µs | {fork_p95:.1} µs | {fork_p99:.1} µs |\n\n\
-Sealed snapshot size: **{snapshot_bytes} bytes**.\n\n\
-## Memory stability\n\n\
-After a 1,000-tick warmup, 10,000 further ticks changed RSS by **{delta_mb:+.2} MB** \
-({delta_bytes:+} bytes).\n\n\
-## Vision (`vision-cpu`, 64x64 raycast frame)\n\n\
-{vision_line}\n\n\
-## Checks\n\n\
-{checks_md}\n\n\
-## Raw results\n\n\
-```json\n{raw_pretty}\n```\n",
-        os = env::consts::OS,
-        arch = env::consts::ARCH,
-        single100_mb = single100_rss as f64 / MB,
-        single1000_mb = single1000_rss as f64 / MB,
-        vec128_mb = vec128_rss as f64 / MB,
-        vec256_mb = vec256_rss as f64 / MB,
-        single_tps = as_f64(&throughput, "single_thread_ticks_per_sec")?,
-        multi_eps = as_f64(&throughput, "multi_thread_env_steps_per_sec")?,
-        threads = throughput
-            .get("threads")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        num_envs = throughput
-            .get("num_envs")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        create_p50 = as_f64(&snapshots["create"], "p50_micros")?,
-        create_p95 = as_f64(&snapshots["create"], "p95_micros")?,
-        create_p99 = as_f64(&snapshots["create"], "p99_micros")?,
-        restore_p50 = as_f64(&snapshots["restore"], "p50_micros")?,
-        restore_p95 = as_f64(&snapshots["restore"], "p95_micros")?,
-        restore_p99 = as_f64(&snapshots["restore"], "p99_micros")?,
-        fork_p50 = as_f64(&snapshots["fork"], "p50_micros")?,
-        fork_p95 = as_f64(&snapshots["fork"], "p95_micros")?,
-        fork_p99 = as_f64(&snapshots["fork"], "p99_micros")?,
-        snapshot_bytes = snapshots
-            .get("snapshot_bytes")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        delta_mb = stability_delta as f64 / MB,
-        delta_bytes = stability_delta,
-        vision_line = match vision.get("vision_frame_micros").and_then(Value::as_f64) {
-            Some(micros) =>
-                format!("Mean frame latency: **{micros:.1} µs** (64x64 depth + normal + semantic)."),
-            None => "Not measured: build with `--features vision-cpu`.".to_string(),
-        },
-        checks_md = checks
-            .iter()
-            .map(|(name, passed)| format!("- [{}] {name}", if *passed { "x" } else { " " }))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        raw_pretty = serde_json::to_string_pretty(&raw)?,
-    );
-
-    let root = workspace_root()?;
-    fs::write(root.join("BENCHMARKS.md"), &markdown)?;
-    update_readme(
-        &root,
-        &format!(
-            "## Benchmarks\n\n\
-Measured on {os} ({cpu}) with `cargo run --release -p engine-bench`.\n\n\
-| Metric | Value |\n|---|---|\n\
-| Single world, 100 bodies RSS | {single100_mb:.2} MB |\n\
-| 128 -> 256 env marginal RSS | {marginal_kb:.1} KB/env |\n\
-| Single-thread ticks/sec | {single_tps:.0} |\n\
-| Snapshot create p50 | {create_p50:.1} µs |\n\
-| Snapshot restore p50 | {restore_p50:.1} µs |\n\n\
-Full details and raw numbers: [BENCHMARKS.md](BENCHMARKS.md).",
-            os = env::consts::OS,
-            cpu = cpu,
-            single100_mb = single100_rss as f64 / MB,
-            marginal_kb = marginal_kb,
-            single_tps = as_f64(&throughput, "single_thread_ticks_per_sec")?,
-            create_p50 = as_f64(&snapshots["create"], "p50_micros")?,
-            restore_p50 = as_f64(&snapshots["restore"], "p50_micros")?,
-        ),
-    )?;
-
-    for (name, passed) in &checks {
-        println!("[{}] {name}", if *passed { "x" } else { " " });
+fn child(executable: &Path, mode: &str) -> BenchResult<Value> {
+    let output = Command::new(executable).args(["--child", mode]).output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "child `{mode}` failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
     }
-    println!(
-        "single100={:.2}MB single1000={:.2}MB vec128={:.2}MB vec256={:.2}MB marginal={:.1}KB/env",
-        single100_rss as f64 / MB,
-        single1000_rss as f64 / MB,
-        vec128_rss as f64 / MB,
-        vec256_rss as f64 / MB,
-        marginal_kb
-    );
-    println!(
-        "throughput: single={:.0} ticks/s multi={:.0} env-steps/s; snapshots create p50={:.1}us restore p50={:.1}us fork p50={:.1}us",
-        as_f64(&throughput, "single_thread_ticks_per_sec")?,
-        as_f64(&throughput, "multi_thread_env_steps_per_sec")?,
-        as_f64(&snapshots["create"], "p50_micros")?,
-        as_f64(&snapshots["restore"], "p50_micros")?,
-        as_f64(&snapshots["fork"], "p50_micros")?,
-    );
-    println!("wrote BENCHMARKS.md and updated README.md");
-    if !all_pass {
-        return Err("one or more benchmark checks failed".into());
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn collect_samples(raw: &Value, samples: &mut BTreeMap<String, Vec<f64>>) -> BenchResult<()> {
+    let metrics = raw["metrics"].as_object().ok_or("child omitted metrics")?;
+    for (name, value) in metrics {
+        let number = value
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| format!("invalid child metric `{name}`"))?;
+        samples.entry(name.clone()).or_default().push(number);
     }
     Ok(())
 }
 
+fn numeric(value: &Value, key: &str) -> BenchResult<f64> {
+    value[key]
+        .as_f64()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| format!("missing numeric field `{key}`").into())
+}
+
+fn memory_rep(
+    executable: &Path,
+    samples: &mut BTreeMap<String, Vec<f64>>,
+    checks: &mut BTreeMap<String, bool>,
+) -> BenchResult<()> {
+    let mut readings = Vec::new();
+    for mode in ["single100", "single1000", "vec128", "vec256"] {
+        let raw = child(executable, mode)?;
+        collect_samples(&raw, samples)?;
+        readings.push(numeric(&raw, "rss_bytes")?);
+    }
+    let stability = child(executable, "stability")?;
+    collect_samples(&stability, samples)?;
+    let delta = numeric(&stability, "delta_bytes")?;
+    let before = numeric(&stability, "rss_before_bytes")?;
+    let after = numeric(&stability, "rss_after_bytes")?;
+    samples
+        .entry("memory.marginal_kb_per_env".to_string())
+        .or_default()
+        .push((readings[3] - readings[2]) / 128.0 / 1024.0);
+    for (name, passed) in [
+        (
+            "single 100-body world RSS < 32 MB",
+            readings[0] < 32.0 * 1_048_576.0,
+        ),
+        (
+            "steady-state RSS delta after 10,000 ticks < 4 MiB",
+            delta.abs() < 4.0 * 1_048_576.0,
+        ),
+        (
+            "all RSS readings are real and non-zero",
+            readings.iter().all(|rss| *rss > 0.0) && before > 0.0 && after > 0.0,
+        ),
+    ] {
+        *checks.entry(name.to_string()).or_insert(true) &= passed;
+    }
+    Ok(())
+}
+
+fn run_parent(config: &Config) -> BenchResult<bool> {
+    let executable = env::current_exe()?;
+    let logical_cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut samples = BTreeMap::new();
+    let mut checks = BTreeMap::new();
+    let mut skipped = BTreeMap::new();
+    let mut load_samples = vec![sample_load("before_rep_1", logical_cpus)];
+    for rep in 1..=config.reps {
+        eprintln!("rep {rep}/{}", config.reps);
+        for suite in &config.suites {
+            if suite == "memory" {
+                memory_rep(&executable, &mut samples, &mut checks)?;
+            } else {
+                let raw = child(&executable, suite)?;
+                collect_samples(&raw, &mut samples)?;
+                if let Some(reason) = raw["skipped"].as_str() {
+                    skipped.insert(suite.clone(), reason.to_string());
+                }
+            }
+        }
+        load_samples.push(sample_load(&format!("after_rep_{rep}"), logical_cpus));
+    }
+    if samples.values().any(|values| values.len() != config.reps) {
+        return Err("a metric did not supply exactly one sample per repetition".into());
+    }
+    let metrics = aggregate(samples);
+    let load = load_report(load_samples);
+    let contended = !load["available"].as_bool().is_some_and(|v| v)
+        || load["max_cpu_pct"]
+            .as_f64()
+            .is_some_and(|v| v > LOAD_THRESHOLD);
+    let grid: Vec<Value> = if config.suites.iter().any(|s| s == "throughput") {
+        workloads::grid_cells()
+            .into_iter()
+            .map(|cell| {
+                let metric = &metrics[&cell.metric];
+                json!({
+                    "env": cell.env, "num_envs": cell.num_envs, "threads": cell.threads,
+                    "metric": cell.metric, "p10": metric["p10"],
+                    "median": metric["median"], "p90": metric["p90"],
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let passed = checks.values().all(|passed| *passed);
+    let raw = json!({
+        "schema": "engine-bench/v2",
+        "date_unix": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        "host": {"os": env::consts::OS, "arch": env::consts::ARCH,
+                 "cpu": cpu_model(), "logical_cpus": logical_cpus},
+        "rust": command_line("rustc", &["--version"]).unwrap_or_else(|| "unknown".into()),
+        "commit": command_line("git", &["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into()),
+        "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "reps": config.reps, "suites": config.suites, "skipped": skipped,
+        "contended": contended, "load": load, "metrics": metrics, "vec_grid": grid,
+        "checks": checks.iter().map(|(check, passed)| json!({"check": check, "passed": passed})).collect::<Vec<_>>(),
+    });
+    print_report(&raw)?;
+    let mut written = Vec::new();
+    if let Some(path) = &config.json_path {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, format!("{}\n", serde_json::to_string_pretty(&raw)?))?;
+        written.push(path.display().to_string());
+    }
+    if !config.no_write && config.suites.len() == ALL_SUITES.len() {
+        let root = workspace_root()?;
+        let markdown = markdown_report(&raw)?;
+        let section = readme_section(&raw)?;
+        update_readme(&root, &section)?;
+        fs::write(root.join("BENCHMARKS.md"), markdown)?;
+        written.extend([
+            "BENCHMARKS.md".to_string(),
+            "README.md (marked section)".to_string(),
+        ]);
+    } else if !config.no_write {
+        println!("docs were not written: partial suite run");
+    }
+    if written.is_empty() {
+        println!("files written: none");
+    } else {
+        println!("files written: {}", written.join(", "));
+    }
+    Ok(passed)
+}
+
+fn sample_load(label: &str, logical_cpus: usize) -> Value {
+    match platform_load(logical_cpus) {
+        Ok(mut sample) => {
+            sample["label"] = json!(label);
+            sample["available"] = json!(true);
+            sample
+        }
+        Err(error) => json!({"label": label, "available": false, "error": error.to_string()}),
+    }
+}
+
+fn load_report(samples: Vec<Value>) -> Value {
+    let max = samples
+        .iter()
+        .filter_map(|sample| sample["cpu_pct"].as_f64())
+        .reduce(f64::max);
+    let methods: BTreeSet<&str> = samples
+        .iter()
+        .filter_map(|sample| sample["method"].as_str())
+        .collect();
+    let errors: Vec<&str> = samples
+        .iter()
+        .filter_map(|sample| sample["error"].as_str())
+        .collect();
+    json!({
+        "available": max.is_some(), "threshold_pct": LOAD_THRESHOLD,
+        "method": methods.into_iter().collect::<Vec<_>>().join("; "),
+        "error": if errors.is_empty() { None } else { Some(errors.join("; ")) },
+        "max_cpu_pct": max, "samples": samples,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn platform_load(_logical_cpus: usize) -> BenchResult<Value> {
+    let script = r#"$ErrorActionPreference = 'Stop'
+try {
+    $samples = Get-Counter '\Processor(_Total)\% Processor Time' -SampleInterval 1 -MaxSamples 2 -ErrorAction Stop
+    $value = [double]($samples[-1].CounterSamples[0].CookedValue)
+    if ([double]::IsNaN($value) -or [double]::IsInfinity($value) -or $value -lt 0 -or $value -gt 100) { throw 'invalid CookedValue' }
+    @{ method = 'Get-Counter'; cpu_pct = $value } | ConvertTo-Json -Compress
+} catch {
+    $counterError = $_.Exception.Message
+    try {
+        $value = (Get-CimInstance Win32_Processor -ErrorAction Stop | Measure-Object -Property LoadPercentage -Average).Average
+        if ($null -eq $value) { throw 'no processor LoadPercentage' }
+        @{ method = 'Get-CimInstance Win32_Processor'; cpu_pct = [double]$value; counter_error = $counterError } | ConvertTo-Json -Compress
+    } catch { [Console]::Error.WriteLine("Get-Counter: $counterError; CIM: $($_.Exception.Message)"); exit 1 }
+}"#;
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "Windows CPU load sampling failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    let sample: Value = serde_json::from_slice(&output.stdout)?;
+    let cpu = numeric(&sample, "cpu_pct")?;
+    if !(0.0..=100.0).contains(&cpu) {
+        return Err("Windows CPU load was outside 0..=100".into());
+    }
+    Ok(sample)
+}
+
+#[cfg(target_os = "linux")]
+fn platform_load(logical_cpus: usize) -> BenchResult<Value> {
+    fn cpu_times() -> BenchResult<(u64, u64)> {
+        let stat = fs::read_to_string("/proc/stat")?;
+        let line = stat.lines().next().ok_or("empty /proc/stat")?;
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("cpu") {
+            return Err("missing aggregate cpu row in /proc/stat".into());
+        }
+        // Guest times are already included in user/nice; only sum through steal.
+        let times: Vec<u64> = fields.take(8).map(str::parse).collect::<Result<_, _>>()?;
+        if times.len() < 5 {
+            return Err("incomplete /proc/stat cpu counters".into());
+        }
+        Ok((times.iter().sum(), times[3] + times[4]))
+    }
+    let before = cpu_times()?;
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let after = cpu_times()?;
+    let total = after
+        .0
+        .checked_sub(before.0)
+        .filter(|n| *n > 0)
+        .ok_or("invalid /proc/stat total delta")?;
+    let idle = after
+        .1
+        .checked_sub(before.1)
+        .filter(|n| *n <= total)
+        .ok_or("invalid /proc/stat idle delta")?;
+    let mut sample = json!({"method": "/proc/stat (1s busy delta)", "cpu_pct": (total - idle) as f64 / total as f64 * 100.0});
+    let loadavg = fs::read_to_string("/proc/loadavg")
+        .map_err(|error| error.to_string())
+        .and_then(|text| {
+            text.split_whitespace()
+                .next()
+                .ok_or_else(|| "empty /proc/loadavg".to_string())?
+                .parse::<f64>()
+                .map_err(|error| error.to_string())
+        });
+    match loadavg {
+        Ok(value) if value.is_finite() && value >= 0.0 => {
+            sample["loadavg_1m"] = json!(value);
+            sample["loadavg_pct"] = json!(value / logical_cpus as f64 * 100.0);
+        }
+        other => sample["loadavg_error"] = json!(format!("{other:?}")),
+    }
+    Ok(sample)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn platform_load(_logical_cpus: usize) -> BenchResult<Value> {
+    Err(format!("CPU load sampling is unsupported on {}", env::consts::OS).into())
+}
+
+fn print_report(raw: &Value) -> BenchResult<()> {
+    let metrics = raw["metrics"].as_object().ok_or("missing metrics")?;
+    for (name, metric) in metrics {
+        println!(
+            "{name}: median={:.3} p10={:.3} p90={:.3} {} spread={}",
+            numeric(metric, "median")?,
+            numeric(metric, "p10")?,
+            numeric(metric, "p90")?,
+            metric["unit"].as_str().unwrap_or(""),
+            spread_text(metric)
+        );
+    }
+    let max = raw["load"]["max_cpu_pct"]
+        .as_f64()
+        .map_or_else(|| "unavailable".to_string(), |v| format!("{v:.2}%"));
+    println!(
+        "contended={} max_cpu_load={max} (threshold > {LOAD_THRESHOLD:.1}%)",
+        raw["contended"]
+    );
+    if let Some(skipped) = raw["skipped"].as_object() {
+        for (suite, reason) in skipped {
+            println!(
+                "{suite}: skipped ({})",
+                reason.as_str().unwrap_or("unknown")
+            );
+        }
+    }
+    if let Some(checks) = raw["checks"].as_array() {
+        for check in checks {
+            println!(
+                "[{}] {}",
+                if check["passed"] == true { "x" } else { " " },
+                check["check"].as_str().unwrap_or("unknown")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn spread_text(metric: &Value) -> String {
+    metric["spread"]
+        .as_f64()
+        .map_or_else(|| "null".into(), |v| format!("{:.2}%", v * 100.0))
+}
+
+fn markdown_table(raw: &Value, prefix: &str) -> BenchResult<String> {
+    let metrics = raw["metrics"].as_object().ok_or("missing metrics")?;
+    let mut table =
+        "| Metric | Unit | p10 | Median | p90 | Spread |\n|---|---|---:|---:|---:|---:|\n"
+            .to_string();
+    for (name, metric) in metrics.iter().filter(|(name, _)| name.starts_with(prefix)) {
+        table.push_str(&format!(
+            "| `{name}` | {} | {:.3} | {:.3} | {:.3} | {} |\n",
+            metric["unit"].as_str().unwrap_or(""),
+            numeric(metric, "p10")?,
+            numeric(metric, "median")?,
+            numeric(metric, "p90")?,
+            spread_text(metric)
+        ));
+    }
+    Ok(table)
+}
+
+fn markdown_report(raw: &Value) -> BenchResult<String> {
+    let host = &raw["host"];
+    let max = raw["load"]["max_cpu_pct"]
+        .as_f64()
+        .map_or_else(|| "unavailable".into(), |v| format!("{v:.2}%"));
+    let mut text = format!(
+        "# Benchmarks\n\nGenerated by `engine-bench` from the result JSON below.\n\n\
+- **Date:** unix {}\n- **Host:** {} {}, {} ({} logical CPUs)\n\
+- **Rust:** {}\n- **Git commit:** `{}`\n- **Profile:** {}\n\
+- **Reps:** {}\n- **Suites:** {}\n- **Contended:** {} (max CPU load {max}; threshold > 25%)\n\n",
+        raw["date_unix"],
+        host["os"].as_str().unwrap_or("unknown"),
+        host["arch"].as_str().unwrap_or("unknown"),
+        host["cpu"].as_str().unwrap_or("unknown"),
+        host["logical_cpus"],
+        raw["rust"].as_str().unwrap_or("unknown"),
+        raw["commit"].as_str().unwrap_or("unknown"),
+        raw["profile"].as_str().unwrap_or("unknown"),
+        raw["reps"],
+        raw["suites"],
+        raw["contended"]
+    );
+    text.push_str("## Single-thread throughput\n\n300 warmup ticks, then exactly 3,000 measured ticks per repetition. The `ondemand` rows run the same zero-action schedule under `HashPolicy::OnDemand`, which skips the per-tick world hash.\n\n");
+    text.push_str(&markdown_table(raw, "st.")?);
+    text.push_str("\n## VecWorld grid\n\nZero actions; 10 warmup ticks, then max(16, 32768 / num_envs) measured ticks. Cells show median env-steps/s.\n\n| Env | Envs | 1 thread | 2 threads | 4 threads | 8 threads |\n|---|---:|---:|---:|---:|---:|\n");
+    for env_name in ["arena", "forage"] {
+        for envs in [64, 256, 1024] {
+            text.push_str(&format!("| {env_name} | {envs} |"));
+            for threads in [1, 2, 4, 8] {
+                let name = format!("vec.{env_name}.zero.e{envs}.t{threads}.env_steps_per_sec");
+                text.push_str(&format!(
+                    " {:.0} |",
+                    numeric(&raw["metrics"][&name], "median")?
+                ));
+            }
+            text.push('\n');
+        }
+    }
+    text.push_str("\nGrid percentiles and spread:\n\n");
+    text.push_str(&markdown_table(raw, "vec.")?);
+    for (heading, prefix, description) in [
+        ("Microbenchmarks", "micro.", "Arena at tick 100; means over 2,000 calls per repetition."),
+        ("Snapshot", "snapshot.", "Arena at tick 100; each repetition contributes its inner median and p99 over 200 iterations, plus sealed bytes. `fork` is the envelope path, `clone_fork` the in-memory path. `first_step_after_restore` is the first tick after a restore (envelope or in-memory) and `steady_step` the median of the next three, over 200 iterations."),
+        ("Search", "search.", "Arena, 64 branches of 60 ticks through an 8-thread protocol server. Sequential snapshot fork plus step uses 128 calls; rollout uses one. Both paths are warmed, final hashes and reward bits must match, and sequential forks are closed outside the timed interval."),
+        ("Memory", "memory.", "Fresh process per RSS scenario per repetition. MB = bytes / 1,048,576; KB = bytes / 1,024. Stability: 1,000 warmup + 10,000 measured ticks."),
+        ("Vision", "vision.", "Arena at tick 100, 64x64, FOV 60 degrees, range 50 m, pitch 0.3; 3 warmup captures + mean of 20 timed captures."),
+    ] {
+        text.push_str(&format!("\n## {heading}\n\n{description}\n\n"));
+        if prefix == "vision." && raw["skipped"]["vision"].is_string() {
+            text.push_str(&format!("Skipped: {}.\n", raw["skipped"]["vision"].as_str().unwrap_or("unknown")));
+        } else {
+            text.push_str(&markdown_table(raw, prefix)?);
+        }
+    }
+    text.push_str("\n## Checks\n\n");
+    if let Some(checks) = raw["checks"].as_array() {
+        for check in checks {
+            text.push_str(&format!(
+                "- [{}] {}\n",
+                if check["passed"] == true { "x" } else { " " },
+                check["check"].as_str().unwrap_or("unknown")
+            ));
+        }
+    }
+    text.push_str("\nPercentiles use linear interpolation at (n - 1) * q. Spread = p90 / p10 - 1 for positive p10; equal nonpositive endpoints give 0, otherwise null. Contention is host CPU busy > 25% in any between-rep sample (or entirely unavailable sampling).\n\nScripted-action numbers must be re-recorded after P1-M2 changes the dynamics. `bench/baseline.json` is report-only.\n\n## Reproduce and gate\n\n```text\ncargo run --release -p engine-bench --features vision-cpu -- --reps 7\ncargo run --release -p engine-bench -- --no-write --json target/bench/a.json --reps 7\ncargo run --release -p engine-bench -- --no-write --json target/bench/b.json --reps 7\npython scripts/bench_gate.py --compare target/bench/a.json target/bench/b.json --metric st.arena.zero.ticks_per_sec --max-delta 0.07\n```\n\nGate exits: 0 pass, 1 input error or failed comparison, 2 inconclusive (contention or excessive/null spread).\n\n## Full result JSON\n\n```json\n");
+    text.push_str(&serde_json::to_string_pretty(raw)?);
+    text.push_str("\n```\n");
+    Ok(text)
+}
+
+fn readme_section(raw: &Value) -> BenchResult<String> {
+    let metrics = &raw["metrics"];
+    let value = |name: &str| numeric(&metrics[name], "median");
+    Ok(format!(
+        "## Benchmarks\n\nMeasured on {} ({}, {} logical CPUs), {} reps; contended: {}.\n\n\
+| Metric | Median |\n|---|---:|\n\
+| Single world, 100 bodies RSS | {:.2} MB |\n\
+| 128 -> 256 env marginal RSS | {:.1} KB/env |\n\
+| `st.arena.zero` ticks/s | {:.0} (p10-p90: {:.0}-{:.0}) |\n\
+| `vec.arena.zero.e64.t8` env-steps/s | {:.0} |\n\
+| Snapshot create | {:.1} us |\n| Snapshot restore | {:.1} us |\n\n\
+Full details, reproduction commands and result JSON: [BENCHMARKS.md](BENCHMARKS.md).",
+        raw["host"]["os"].as_str().unwrap_or("unknown"),
+        raw["host"]["cpu"].as_str().unwrap_or("unknown"),
+        raw["host"]["logical_cpus"],
+        raw["reps"],
+        raw["contended"],
+        value("memory.single100.rss_mb")?,
+        value("memory.marginal_kb_per_env")?,
+        value("st.arena.zero.ticks_per_sec")?,
+        numeric(&metrics["st.arena.zero.ticks_per_sec"], "p10")?,
+        numeric(&metrics["st.arena.zero.ticks_per_sec"], "p90")?,
+        value("vec.arena.zero.e64.t8.env_steps_per_sec")?,
+        value("snapshot.arena.create_us")?,
+        value("snapshot.arena.restore_us")?
+    ))
+}
+
 fn workspace_root() -> BenchResult<PathBuf> {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .map(Path::to_path_buf)
-        .ok_or_else(|| "could not resolve the workspace root".into())
+        .ok_or_else(|| "could not resolve workspace root".into())
 }
 
 fn update_readme(root: &Path, section: &str) -> BenchResult<()> {
     let path = root.join("README.md");
-    if !path.is_file() {
-        return Ok(());
-    }
-    let text = fs::read_to_string(&path)?;
+    let bytes = fs::read(&path)?;
+    let text = String::from_utf8(bytes)?;
     const START: &str = "<!-- BENCHMARKS:START -->";
     const END: &str = "<!-- BENCHMARKS:END -->";
-    let (Some(start), Some(end)) = (text.find(START), text.find(END)) else {
-        return Ok(());
-    };
-    if end < start {
-        return Ok(());
-    }
-    let mut updated = String::with_capacity(text.len() + section.len());
-    updated.push_str(&text[..start + START.len()]);
-    updated.push('\n');
-    updated.push_str(section);
-    updated.push('\n');
-    updated.push_str(&text[end..]);
-    fs::write(path, updated)?;
+    let start = text
+        .find(START)
+        .ok_or("README benchmark start marker missing")?
+        + START.len();
+    let end = text[start..]
+        .find(END)
+        .map(|pos| start + pos)
+        .ok_or("README benchmark end marker missing")?;
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let section = section.replace('\n', newline);
+    fs::write(
+        path,
+        format!(
+            "{}{newline}{section}{newline}{}",
+            &text[..start],
+            &text[end..]
+        ),
+    )?;
     Ok(())
-}
-
-fn as_u64(value: &Value, key: &str) -> BenchResult<u64> {
-    value
-        .get(key)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| format!("missing numeric field `{key}`").into())
-}
-
-fn as_f64(value: &Value, key: &str) -> BenchResult<f64> {
-    value
-        .get(key)
-        .and_then(Value::as_f64)
-        .ok_or_else(|| format!("missing numeric field `{key}`").into())
 }
 
 fn command_line(program: &str, args: &[&str]) -> Option<String> {
@@ -529,12 +667,11 @@ fn command_line(program: &str, args: &[&str]) -> Option<String> {
         return None;
     }
     let text = String::from_utf8(output.stdout).ok()?;
-    let line = text.lines().next()?.trim().to_string();
-    if line.is_empty() {
-        None
-    } else {
-        Some(line)
-    }
+    text.lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
 }
 
 fn cpu_model() -> String {
@@ -544,22 +681,110 @@ fn cpu_model() -> String {
         }
     }
     #[cfg(target_os = "linux")]
-    {
-        if let Ok(text) = fs::read_to_string("/proc/cpuinfo") {
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("model name") {
-                    if let Some(value) = rest.split(':').nth(1) {
-                        return value.trim().to_string();
-                    }
+    if let Ok(text) = fs::read_to_string("/proc/cpuinfo") {
+        for line in text.lines() {
+            if let Some((key, value)) = line.split_once(':') {
+                if key.trim() == "model name" {
+                    return value.trim().to_string();
                 }
             }
         }
     }
     #[cfg(target_os = "macos")]
-    {
-        if let Some(value) = command_line("sysctl", &["-n", "machdep.cpu.brand_string"]) {
-            return value;
-        }
+    if let Some(value) = command_line("sysctl", &["-n", "machdep.cpu.brand_string"]) {
+        return value;
     }
     "unknown CPU".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn percentile_interpolates_single_and_seven_samples() {
+        assert_eq!(percentile(&[42.0], 0.1), 42.0);
+        assert_eq!(percentile(&[42.0], 0.5), 42.0);
+        assert_eq!(percentile(&[42.0], 0.9), 42.0);
+        let values = [60.0, 0.0, 40.0, 20.0, 50.0, 10.0, 30.0];
+        assert!((percentile(&values, 0.1) - 6.0).abs() < 1e-12);
+        assert_eq!(percentile(&values, 0.5), 30.0);
+        assert!((percentile(&values, 0.9) - 54.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn spread_handles_nonpositive_endpoints() {
+        assert_eq!(spread(10.0, 15.0), Some(0.5));
+        assert_eq!(spread(0.0, 0.0), Some(0.0));
+        assert_eq!(spread(-2.0, -2.0), Some(0.0));
+        assert_eq!(spread(0.0, 1.0), None);
+        assert_eq!(spread(-2.0, -1.0), None);
+    }
+
+    #[test]
+    fn cli_accepts_valid_flags_in_any_order() {
+        assert_eq!(
+            parse_cli(&args(&[
+                "--suite",
+                "snapshot",
+                "--json",
+                "target/x.json",
+                "--reps",
+                "7",
+                "--no-write"
+            ]))
+            .unwrap(),
+            Parsed::Run(Config {
+                no_write: true,
+                json_path: Some(PathBuf::from("target/x.json")),
+                reps: 7,
+                suites: vec!["snapshot".into()]
+            })
+        );
+        assert!(matches!(
+            parse_cli(&[]),
+            Ok(Parsed::Run(Config { reps: 5, .. }))
+        ));
+        assert_eq!(parse_cli(&args(&["-h"])).unwrap(), Parsed::Help);
+    }
+
+    #[test]
+    fn cli_rejects_unknown_flags_zero_reps_and_unknown_suites() {
+        for values in [
+            &["--unknown"][..],
+            &["--reps", "0"],
+            &["--suite", "bogus"],
+            &["--json"],
+            &["--reps", "101"],
+            &["--reps", "1.5"],
+        ] {
+            assert!(parse_cli(&args(values)).is_err(), "{values:?}");
+        }
+    }
+
+    #[test]
+    fn search_suite_and_metric_metadata_are_explicit() {
+        assert!(matches!(
+            parse_cli(&args(&["--suite", "search"])),
+            Ok(Parsed::Run(Config { suites, .. })) if suites == ["search"]
+        ));
+        assert_eq!(metric_metadata("search.arena.rollout_ms"), ("ms", "lower"));
+        assert_eq!(
+            metric_metadata("search.arena.rollout_calls"),
+            ("calls", "lower")
+        );
+        assert_eq!(
+            metric_metadata("search.arena.rollout_response_bytes"),
+            ("bytes", "lower")
+        );
+        assert_eq!(
+            metric_metadata("search.arena.rollout_env_delta"),
+            ("envs", "lower")
+        );
+    }
 }

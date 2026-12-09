@@ -26,7 +26,10 @@ pub use binio::{CanonicalReader, CanonicalWriter};
 pub use clock::SimClock;
 pub use ecs::{Component, World};
 pub use entity::{EntityAllocator, EntityId};
-pub use env::{SimEnv, SimEvent, Snapshotable, StepOutcome, StepResult};
+pub use env::{
+    AdvanceOutcome, DynEnv, HashPolicy, ImpulseDesc, SetDesc, SimEnv, SimEvent, Snapshotable,
+    SpawnDesc, StepOutcome, StepResult,
+};
 pub use error::{CoreError, EnvError};
 pub use hash::{CanonicalHasher, WorldHash};
 pub use rng::{DeterministicRng, RngState};

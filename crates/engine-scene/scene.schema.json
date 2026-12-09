@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ai-engine/scene@1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "name", "room", "agents", "observations", "terminations"],
+  "properties": {
+    "format": {"const": "ai-engine/scene@1"},
+    "name": {"type": "string", "minLength": 1},
+    "dt": {"type": "number", "exclusiveMinimum": 0},
+    "gravity": {"$ref": "#/$defs/vec3"},
+    "room": {"$ref": "#/$defs/RoomSpec"},
+    "agents": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/AgentSpec"}},
+    "spawners": {"type": "array", "items": {"$ref": "#/$defs/SpawnerSpec"}},
+    "observations": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/ObservationTerm"}},
+    "rewards": {"type": "array", "items": {"$ref": "#/$defs/RewardTerm"}},
+    "terminations": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/TerminationTerm"}}
+  },
+  "$defs": {
+    "vec3": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "vec2": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}},
+    "RoomSpec": {
+      "type": "object", "additionalProperties": false,
+      "required": ["half_extent", "wall_height", "wall_thickness"],
+      "properties": {
+        "half_extent": {"type": "number"},
+        "wall_height": {"type": "number"},
+        "wall_thickness": {"type": "number"}
+      }
+    },
+    "AgentSpec": {
+      "type": "object", "additionalProperties": false,
+      "required": ["shape", "spawn", "controller"],
+      "properties": {
+        "shape": {"$ref": "#/$defs/ShapeSpec"},
+        "spawn": {"$ref": "#/$defs/PlacementTerm"},
+        "controller": {"$ref": "#/$defs/ControllerTerm"},
+        "semantic": {"type": "integer"},
+        "friction": {"type": "number"},
+        "damping": {"$ref": "#/$defs/vec2"},
+        "lock_rotation_xz": {"type": "boolean"}
+      }
+    },
+    "ShapeSpec": {
+      "type": "object", "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["cuboid", "ball", "capsule_y"]},
+        "half_extents": {"$ref": "#/$defs/vec3"},
+        "radius": {"type": "number"},
+        "half_height": {"type": "number"}
+      }
+    },
+    "PlacementTerm": {
+      "type": "object", "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["fixed", "uniform_box", "rejection"]},
+        "position": {"$ref": "#/$defs/vec3"},
+        "center": {"$ref": "#/$defs/vec3"},
+        "half_extents": {"$ref": "#/$defs/vec3"},
+        "min": {"$ref": "#/$defs/vec2"},
+        "max": {"$ref": "#/$defs/vec2"},
+        "avoid": {"$ref": "#/$defs/AvoidTerm"},
+        "attempts": {"type": "integer"},
+        "fallback": {"$ref": "#/$defs/FallbackTerm"}
+      }
+    },
+    "AvoidTerm": {
+      "type": "object", "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["origin_distance", "occupied", "none"]},
+        "min_distance": {"type": "number"},
+        "clearance_sq": {"type": "number"}
+      }
+    },
+    "FallbackTerm": {
+      "type": "object", "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["spiral", "point"]},
+        "angle_per_index": {"type": "number"},
+        "angle_offset": {"type": "number"},
+        "radius": {"$ref": "#/$defs/FallbackRadius"},
+        "position": {"$ref": "#/$defs/vec3"}
+      }
+    },
+    "FallbackRadius": {
+      "type": "object", "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["half_minus", "half_scale"]},
+        "amount": {"type": "number"},
+        "scale": {"type": "number"}
+      }
+    },
+    "SizeRandom": {
+      "type": "object", "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["cuboid_half_extents", "ball_radius"]},
+        "min": {"$ref": "#/$defs/vec3"},
+        "max": {"$ref": "#/$defs/vec3"},
+        "radius_min": {"type": "number"},
+        "radius_max": {"type": "number"},
+        "height_min": {"type": "number"},
+        "height_max": {"type": "number"}
+      }
+    },
+    "RoleSpec": {"enum": ["floor", "wall", "obstacle", "agent", "goal", "resource", "drop_site", "team_score"]},
+    "BodyKindSpec": {"enum": ["fixed", "dynamic"]},
+    "AxisSpec": {"enum": ["x", "y", "z"]},
+    "BodySpec": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {"$ref": "#/$defs/BodyKindSpec"},
+        "friction": {"type": "number"},
+        "restitution": {"type": "number"},
+        "density": {"type": "number"},
+        "damping": {"$ref": "#/$defs/vec2"},
+        "semantic": {"type": "integer"},
+        "lock_rotation_xz": {"type": "boolean"}
+      }
+    },
+    "SpawnerSpec": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "role", "placement"],
+      "properties": {
+        "name": {"type": "string"},
+        "role": {"$ref": "#/$defs/RoleSpec"},
+        "shape": {"$ref": "#/$defs/ShapeSpec"},
+        "body": {"$ref": "#/$defs/BodySpec"},
+        "placement": {"$ref": "#/$defs/PlacementTerm"},
+        "count": {"type": "integer"},
+        "size_random": {"$ref": "#/$defs/SizeRandom"},
+        "marker_radius": {"type": "number"}
+      }
+    },
+    "ControllerTerm": {
+      "type": "object", "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["yaw_force", "direct_force"]},
+        "forward_force": {"type": "number"},
+        "strafe_force": {"type": "number"},
+        "yaw_torque": {"type": "number"},
+        "scale": {"type": "number"}
+      }
+    },
+    "ObservationTerm": {
+      "type": "object", "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["lidar_rings", "ego_pose", "linvel", "yaw_sincos", "angvel_axis", "relative_vector"]},
+        "rays": {"type": "integer"},
+        "max_distance": {"type": "number"},
+        "ring_elevation_step": {"type": "number"},
+        "origin_height_offset": {"type": "number"},
+        "axis": {"$ref": "#/$defs/AxisSpec"},
+        "target_role": {"$ref": "#/$defs/RoleSpec"}
+      }
+    },
+    "RewardTerm": {
+      "type": "object", "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["distance_potential", "per_tick", "contact_penalty", "reach_bonus"]},
+        "target_role": {"$ref": "#/$defs/RoleSpec"},
+        "scale": {"type": "number"},
+        "reward": {"type": "number"},
+        "amount": {"type": "number"}
+      }
+    },
+    "TerminationTerm": {
+      "type": "object", "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["within_distance", "tick_limit", "below_height"]},
+        "target_role": {"$ref": "#/$defs/RoleSpec"},
+        "margin": {"type": "number"},
+        "ticks": {"type": "integer"},
+        "height": {"type": "number"}
+      }
+    }
+  }
+}
