@@ -766,6 +766,14 @@ class Conformance:
                     # A generated export needs a live recording on the bound env.
                     self.ok("trace_start", {"env_id": session.env["id"]}, "setup for trace_export")
                 arguments = generate(schema, schema, session, "", alt)
+                if name == "world_despawn" and session.env is not None:
+                    # The generator picks entity 1, the floor, which the env
+                    # owns and refuses to despawn: only obstacles can go, so
+                    # spawn one to despawn.
+                    fresh = self.ok("world_spawn", {"env_id": session.env["id"], "shape": "ball", "size": [0.3]},
+                                    "setup for world_despawn")
+                    if fresh:
+                        arguments["entity"] = fresh["entity"]
                 self.generated_calls += 1
                 if not self.valid_input(name, arguments):
                     self.report.check(False, f"generated {name} is schema-valid", json.dumps(arguments)[:200])
@@ -1611,7 +1619,11 @@ class Conformance:
                 "env_id": a["id"], "shape": "cuboid", "size": [0.5, 0.5, 0.5], "kind": "dynamic",
                 "at": [0.0, 3.0, 0.0], "linvel": [0.0, 0.0, 0.0], "sensor": False, "semantic": 1,
             })],
-            "world_despawn": [("entity", lambda: {"env_id": a["id"], "entity": e1})],
+            # Only obstacles can be despawned (e1 is the floor): each evaluation
+            # spawns a fresh obstacle, since a successful despawn consumes it.
+            "world_despawn": [("entity", lambda: {"env_id": a["id"], "entity": (self.ok(
+                "world_spawn", {"env_id": a["id"], "shape": "ball", "size": [0.3]}, "sweep despawn base",
+            ) or {"entity": e1})["entity"]})],
             "world_set": [("all options", lambda: {
                 "env_id": a["id"], "entity": e1, "translation": [0.0, 1.0, 0.0],
                 "rotation": [0.0, 0.0, 0.0, 1.0], "linvel": [0.0, 0.0, 0.0],
