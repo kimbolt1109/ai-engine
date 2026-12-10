@@ -22,7 +22,20 @@ and every session can be recorded as a trace that replays bit-exactly.
 
 ## 2. Install
 
-You need a Rust toolchain (<https://rustup.rs>). CI pins Rust 1.95.0, and the whole suite also passes on 1.100.0; `as_chunks` needs 1.88 or newer.
+**Fastest, no Rust toolchain: a prebuilt binary** (Linux x86_64 and aarch64, Windows x86_64, macOS Apple Silicon). It downloads the
+release asset for this machine, checks its SHA-256, installs `engine-server` and verifies it over MCP:
+
+```bash
+git clone https://github.com/kimbolt1109/ai-engine && cd ai-engine
+python scripts/install.py --prebuilt     # --version v0.1.0 pins a release; --install-dir DIR chooses the folder
+```
+
+Assets are named `engine-server-<target>.tar.gz` (`.zip` on Windows) with a `.sha256` file beside each, on the
+[releases page](https://github.com/kimbolt1109/ai-engine/releases). Releases are published by pushing a `v*` tag. If `--prebuilt`
+reports HTTP 404 no release exists yet; if it reports an unsupported platform (for example Intel macOS), build from source with
+Option A or B below.
+
+The other options need a Rust toolchain (<https://rustup.rs>). CI pins Rust 1.95.0 on Linux, Windows and macOS (Apple Silicon), and the whole suite also passes on 1.100.0; `as_chunks` needs 1.88 or newer.
 
 **Option A, one command, no clone** (installs the `engine-server` binary into `~/.cargo/bin`; takes a few minutes):
 
@@ -37,8 +50,8 @@ git clone https://github.com/kimbolt1109/ai-engine && cd ai-engine
 python scripts/install.py            # add --vision for the CPU camera tool (sensor_capture)
 ```
 
-`scripts/install.py` needs only a recent Python 3 (standard library only) and cargo. Exit code 0 means installed and verified; 2 = cargo missing,
-3 = build failed, 4 = the built server failed verification.
+`scripts/install.py` needs only a recent Python 3 (standard library only), plus cargo unless you pass `--prebuilt` or `--binary`. Exit code 0 means
+installed and verified; 2 = cargo missing, 3 = build or download failed (a checksum mismatch installs nothing), 4 = the server failed verification.
 
 **Check an Option A install** (bash; the second line of output must contain `"env_id":1` and a `world_hash`):
 

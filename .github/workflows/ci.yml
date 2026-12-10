@@ -18,6 +18,10 @@ jobs:
           - os: windows-latest
             python: python
             exe: .exe
+          # Apple Silicon (aarch64): the first non-x86_64 evidence for the cross-OS golden fixtures.
+          - os: macos-latest
+            python: python3
+            exe: ''
     steps:
       - uses: actions/checkout@v4
       # Pinned, not `stable`: a new Rust release can add clippy lints or change the

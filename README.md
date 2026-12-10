@@ -23,6 +23,8 @@ claude mcp add ai-engine -- engine-server     # or any MCP host: command `engine
 
 From a clone, `python scripts/install.py` builds the server, verifies it over MCP (two identical runs must end on
 the same world hash) and prints the exact settings to paste. Needs a Rust toolchain ([rustup.rs](https://rustup.rs)).
+No Rust? `python scripts/install.py --prebuilt` downloads the release binary for your machine (Linux x86_64/aarch64, Windows
+x86_64, macOS Apple Silicon), checks its SHA-256 and verifies it the same way. CI runs the full suite on Linux, Windows and macOS.
 
 ## Why this exists
 
